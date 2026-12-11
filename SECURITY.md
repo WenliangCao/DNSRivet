@@ -54,9 +54,9 @@ deadlines, cancellation, and connection backoff remain under DNSRivet's control.
 Run the current checks with:
 
 ```bash
-mbx audit
-mbx test --all-targets --all-features
-mbx clippy --all-targets --all-features -- -D warnings
+cargo audit
+cargo test --all-targets --all-features
+cargo clippy --all-targets --all-features -- -D warnings
 ```
 
 A clean audit means no matching advisories in the database used for that run, not proof that the

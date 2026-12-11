@@ -925,7 +925,7 @@ mod tests {
         assert_eq!(validate_response(&query, &response), Ok(()));
     }
 
-    /// Run with `mbx test --release benchmark_wire_validation -- --ignored --nocapture`.
+    /// Run with `cargo test --release benchmark_wire_validation -- --ignored --nocapture`.
     #[test]
     #[ignore = "manual wire validation hot-path benchmark"]
     fn benchmark_wire_validation() {

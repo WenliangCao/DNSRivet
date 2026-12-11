@@ -1125,7 +1125,7 @@ mod tests {
     }
 
     /// Measures local parsing/dispatch/transport work, not network or TLS latency.
-    /// Run with `mbx test --release benchmark_encrypted_dispatch -- --ignored --nocapture`.
+    /// Run with `cargo test --release benchmark_encrypted_dispatch -- --ignored --nocapture`.
     #[tokio::test]
     #[ignore = "manual warm encrypted dispatch benchmark"]
     async fn benchmark_encrypted_dispatch() {

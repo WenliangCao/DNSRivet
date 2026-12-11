@@ -368,7 +368,7 @@ mod tests {
         }
     }
 
-    /// Run with `mbx test --release benchmark_cache_hits -- --ignored --nocapture`.
+    /// Run with `cargo test --release benchmark_cache_hits -- --ignored --nocapture`.
     #[test]
     #[ignore = "manual cache hot-path benchmark"]
     fn benchmark_cache_hits() {
