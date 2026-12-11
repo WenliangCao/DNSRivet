@@ -396,7 +396,7 @@ fn parse_rr(message: &[u8], offset: usize) -> Option<ResourceRecord> {
     let kind = read_u16(message, offset)?;
     let class = read_u16(message, offset + 2)?;
     let ttl_offset = offset.checked_add(4)?;
-    let ttl = read_u32(message, ttl_offset)?;
+    let ttl = rfc2181_ttl(read_u32(message, ttl_offset)?);
     let rdlen = read_u16(message, offset + 8)? as usize;
     let rdata_offset = offset.checked_add(10)?;
     let end = rdata_offset.checked_add(rdlen)?;
@@ -409,6 +409,11 @@ fn parse_rr(message: &[u8], offset: usize) -> Option<ResourceRecord> {
         rdlen,
         end,
     })
+}
+
+/// RFC 2181 §8: a TTL with the most significant bit set is treated as zero.
+pub fn rfc2181_ttl(ttl: u32) -> u32 {
+    if ttl > i32::MAX as u32 { 0 } else { ttl }
 }
 
 fn questions_end(message: &[u8]) -> Option<usize> {
@@ -604,6 +609,20 @@ mod tests {
         assert_eq!(response.len(), question_end);
         assert_ne!(response[2] & 0x02, 0);
         assert_eq!(&response[6..12], &[0; 6]);
+    }
+
+    #[test]
+    fn sign_bit_ttls_are_treated_as_zero() {
+        assert_eq!(
+            cache_ttl(&positive_response(1, 0x8000_0000, false), 1),
+            None
+        );
+        assert_eq!(cache_ttl(&positive_response(1, u32::MAX, false), 1), None);
+        assert_eq!(
+            cache_ttl(&positive_response(1, i32::MAX as u32, false), 1),
+            Some(86_400)
+        );
+        assert_eq!(cache_ttl(&negative_response(0x8000_0000, 60), 1), None);
     }
 
     #[test]

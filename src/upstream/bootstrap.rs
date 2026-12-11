@@ -328,11 +328,11 @@ async fn query(
         match &record.data {
             RData::A(a) => {
                 ips.push(IpAddr::V4(a.0));
-                ttl = ttl.min(record.ttl);
+                ttl = ttl.min(crate::wire::rfc2181_ttl(record.ttl));
             }
             RData::AAAA(aaaa) => {
                 ips.push(IpAddr::V6(aaaa.0));
-                ttl = ttl.min(record.ttl);
+                ttl = ttl.min(crate::wire::rfc2181_ttl(record.ttl));
             }
             _ => {} // CNAME chain links etc.
         }
@@ -775,6 +775,31 @@ mod tests {
             .expires
             .saturating_duration_since(Instant::now());
         assert!(ttl > Duration::from_secs(PARTIAL_TTL_SECS));
+    }
+
+    #[tokio::test]
+    async fn sign_bit_ttl_uses_the_minimum_lifetime() {
+        let srv = mock_udp_dns(|_, req| {
+            let mut msg = Message::from_vec(req).unwrap();
+            let name = msg.queries[0].name().clone();
+            msg.metadata.message_type = MessageType::Response;
+            msg.add_answer(Record::from_rdata(name, 0x8000_0000, RData::A(A(V4))));
+            msg.to_vec().unwrap()
+        })
+        .await;
+        let boot = Arc::new(Bootstrap::with_servers(vec![srv]));
+        assert_eq!(
+            boot.resolve("dns.example", IpStack::V4).await.unwrap(),
+            [IpAddr::V4(V4)]
+        );
+        let slots = boot.slots.lock().unwrap();
+        let ttl = slots[&("dns.example".into(), IpStack::V4)]
+            .entry
+            .as_ref()
+            .unwrap()
+            .expires
+            .saturating_duration_since(Instant::now());
+        assert!(ttl <= Duration::from_secs(MIN_TTL_SECS), "{ttl:?}");
     }
 
     #[tokio::test]
