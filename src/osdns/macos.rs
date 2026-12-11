@@ -413,7 +413,7 @@ pub fn watchdog_tick(server: IpAddr) -> Result<TickOutcome, String> {
         }
     }
     prepare_watchdog_backup(&mut backup, new_services, server, write_backup)?;
-    current.retain(|(name, _)| backup.services.iter().any(|service| &service.name == name));
+    let current = watched_services(&backup, current, &expected);
     let drifted: Vec<String> = services_needing_reassert(&current, &expected)
         .into_iter()
         .map(str::to_string)
@@ -522,7 +522,7 @@ fn add_new_service_snapshots(
             || dns_may_depend_on_takeover(backup, &name, &servers)
         {
             log::warn!(
-                "skipping network service {name:?}: already lists a DNSRivet takeover address; restore its original DNS manually before stopping"
+                "not snapshotting network service {name:?}: it already lists a DNSRivet takeover address; restore its original DNS manually before stopping"
             );
             continue;
         }
@@ -530,6 +530,29 @@ fn add_new_service_snapshots(
         added = true;
     }
     Ok(added)
+}
+
+/// Services the watchdog keeps pinned to the takeover address: every
+/// backed-up service, plus any service whose DNS already routes through
+/// DNSRivet. The latter has no snapshot (its original DNS is unknown), but a
+/// second resolver beside the takeover address would leak queries around the
+/// proxy; `stop` already refuses until such a service is restored manually.
+fn watched_services(
+    backup: &Backup,
+    current: Vec<(String, Vec<String>)>,
+    expected: &str,
+) -> Vec<(String, Vec<String>)> {
+    current
+        .into_iter()
+        .filter(|(name, servers)| {
+            backup.services.iter().any(|service| &service.name == name)
+                || servers.iter().any(|server| server == expected)
+                // Legacy backups only guess at loopback ownership; never
+                // rewrite a service that may belong to another local DNS tool.
+                || (backup.takeover_servers.is_some()
+                    && dns_may_depend_on_takeover(backup, name, servers))
+        })
+        .collect()
 }
 
 fn capture_runtime_fallback(server: IpAddr) -> Result<Vec<SocketAddr>, String> {
@@ -1082,6 +1105,43 @@ resolver #1
             .unwrap()
         );
         assert_eq!(backup.services.len(), 2);
+    }
+
+    #[test]
+    fn watchdog_reasserts_unsnapshotted_service_that_lists_takeover_address() {
+        let mut backup = restore_backup();
+        let snapshots = vec![
+            ("Wi-Fi".into(), vec!["127.0.0.1".into()]),
+            (
+                "New adapter".into(),
+                vec!["127.0.0.1".into(), "192.0.2.99".into()],
+            ),
+            ("Other adapter".into(), vec!["192.0.2.53".into()]),
+        ];
+        add_new_service_snapshots(&mut backup, snapshots[1..2].to_vec(), "127.0.0.1").unwrap();
+        assert!(
+            !backup
+                .services
+                .iter()
+                .any(|service| service.name == "New adapter")
+        );
+        let watched = watched_services(&backup, snapshots, "127.0.0.1");
+        assert_eq!(
+            services_needing_reassert(&watched, "127.0.0.1"),
+            ["New adapter"]
+        );
+    }
+
+    #[test]
+    fn legacy_watchdog_leaves_unknown_loopback_services_alone() {
+        let mut backup = restore_backup();
+        backup.takeover_servers = None;
+        let watched = watched_services(
+            &backup,
+            vec![("Other tool".into(), vec!["127.0.0.2".into()])],
+            "127.0.0.1",
+        );
+        assert!(watched.is_empty());
     }
 
     #[test]
