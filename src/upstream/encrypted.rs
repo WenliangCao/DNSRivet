@@ -55,13 +55,21 @@ const ROUTE_CHECK_INTERVAL: Duration = Duration::from_secs(1);
 /// Extra time a query gets when the network moved under its connection.
 const STALE_RETRY_BUDGET: Duration = Duration::from_secs(2);
 
+/// The ring-backed rustls provider. rustls 0.23.48 deprecates it because ring
+/// lacks post-quantum key exchange; DNSRivet keeps ring for its small binary
+/// and build footprint until the crypto backend is deliberately changed.
+#[allow(deprecated)]
+pub(crate) fn ring_provider() -> rustls::crypto::CryptoProvider {
+    rustls::crypto::ring::default_provider()
+}
+
 /// rustls config shared by every encrypted upstream: ring provider,
 /// webpki (Mozilla) trust anchors, session resumption on by default.
 /// ALPN stays empty — hickory fills in h2 / doq / h3 per transport.
 pub fn base_tls_config() -> rustls::ClientConfig {
     let mut roots = rustls::RootCertStore::empty();
     roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
-    rustls::ClientConfig::builder_with_provider(Arc::new(rustls::crypto::ring::default_provider()))
+    rustls::ClientConfig::builder_with_provider(Arc::new(ring_provider()))
         .with_safe_default_protocol_versions()
         .expect("ring supports the default TLS versions")
         .with_root_certificates(roots)
@@ -195,13 +203,13 @@ impl<E> Default for Slot<E> {
 }
 
 impl<E: Clone> Slot<E> {
-    fn lease(&mut self) -> Option<(E, Arc<AtomicBool>, u64)> {
+    fn lease(&mut self) -> Option<(E, u64)> {
         if !self.alive.load(Ordering::Acquire) {
             self.exchange = None;
         }
         self.exchange
             .clone()
-            .map(|exchange| (exchange, self.alive.clone(), self.generation))
+            .map(|exchange| (exchange, self.generation))
     }
 
     fn store(&mut self, exchange: E, alive: Arc<AtomicBool>) -> u64 {
@@ -293,7 +301,6 @@ impl<E: Clone> Slot<E> {
 
 struct Lease {
     exchange: DnsExchange<TokioRuntimeProvider>,
-    alive: Arc<AtomicBool>,
     generation: u64,
     reused: bool,
     path: Option<RoutePath>,
@@ -372,7 +379,7 @@ impl Channel {
         let mut retried = false;
         loop {
             guard.claim(lease.generation);
-            match send(&lease.exchange, &lease.alive, message.clone(), deadline).await {
+            match send(&lease.exchange, message.clone(), deadline).await {
                 Ok(buffer) => {
                     let mut state = self.state.lock().unwrap();
                     if state.generation == lease.generation {
@@ -528,11 +535,10 @@ impl Channel {
                     );
                     let source = route_source(addr);
                     let mut state = self.state.lock().unwrap();
-                    let generation = state.store(exchange.clone(), alive.clone());
+                    let generation = state.store(exchange.clone(), alive);
                     state.record_path(addr, source);
                     return Ok(Lease {
                         exchange,
-                        alive,
                         generation,
                         reused: false,
                         path: state.path,
@@ -554,10 +560,9 @@ impl Channel {
 
     fn reuse(&self, taken: Stamp) -> Option<Lease> {
         let mut state = self.state.lock().unwrap();
-        let (exchange, alive, generation) = state.lease()?;
+        let (exchange, generation) = state.lease()?;
         Some(Lease {
             exchange,
-            alive,
             generation,
             reused: true,
             path: state.path,
@@ -590,7 +595,6 @@ fn budget_allows_redial(deadline: Option<Instant>) -> bool {
 
 async fn send(
     exchange: &DnsExchange<TokioRuntimeProvider>,
-    alive: &AtomicBool,
     message: Message,
     deadline: Option<Instant>,
 ) -> Result<Vec<u8>, SendFailure> {
@@ -607,16 +611,15 @@ async fn send(
         .map(|response| response.into_buffer())
         .map_err(|err| match err {
             NetError::Timeout => SendFailure::Deadline,
-            NetError::Busy if !alive.load(Ordering::Acquire) => {
-                SendFailure::Transport("connection closed".into())
-            }
-            NetError::Busy | NetError::RequestTooLarge | NetError::Proto(_) => {
-                SendFailure::Request(err.to_string())
-            }
-            // Hickory 0.26 represents HTTP status errors as text.
+            NetError::ConnectionClosed => SendFailure::Transport("connection closed".into()),
+            // A full request queue or a per-request HTTP status leaves the
+            // connection usable; only the request failed.
+            NetError::Busy
+            | NetError::RequestTooLarge
+            | NetError::Proto(_)
+            | NetError::Http { .. } => SendFailure::Request(err.to_string()),
             NetError::Msg(ref message)
-                if message.starts_with("http unsuccessful code:")
-                    || message == "mpsc::SendError send failed because channel is full" =>
+                if message == "mpsc::SendError send failed because channel is full" =>
             {
                 SendFailure::Request(err.to_string())
             }
@@ -1412,7 +1415,7 @@ mod tests {
         assert_eq!(generation, 1);
         assert_eq!(slot.connect_failures, 0);
         assert!(slot.cooldown_until.is_none());
-        let (ex, _, g) = slot.lease().unwrap();
+        let (ex, g) = slot.lease().unwrap();
         assert_eq!((ex, g), (1, 1));
     }
 
@@ -1424,7 +1427,7 @@ mod tests {
         let old = store_live(&mut slot, 1);
         let new = store_live(&mut slot, 2);
         assert!(!slot.invalidate(old), "stale generation must be a no-op");
-        let (ex, _, g) = slot.lease().unwrap();
+        let (ex, g) = slot.lease().unwrap();
         assert_eq!((ex, g), (2, new));
         assert!(slot.invalidate(new));
         assert!(slot.lease().is_none());
@@ -1441,7 +1444,7 @@ mod tests {
             wall: last.wall + Duration::from_secs(61),
         };
         assert_eq!(slot.drop_if_slept(awake), None, "1s drift is not sleep");
-        let (ex, _, g) = slot.lease().unwrap();
+        let (ex, g) = slot.lease().unwrap();
         assert_eq!((ex, g), (1, generation));
 
         let woke = Stamp {
@@ -1474,7 +1477,7 @@ mod tests {
 
         assert_eq!(slot.drop_if_moved(Some(old)), None);
         assert_eq!(slot.drop_if_moved(None), None, "no route is not a move");
-        let (ex, _, g) = slot.lease().unwrap();
+        let (ex, g) = slot.lease().unwrap();
         assert_eq!((ex, g), (1, generation));
 
         assert_eq!(slot.drop_if_moved(Some(new)), Some((Some(old), new)));
@@ -1598,7 +1601,10 @@ mod tests {
         for error in [
             NetError::Busy,
             NetError::Msg("mpsc::SendError send failed because channel is full".into()),
-            NetError::Msg("http unsuccessful code: 425, message: retry".into()),
+            NetError::Http {
+                status: http::StatusCode::TOO_EARLY,
+                body: "retry".into(),
+            },
         ] {
             let (manager, background) = test_manager(TestTransport {
                 request_error: Some(error),
@@ -1662,14 +1668,14 @@ mod tests {
             .await
             .is_err()
         );
-        let (exchange, alive) = finish(
+        let (exchange, _alive) = finish(
             std::future::ready(Ok(TestTransport::default())),
             Some(dial_deadline(Some(deadline), 1)),
         )
         .await
         .unwrap();
         assert!(
-            send(&exchange, &alive, encrypted_test_query(0), Some(deadline))
+            send(&exchange, encrypted_test_query(0), Some(deadline))
                 .await
                 .is_ok()
         );
@@ -1683,7 +1689,7 @@ mod tests {
             let (client, mut server) = tokio::io::duplex(4096);
             let (stream, handle) =
                 TcpStream::from_stream(AsyncIoTokioAsStd(client), "127.0.0.1:853".parse().unwrap());
-            let (exchange, alive) = connect_dot(
+            let (exchange, _alive) = connect_dot(
                 std::future::ready(Ok(TcpClientStream::from_stream(stream))),
                 handle,
                 None,
@@ -1694,11 +1700,8 @@ mod tests {
             let mut responses = Vec::new();
             for _ in 0..64 {
                 let exchange = exchange.clone();
-                let alive = alive.clone();
                 pending.spawn(async move {
-                    send(&exchange, &alive, encrypted_test_query(0), None)
-                        .await
-                        .is_ok()
+                    send(&exchange, encrypted_test_query(0), None).await.is_ok()
                 });
                 let len = server.read_u16().await.unwrap();
                 let mut query = vec![0; len as usize];
@@ -1719,29 +1722,12 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn busy_error_after_background_exit_classifies_as_transport() {
+    async fn request_after_background_exit_classifies_as_transport() {
         let (exchange, background) = DnsExchange::from_stream(TestTransport::default());
         drop(background);
-        assert!(matches!(
-            send(
-                &exchange,
-                &AtomicBool::new(true),
-                encrypted_test_query(0),
-                None
-            )
-            .await,
-            Err(SendFailure::Request(_))
-        ));
-        match send(
-            &exchange,
-            &AtomicBool::new(false),
-            encrypted_test_query(0),
-            None,
-        )
-        .await
-        {
+        match send(&exchange, encrypted_test_query(0), None).await {
             Err(SendFailure::Transport(err)) => assert_eq!(err, "connection closed"),
-            _ => panic!("dead background NetError::Busy must classify as Transport"),
+            _ => panic!("a request after the background exits must classify as Transport"),
         }
     }
 
@@ -1927,7 +1913,7 @@ mod tests {
                 message,
                 cert,
                 dss,
-                &rustls::crypto::ring::default_provider().signature_verification_algorithms,
+                &ring_provider().signature_verification_algorithms,
             )
         }
 
@@ -1941,12 +1927,12 @@ mod tests {
                 message,
                 cert,
                 dss,
-                &rustls::crypto::ring::default_provider().signature_verification_algorithms,
+                &ring_provider().signature_verification_algorithms,
             )
         }
 
         fn supported_verify_schemes(&self) -> Vec<rustls::SignatureScheme> {
-            rustls::crypto::ring::default_provider()
+            ring_provider()
                 .signature_verification_algorithms
                 .supported_schemes()
         }
@@ -1955,7 +1941,7 @@ mod tests {
     fn test_tls_configs(
         alpn: Option<&[u8]>,
     ) -> (Arc<rustls::ClientConfig>, Arc<rustls::ServerConfig>) {
-        let provider = Arc::new(rustls::crypto::ring::default_provider());
+        let provider = Arc::new(ring_provider());
         let client_cfg = rustls::ClientConfig::builder_with_provider(provider.clone())
             .with_safe_default_protocol_versions()
             .unwrap()
