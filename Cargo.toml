@@ -13,7 +13,7 @@ categories = ["network-programming", "command-line-utilities"]
 # Raw DoH/DoH3/DoT/DoQ transports and re-exported DNS wire types.
 # Enable only aws-lc-rs-backed transports, not local DNSSEC validation.
 # aws-lc-rs provides the post-quantum X25519MLKEM768 key exchange.
-hickory-net = { version = "0.26.3", default-features = false, features = [
+hickory-net = { version = "0.26.4", default-features = false, features = [
     "tokio",
     "https-aws-lc-rs",
     "h3-aws-lc-rs",
@@ -45,6 +45,8 @@ http = "1"
 tokio = { version = "1", default-features = false, features = ["test-util"] }
 
 [profile.release]
+# "z" also enables aws-lc-sys size-optimized mode (OPENSSL_SMALL): about 0.6 MiB
+# smaller on arm64 and 1.2 MiB on x86_64, at a sub-millisecond cost per TLS handshake.
 opt-level = "z"
 lto = true
 codegen-units = 1

@@ -8,9 +8,11 @@ to a network.
 
 ## Dependency security
 
-The project uses the public raw DoH, DoH3, DoT, and DoQ transports in `hickory-net 0.26.3`
-and its re-exported `hickory-proto 0.26.3` wire types. It does not use a higher-level resolver
+The project uses the public raw DoH, DoH3, DoT, and DoQ transports in `hickory-net 0.26.4`
+and its re-exported `hickory-proto 0.26.4` wire types. It does not use a higher-level resolver
 or enable local DNSSEC validation. `.cargo/audit.toml` has no advisory exceptions.
+TLS uses rustls with the aws-lc-rs provider: key exchange prefers the post-quantum hybrid
+X25519MLKEM768 and falls back to classical groups when a server does not support it.
 
 The two former exceptions were removed by upgrading the affected dependencies:
 
@@ -21,7 +23,7 @@ The two former exceptions were removed by upgrading the affected dependencies:
 - [RUSTSEC-2026-0119](https://rustsec.org/advisories/RUSTSEC-2026-0119.html): quadratic name
   compression in the encoder was fixed in `hickory-proto 0.26.1`.
 
-The 0.26.3 minimum also includes subsequent parsing and denial-of-service fixes from 0.26.2
+The 0.26.4 minimum also includes subsequent parsing and denial-of-service fixes from 0.26.2
 and their follow-up corrections. Keep the lockfile's TLS, HTTP, and QUIC dependencies up to date;
 upgrading Hickory alone is not a substitute for auditing the full dependency graph.
 

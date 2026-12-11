@@ -18,6 +18,7 @@ One binary. One runtime thread. No telemetry. No control plane.
 
 - DoH, DoH3, DoT, DoQ, and conventional UDP/TCP upstreams
 - Persistent multiplexed encrypted connections
+- Post-quantum hybrid TLS key exchange (X25519MLKEM768) via aws-lc-rs, with classical fallback
 - Ordered failover with hedging, per-upstream timeouts, and exponential reconnect backoff
 - Split-DNS suffix routing to `system`, a named upstream, or a direct `IP[:PORT]` resolver (`[split_dns]` / `--split-dns`)
 - Direct fallback to system DNS only when every configured upstream fails to return a DNS response
@@ -70,20 +71,22 @@ transports to patched Hickory releases.
 ## Runtime profile
 
 The release profile is optimized for size with LTO, a single codegen unit,
-symbol stripping, and abort-on-panic behavior.
+symbol stripping, and abort-on-panic behavior. `opt-level = "z"` also builds
+aws-lc in its size-optimized mode, which slows only elliptic-curve operations
+during TLS handshakes (tens to a few hundred microseconds per handshake).
 
 | Measurement | Observed value |
 | --- | ---: |
-| Stripped arm64 binary | 2,606,376 bytes (2.49 MiB) |
-| Stripped x86_64 binary | 3,042,976 bytes (2.90 MiB) |
-| RSS after a fresh DoH3 connection | 4,656 KiB |
-| RSS after load and about four minutes | 4,912 KiB |
+| Stripped arm64 binary | 3,095,976 bytes (2.95 MiB) |
+| Stripped x86_64 binary | 3,749,464 bytes (3.58 MiB) |
+| RSS after a fresh DoH3 connection | 4,864 KiB |
+| RSS after 240 queries | 5,312 KiB |
 | Tokio runtime threads | 1 |
 | Cached UDP latency, p50 / p95 | 0.087 / 0.112 ms |
 | Unique DoH3 latency, p50 / p95 | 8.72 / 9.92 ms |
 
-Binary sizes were measured on 2026-11-09 before Developer ID signing. Other
-measurements were taken on Apple Silicon with macOS 27.0 using 200 cached queries and 40
+Binary sizes and RSS were measured on 2026-12-11; binary sizes are before
+Developer ID signing. Latency measurements were taken on Apple Silicon with macOS 27.0 using 200 cached queries and 40
 unique queries against a public DoH3 endpoint. These numbers describe one
 development machine and network path; they are not universal guarantees.
 
@@ -468,6 +471,7 @@ DNSRivet 是一个以 Rust 编写的小型单进程 DNS 守护程序。它接收
 
 - 支持 DoH、DoH3、DoT、DoQ 和传统 UDP/TCP 上游
 - 加密连接持久化并复用
+- 通过 aws-lc-rs 使用后量子混合 TLS 密钥交换（X25519MLKEM768），服务器不支持时回落到传统算法
 - 带对冲的顺序故障转移、独立超时和指数退避重连
 - 按域名后缀分流到 `system`、指定上游或直连 `IP[:PORT]`（`[split_dns]` / `--split-dns`）
 - 所有配置上游均未返回 DNS 应答时，才直接回退到系统 DNS
@@ -510,18 +514,20 @@ DNSRivet 是一个以 Rust 编写的小型单进程 DNS 守护程序。它接收
 ## 运行开销
 
 release 配置启用 LTO、单 codegen unit、符号剥离和 panic abort，以控制体积。
+`opt-level = "z"` 同时让 aws-lc 以体积优化模式构建，只会让 TLS 握手中的椭圆曲线运算变慢
+（每次握手多几十到几百微秒）。
 
 | 测量项 | 实测值 |
 | --- | ---: |
-| 剥离后的 arm64 二进制 | 2,606,376 bytes（2.49 MiB） |
-| 剥离后的 x86_64 二进制 | 3,042,976 bytes（2.90 MiB） |
-| 新建 DoH3 连接后的 RSS | 4,656 KiB |
-| 负载结束约四分钟后的 RSS | 4,912 KiB |
+| 剥离后的 arm64 二进制 | 3,095,976 bytes（2.95 MiB） |
+| 剥离后的 x86_64 二进制 | 3,749,464 bytes（3.58 MiB） |
+| 新建 DoH3 连接后的 RSS | 4,864 KiB |
+| 240 次查询后的 RSS | 5,312 KiB |
 | Tokio 运行时线程 | 1 |
 | UDP 缓存命中延迟 p50 / p95 | 0.087 / 0.112 ms |
 | 唯一 DoH3 查询延迟 p50 / p95 | 8.72 / 9.92 ms |
 
-二进制体积于 2026-11-09 在 Developer ID 签名前测量。其他数据来自 Apple Silicon、
+二进制体积和 RSS 于 2026-12-11 测量，体积为 Developer ID 签名前的数值。延迟数据来自 Apple Silicon、
 macOS 27.0 开发机，测试包含 200 次缓存查询和 40 次
 经公共 DoH3 端点的唯一查询。具体数值会随机器与网络路径变化。
 
