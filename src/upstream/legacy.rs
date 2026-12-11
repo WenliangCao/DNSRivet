@@ -3,7 +3,7 @@
 //! UDP first; TCP only to chase a TC-truncated response, and only for TCP
 //! clients (UDP clients get the TC bit passed through and retry themselves).
 
-use ring::rand::{SecureRandom, SystemRandom};
+use aws_lc_rs::rand::{SecureRandom, SystemRandom};
 use std::net::SocketAddr;
 use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};

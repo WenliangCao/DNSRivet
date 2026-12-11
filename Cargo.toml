@@ -11,17 +11,18 @@ categories = ["network-programming", "command-line-utilities"]
 
 [dependencies]
 # Raw DoH/DoH3/DoT/DoQ transports and re-exported DNS wire types.
-# Enable only ring-backed transports, not local DNSSEC validation.
+# Enable only aws-lc-rs-backed transports, not local DNSSEC validation.
+# aws-lc-rs provides the post-quantum X25519MLKEM768 key exchange.
 hickory-net = { version = "0.26.3", default-features = false, features = [
     "tokio",
-    "https-ring",
-    "h3-ring",
-    "quic-ring",
-    "tls-ring",
+    "https-aws-lc-rs",
+    "h3-aws-lc-rs",
+    "quic-aws-lc-rs",
+    "tls-aws-lc-rs",
 ] }
-rustls = { version = "0.23", default-features = false, features = ["ring", "std", "logging"] }
+rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "std", "logging"] }
 webpki-roots = "1"
-ring = "0.17"
+aws-lc-rs = { version = "1", default-features = false, features = ["aws-lc-sys"] }
 tokio = { version = "1", default-features = false, features = [
     "rt",
     "net",

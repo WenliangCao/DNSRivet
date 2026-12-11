@@ -55,23 +55,21 @@ const ROUTE_CHECK_INTERVAL: Duration = Duration::from_secs(1);
 /// Extra time a query gets when the network moved under its connection.
 const STALE_RETRY_BUDGET: Duration = Duration::from_secs(2);
 
-/// The ring-backed rustls provider. rustls 0.23.48 deprecates it because ring
-/// lacks post-quantum key exchange; DNSRivet keeps ring for its small binary
-/// and build footprint until the crypto backend is deliberately changed.
-#[allow(deprecated)]
-pub(crate) fn ring_provider() -> rustls::crypto::CryptoProvider {
-    rustls::crypto::ring::default_provider()
+/// The aws-lc-rs rustls provider. Its default key exchange prefers the
+/// post-quantum hybrid X25519MLKEM768 and falls back to classical groups.
+pub(crate) fn crypto_provider() -> rustls::crypto::CryptoProvider {
+    rustls::crypto::aws_lc_rs::default_provider()
 }
 
-/// rustls config shared by every encrypted upstream: ring provider,
+/// rustls config shared by every encrypted upstream: aws-lc-rs provider,
 /// webpki (Mozilla) trust anchors, session resumption on by default.
 /// ALPN stays empty — hickory fills in h2 / doq / h3 per transport.
 pub fn base_tls_config() -> rustls::ClientConfig {
     let mut roots = rustls::RootCertStore::empty();
     roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
-    rustls::ClientConfig::builder_with_provider(Arc::new(ring_provider()))
+    rustls::ClientConfig::builder_with_provider(Arc::new(crypto_provider()))
         .with_safe_default_protocol_versions()
-        .expect("ring supports the default TLS versions")
+        .expect("aws-lc-rs supports the default TLS versions")
         .with_root_certificates(roots)
         .with_no_client_auth()
 }
@@ -798,6 +796,21 @@ mod tests {
             }
             responder.await.unwrap();
         }
+    }
+
+    #[test]
+    fn tls_prefers_post_quantum_key_exchange() {
+        let provider = crypto_provider();
+        assert_eq!(
+            provider.kx_groups.first().map(|group| group.name()),
+            Some(rustls::NamedGroup::X25519MLKEM768)
+        );
+        assert!(
+            provider
+                .kx_groups
+                .iter()
+                .any(|group| group.name() == rustls::NamedGroup::X25519)
+        );
     }
 
     #[tokio::test]
@@ -1913,7 +1926,7 @@ mod tests {
                 message,
                 cert,
                 dss,
-                &ring_provider().signature_verification_algorithms,
+                &crypto_provider().signature_verification_algorithms,
             )
         }
 
@@ -1927,12 +1940,12 @@ mod tests {
                 message,
                 cert,
                 dss,
-                &ring_provider().signature_verification_algorithms,
+                &crypto_provider().signature_verification_algorithms,
             )
         }
 
         fn supported_verify_schemes(&self) -> Vec<rustls::SignatureScheme> {
-            ring_provider()
+            crypto_provider()
                 .signature_verification_algorithms
                 .supported_schemes()
         }
@@ -1941,7 +1954,7 @@ mod tests {
     fn test_tls_configs(
         alpn: Option<&[u8]>,
     ) -> (Arc<rustls::ClientConfig>, Arc<rustls::ServerConfig>) {
-        let provider = Arc::new(ring_provider());
+        let provider = Arc::new(crypto_provider());
         let client_cfg = rustls::ClientConfig::builder_with_provider(provider.clone())
             .with_safe_default_protocol_versions()
             .unwrap()
