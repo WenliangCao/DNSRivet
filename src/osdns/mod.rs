@@ -6,7 +6,7 @@ mod macos;
 #[cfg(target_os = "macos")]
 pub use macos::{
     BACKUP_PATH, Fallback, TakeoverState, TickOutcome, backup_exists, current_loopback_dns,
-    fallback_servers, release, release_on_startup_failure, route_fallback, take_over,
+    fallback_servers, flush_caches, release, release_on_startup_failure, route_fallback, take_over,
     takeover_intact, takeover_state, watchdog_stamp, watchdog_tick,
 };
 

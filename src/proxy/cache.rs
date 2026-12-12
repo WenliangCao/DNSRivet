@@ -3,6 +3,7 @@ use crate::wire::{self, QueryKey, QueryMeta};
 use lru::LruCache;
 use std::num::NonZeroUsize;
 use std::sync::Mutex;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 struct Entry {
@@ -13,6 +14,8 @@ struct Entry {
 }
 
 pub struct Cache {
+    pub split_negative_ttl: Option<u32>,
+    generation: AtomicU64,
     entries: Option<Mutex<LruCache<QueryKey, Entry>>>,
 }
 
@@ -22,7 +25,30 @@ impl Cache {
             let capacity = NonZeroUsize::new(capacity.max(1)).expect("capacity is at least one");
             Mutex::new(LruCache::new(capacity))
         });
-        Self { entries }
+        Self {
+            entries,
+            split_negative_ttl: None,
+            generation: AtomicU64::new(0),
+        }
+    }
+
+    pub fn generation(&self) -> u64 {
+        self.generation.load(Ordering::Relaxed)
+    }
+
+    /// The single reactor publishes route changes between queries. In-flight
+    /// misses compare generations before caching their replies.
+    pub fn invalidate(&self, rules: &[impl AsRef<str>]) {
+        if rules.is_empty() {
+            return;
+        }
+        self.generation.fetch_add(1, Ordering::Relaxed);
+        if let Some(entries) = &self.entries {
+            entries
+                .lock()
+                .unwrap()
+                .retain(|_, entry| wire::match_domain_suffix(&entry.response, rules).is_none());
+        }
     }
 
     pub fn query_meta(&self, query: &[u8]) -> Option<QueryMeta> {

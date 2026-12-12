@@ -1,6 +1,7 @@
 //! Refresh runtime resolvers without changing the DNS restoration snapshot.
 
-use crate::upstream::{Manager, encrypted::route_source};
+use super::Resolver;
+use crate::upstream::encrypted::route_source;
 use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
 use std::time::Duration;
@@ -61,7 +62,7 @@ impl Discovery {
 
 pub(super) async fn refresh_loop(
     listeners: Vec<SocketAddr>,
-    manager: Arc<Manager>,
+    resolver: Arc<Resolver>,
     route: Route,
     retry: bool,
     managed: bool,
@@ -84,7 +85,8 @@ pub(super) async fn refresh_loop(
         };
         let route = Route::current();
         if discovery.observe(route) {
-            manager.set_system_fallback(Vec::new());
+            resolver.manager.set_system_fallback(Vec::new());
+            resolver.invalidate_split();
             log::info!("route changed; previous system DNS retired");
         }
         let now = crate::ttl_now();
@@ -93,7 +95,7 @@ pub(super) async fn refresh_loop(
         {
             match result {
                 Ok(Ok(servers)) => {
-                    manager.set_system_fallback(servers);
+                    resolver.update_system(servers);
                     log::info!("runtime system DNS refreshed");
                 }
                 failed => {
@@ -112,6 +114,27 @@ pub(super) async fn refresh_loop(
             probes
                 .spawn_blocking(move || crate::osdns::route_fallback(source, &listeners, managed));
         }
+    }
+}
+
+/// Coalesce DNS changes while the interface settles. Only a managed takeover
+/// can flush mDNSResponder, which has no per-domain cache eviction command.
+pub(super) async fn flush_loop(resolver: Arc<Resolver>) {
+    const MIN_INTERVAL: Duration = Duration::from_secs(5);
+    loop {
+        resolver.flush.notified().await;
+        let result = tokio::task::spawn_blocking(|| {
+            if nix::unistd::geteuid().is_root()
+                && crate::osdns::takeover_state() == crate::osdns::TakeoverState::Active
+            {
+                crate::osdns::flush_caches();
+            }
+        })
+        .await;
+        if let Err(err) = result {
+            log::warn!("DNS cache flush task failed: {err}");
+        }
+        tokio::time::sleep(MIN_INTERVAL).await;
     }
 }
 

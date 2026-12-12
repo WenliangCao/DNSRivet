@@ -62,9 +62,12 @@ pub async fn serve(config: Config, managed: bool) -> Result<(), String> {
         &config.listeners,
         system_fallback,
     )?);
+    let mut cache = Cache::new(config.service.cache_enable, config.service.cache_size);
+    cache.split_negative_ttl = config.service.split_negative_ttl;
     let resolver = Arc::new(Resolver {
-        manager: manager.clone(),
-        cache: Cache::new(config.service.cache_enable, config.service.cache_size),
+        manager,
+        cache,
+        flush: tokio::sync::Notify::new(),
         rules: config.split_dns,
         inflight: Arc::new(Semaphore::new(MAX_INFLIGHT)),
     });
@@ -88,12 +91,15 @@ pub async fn serve(config: Config, managed: bool) -> Result<(), String> {
     // writes the backup, so a one-shot check would disable the watchdog
     // forever.
     if let Some(takeover_ip) = watchdog_address(managed, &config.listeners) {
-        tokio::spawn(watchdog_loop(takeover_ip, manager.clone()));
+        tokio::spawn(watchdog_loop(takeover_ip, resolver.clone()));
+        if !resolver.rules.is_empty() {
+            tokio::spawn(network::flush_loop(resolver.clone()));
+        }
     }
 
     tokio::spawn(network::refresh_loop(
         config.listeners,
-        manager,
+        resolver,
         route,
         retry,
         managed,
@@ -107,7 +113,7 @@ pub async fn serve(config: Config, managed: bool) -> Result<(), String> {
 /// (a macOS update rewriting network preferences, another tool) removed it.
 /// The first tick fires immediately, so a daemon restarted while DNS is
 /// already drifted recovers in seconds rather than a full interval.
-async fn watchdog_loop(server: IpAddr, manager: Arc<Manager>) {
+async fn watchdog_loop(server: IpAddr, resolver: Arc<Resolver>) {
     if !nix::unistd::geteuid().is_root() {
         log::info!("takeover watchdog inactive: not running as root");
         return;
@@ -131,7 +137,7 @@ async fn watchdog_loop(server: IpAddr, manager: Arc<Manager>) {
         // networksetup/scutil are blocking subprocess calls; keep them off
         // the single-threaded reactor.
         let before = Route::current();
-        let updates = manager.system_updates();
+        let updates = resolver.manager.system_updates();
         let outcome =
             match tokio::task::spawn_blocking(move || crate::osdns::watchdog_tick(server)).await {
                 Ok(outcome) => outcome,
@@ -159,7 +165,7 @@ async fn watchdog_loop(server: IpAddr, manager: Arc<Manager>) {
                     && current
                 {
                     log::info!("runtime system DNS fallback refreshed: {captured:?}");
-                    manager.set_system_fallback(captured);
+                    resolver.update_system(captured);
                 } else if let Some(reason) = capture_error {
                     log::debug!("runtime system DNS fallback not refreshed: {reason}");
                 }
@@ -186,7 +192,7 @@ async fn watchdog_loop(server: IpAddr, manager: Arc<Manager>) {
                     );
                 } else if current {
                     log::info!("runtime system DNS fallback refreshed: {captured:?}");
-                    manager.set_system_fallback(captured);
+                    resolver.update_system(captured);
                 }
                 flap_strikes = if ticks_since_reassert.is_some() {
                     flap_strikes + 1
@@ -236,10 +242,26 @@ fn record_stable_tick(
 /// The listeners and in-flight requests share one immutable routing table
 /// and one global query budget. Clone a single handle on dispatch.
 struct Resolver {
+    flush: tokio::sync::Notify,
     manager: Arc<Manager>,
     cache: Cache,
     rules: Vec<SplitRule>,
     inflight: Arc<Semaphore>,
+}
+
+impl Resolver {
+    fn update_system(&self, servers: Vec<SocketAddr>) {
+        if self.manager.set_system_fallback(servers) {
+            self.invalidate_split();
+        }
+    }
+
+    fn invalidate_split(&self) {
+        if !self.rules.is_empty() {
+            self.cache.invalidate(&self.rules);
+            self.flush.notify_one();
+        }
+    }
 }
 
 async fn udp_loop(sock: Arc<UdpSocket>, resolver: Arc<Resolver>) {
@@ -424,6 +446,7 @@ fn tcp_frame(query: &[u8], mut response: Vec<u8>) -> Vec<u8> {
 
 /// A miss carries the chosen route and the already parsed cache key.
 struct Miss {
+    generation: u64,
     target: Option<SplitTarget>,
     meta: Option<wire::QueryMeta>,
 }
@@ -456,7 +479,11 @@ fn lookup(
         }
         return None;
     }
-    Some(Miss { target, meta })
+    Some(Miss {
+        generation: cache.generation(),
+        target,
+        meta,
+    })
 }
 
 async fn resolve_query(
@@ -481,14 +508,26 @@ impl Miss {
         query: &[u8],
         client_tcp: bool,
     ) -> Vec<u8> {
+        if self.generation != cache.generation() {
+            return wire::servfail_response(query);
+        }
         let answer = match self.target {
             Some(target) => manager.forward_split(query, client_tcp, target).await,
             None => manager.forward_answer(query, client_tcp).await,
         };
-        let Some(answer) = answer else {
+        let Some(mut answer) = answer else {
             return wire::servfail_response(query);
         };
+        if self.generation != cache.generation() && self.target.is_some() {
+            return wire::servfail_response(query);
+        }
+        if self.target.is_some()
+            && let Some(cap) = cache.split_negative_ttl
+        {
+            wire::cap_negative_ttl(&mut answer.bytes, cap);
+        }
         if answer.cacheable
+            && self.generation == cache.generation()
             && let Some(meta) = &self.meta
         {
             cache.insert(meta, &answer.bytes);
@@ -550,6 +589,7 @@ mod tests {
         inflight: Arc<Semaphore>,
     ) -> Arc<Resolver> {
         Arc::new(Resolver {
+            flush: tokio::sync::Notify::new(),
             manager,
             cache,
             rules: vec![],
@@ -1229,6 +1269,46 @@ mod tests {
         assert_eq!(full[2] & 2, 0);
         assert_eq!(full[7], 32);
         assert_eq!(full.len(), end + 32 * 16 + 11);
+    }
+
+    #[tokio::test]
+    async fn split_ttl_applies_on_first_reply_and_invalidation_keeps_default_entries() {
+        let sock = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
+        let addr = sock.local_addr().unwrap();
+        let hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let task = tokio::spawn(counting_responder(sock, 3, 3600, hits.clone()));
+        let config = format!(
+            "[service]\nsplit_negative_ttl = 5\n[upstream.0]\nendpoint='{addr}'\n[split_dns]\n'corp'='upstream.0'\n'lan'='system'\n"
+        );
+        assert!(crate::config::load_text(&config.replace("= 5", "= 601")).is_err());
+        let loaded = crate::config::load_text(&config).unwrap();
+        assert!(loaded.warnings.is_empty());
+        let rules = loaded.config.split_dns;
+        let manager = Manager::new(loaded.config.upstreams, &[], vec![addr]).unwrap();
+        let mut cache = Cache::new(true, 4);
+        cache.split_negative_ttl = loaded.config.service.split_negative_ttl;
+        let corp = named_a_query(1, &[b"host", b"corp"]);
+        let lan = named_a_query(2, &[b"host", b"lan"]);
+        let public = named_a_query(3, &[b"example"]);
+        for (query, expected) in [(&corp, 5u32), (&corp, 5), (&lan, 5), (&public, 3600)] {
+            let reply = resolve_query(&manager, &cache, &rules, query, false).await;
+            assert_eq!(reply[3] & 15, 3);
+            assert_eq!(
+                &reply[query.len() + 6..query.len() + 10],
+                &expected.to_be_bytes()
+            );
+        }
+        assert_eq!(hits.load(Ordering::Relaxed), 3);
+        cache.invalidate(&rules);
+        assert!(lookup(&cache, &rules, &public, false, &mut Vec::new()).is_none());
+        let stale = lookup(&cache, &rules, &corp, false, &mut Vec::new()).unwrap();
+        cache.invalidate(&rules);
+        assert_eq!(
+            stale.forward(&manager, &cache, &corp, false).await[3] & 15,
+            2
+        );
+        assert_eq!(hits.load(Ordering::Relaxed), 3);
+        task.abort();
     }
 
     #[tokio::test]

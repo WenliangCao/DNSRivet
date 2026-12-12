@@ -22,6 +22,7 @@ struct RawService {
     log_path: String,
     cache_enable: bool,
     cache_size: usize,
+    split_negative_ttl: Option<u32>,
 }
 
 impl Default for RawService {
@@ -31,6 +32,7 @@ impl Default for RawService {
             log_path: String::new(),
             cache_enable: true,
             cache_size: 4096,
+            split_negative_ttl: None,
         }
     }
 }
@@ -112,6 +114,7 @@ pub struct Service {
     pub log_path: Option<String>,
     pub cache_enable: bool,
     pub cache_size: usize,
+    pub split_negative_ttl: Option<u32>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -394,7 +397,7 @@ fn scan_unknown(root: &toml::Table, warnings: &mut Vec<String>) {
         for field in service.keys() {
             if !matches!(
                 field.as_str(),
-                "log_level" | "log_path" | "cache_enable" | "cache_size"
+                "log_level" | "log_path" | "cache_enable" | "cache_size" | "split_negative_ttl"
             ) {
                 warnings.push(format!(
                     "[service] field {field:?} is not supported and was ignored"
@@ -444,6 +447,15 @@ fn sorted_numeric<T>(map: BTreeMap<String, T>) -> Vec<(String, T)> {
 }
 
 fn parse_service(raw: RawService, warnings: &mut Vec<String>) -> Result<Service, String> {
+    if raw
+        .split_negative_ttl
+        .is_some_and(|ttl| ttl > crate::wire::MAX_NEGATIVE_TTL)
+    {
+        return Err(format!(
+            "[service] split_negative_ttl must be between 0 and {} seconds",
+            crate::wire::MAX_NEGATIVE_TTL
+        ));
+    }
     if raw.cache_size > 16_384 {
         return Err("[service] cache_size must not exceed 16384 entries".into());
     }
@@ -464,6 +476,7 @@ fn parse_service(raw: RawService, warnings: &mut Vec<String>) -> Result<Service,
         log_path: (!raw.log_path.is_empty()).then_some(raw.log_path),
         cache_enable,
         cache_size: raw.cache_size.max(1),
+        split_negative_ttl: raw.split_negative_ttl,
     })
 }
 

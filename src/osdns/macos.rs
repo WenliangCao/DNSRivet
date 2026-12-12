@@ -1032,7 +1032,7 @@ fn parse_dns_servers(text: &str) -> Option<Vec<String>> {
         .collect()
 }
 
-fn flush_caches() {
+pub fn flush_caches() {
     for (program, args) in [
         ("/usr/bin/dscacheutil", &["-flushcache"][..]),
         ("/usr/bin/killall", &["-HUP", "mDNSResponder"][..]),

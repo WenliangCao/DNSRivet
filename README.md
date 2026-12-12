@@ -413,11 +413,18 @@ upstream or select an unambiguous `upstream.N`, then run `config check`
 with the new binary before restarting.
 
 Rules targeting a configured upstream share the main cache; `system` and direct `IP[:PORT]` rules bypass the
-shared cache and leave response TTLs untouched. When `system` has no usable
+shared cache and preserve response TTLs by default. When `system` has no usable
 fallback servers, it returns `SERVFAIL` without triggering normal fallback
 warnings. Note: when on-demand split-tunnel tools are disconnected, `NXDOMAIN`
 replies from `system` may be cached by macOS `mDNSResponder` for their SOA TTL;
 flush with `sudo dscacheutil -flushcache; sudo killall -HUP mDNSResponder`.
+
+Set `split_negative_ttl = 5` under `[service]` to cap NXDOMAIN and NODATA SOA
+TTLs on split routes, including the first answer (0–600 seconds, opt-in).
+Positive answers are unchanged. Route or system resolver changes invalidate
+split entries only. With split routes and active managed takeover, DNSRivet also
+flushes the macOS DNS cache system-wide, coalescing changes within five seconds.
+Foreground mode never flushes the macOS cache.
 
 See [`example.config.toml`](example.config.toml) for the complete annotated
 example. DoH and DoH3 default to port 443; DoT and DoQ default to 853;
@@ -760,11 +767,16 @@ IP 目标冲突的名称时才报错。请改名或选用无歧义的 `upstream.
 运行 `config check`。
 
 指向配置上游的规则共用主缓存；
-`system` 与直连 `IP[:PORT]` 规则绕过共享缓存且不改写应答 TTL。当 `system`
+`system` 与直连 `IP[:PORT]` 规则绕过共享缓存，默认不改写应答 TTL。当 `system`
 没有可用回退服务器时直接返回 `SERVFAIL`（不触发常规回退告警）。注意：当按需
 分流工具断开连接时，`system` 返回的 `NXDOMAIN` 可能被 macOS `mDNSResponder`
 按其 SOA TTL 缓存；可执行 `sudo dscacheutil -flushcache; sudo killall -HUP mDNSResponder`
 刷新缓存。
+
+可在 `[service]` 中设置 `split_negative_ttl = 5`，限制分流 NXDOMAIN 与 NODATA
+应答中 SOA 的 TTL（含首次应答，0–600 秒），不改正向答案。路由或系统解析器变化时，
+只清除相关分流缓存。启用分流且托管接管生效时还会刷新整个 macOS DNS 缓存，五秒内
+的连续变化会合并处理。前台运行不会刷新系统缓存。
 
 缓存仅处理标准单问题递归查询，并还原每个客户端的问题段大小写。应答超过 4096
 字节不缓存，`cache_size` 最大为 16384。带 EDNS option、非零 EDNS 版本、`RD=0`

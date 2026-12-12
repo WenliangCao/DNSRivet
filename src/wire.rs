@@ -8,6 +8,8 @@ const HEADER_LEN: usize = 12;
 const TYPE_CNAME: u16 = 5;
 const TYPE_SOA: u16 = 6;
 const TYPE_OPT: u16 = 41;
+// Bound negative caching to ten minutes, even for long-lived zone SOAs.
+pub const MAX_NEGATIVE_TTL: u32 = 600;
 
 #[derive(Clone, Debug, Eq, Hash, PartialEq)]
 pub struct QueryKey {
@@ -216,6 +218,10 @@ pub fn cache_policy(message: &[u8], query_type: u16) -> Option<CachePolicy> {
         if rr.kind == TYPE_OPT && message.get(rr.ttl_offset).copied().unwrap_or(0) != 0 {
             return None;
         }
+        // Additional SIG(0) or TSIG authenticates the message, including TTLs.
+        if index >= answers + authorities && matches!(rr.kind, 24 | 250) {
+            return None;
+        }
         let in_answer = index < answers;
         let in_authority = index >= answers && index < answers + authorities;
 
@@ -243,7 +249,7 @@ pub fn cache_policy(message: &[u8], query_type: u16) -> Option<CachePolicy> {
             ttl = ttl.min(positive_min?);
         }
         return (ttl > 0).then_some(CachePolicy {
-            ttl: ttl.min(600),
+            ttl: ttl.min(MAX_NEGATIVE_TTL),
             negative_soa_ttls: soa_offsets,
         });
     }
@@ -253,6 +259,22 @@ pub fn cache_policy(message: &[u8], query_type: u16) -> Option<CachePolicy> {
         ttl: ttl.min(86_400),
         negative_soa_ttls: Vec::new(),
     })
+}
+
+/// Cap the first split reply as well as future cache hits, preserving SOA.MINIMUM.
+pub fn cap_negative_ttl(message: &mut [u8], cap: u32) {
+    if read_u16(message, 4) != Some(1) || read_u16(message, 8) == Some(0) {
+        return;
+    }
+    let Some(qtype) = skip_name(message, HEADER_LEN).and_then(|end| read_u16(message, end)) else {
+        return;
+    };
+    if let Some(policy) = cache_policy(message, qtype) {
+        let ttl = policy.ttl.min(cap).to_be_bytes();
+        for offset in policy.negative_soa_ttls {
+            message[offset..offset + 4].copy_from_slice(&ttl);
+        }
+    }
 }
 
 /// Set TC and retain the question and a minimal negotiated OPT (RFC 6891 §7).
@@ -611,6 +633,29 @@ mod tests {
         message.extend_from_slice(&4u32.to_be_bytes());
         message.extend_from_slice(&minimum.to_be_bytes());
         message
+    }
+
+    #[test]
+    fn split_cap_changes_only_negative_soa_ttl() {
+        for rcode in [0, 3] {
+            for (minimum, cap, expected) in [(3600, 5, 5u32), (3, 5, 3), (60, 0, 0)] {
+                let mut reply = negative_response(3600, minimum);
+                reply[3] = 0x80 | rcode;
+                let mut wanted = reply.clone();
+                let offset = question(1, false).len() + 6;
+                wanted[offset..offset + 4].copy_from_slice(&expected.to_be_bytes());
+                cap_negative_ttl(&mut reply, cap);
+                assert_eq!(reply, wanted);
+            }
+        }
+        let mut signed = negative_response(3600, 3600);
+        signed[11] = 1;
+        signed.extend_from_slice(&[0, 0, 250, 0, 255, 0, 0, 0, 0, 0, 0]);
+        for original in [positive_response(7, 120, true), signed] {
+            let mut reply = original.clone();
+            cap_negative_ttl(&mut reply, 5);
+            assert_eq!(reply, original);
+        }
     }
 
     #[test]
