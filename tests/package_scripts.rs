@@ -376,3 +376,206 @@ exit "$BUILD_STATUS"
     assert_eq!(failure.status.code(), Some(17));
     assert!(failure.stdout.is_empty());
 }
+
+#[test]
+fn build_release_defers_sha256sums_until_after_notarization() {
+    let build = std::fs::read_to_string(
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("scripts/build-release.sh"),
+    )
+    .unwrap();
+    assert!(!build.contains("shasum"));
+    assert!(!build.contains("> SHA256SUMS"));
+}
+
+#[test]
+fn notarize_release_validates_pair_invalidates_stale_checksums_and_writes_atomically() {
+    let manifest_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let root = TempRoot::new("notarize");
+    let scripts_dir = root.0.join("scripts");
+    let bin_dir = root.0.join("bin");
+    let dist_dir = root.0.join("dist");
+    let other_dir = root.0.join("other");
+    let zip_stage = root.0.join("zip-stage/dnsrivet-test");
+    for dir in [&scripts_dir, &bin_dir, &dist_dir, &other_dir, &zip_stage] {
+        std::fs::create_dir_all(dir).unwrap();
+    }
+
+    let fake_bin = zip_stage.join("dnsrivet");
+    std::fs::write(&fake_bin, b"#!/bin/sh\necho ok\n").unwrap();
+    std::fs::set_permissions(&fake_bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    let archive = dist_dir.join("dnsrivet-v0.4.3-macos-universal2.zip");
+    let zip_status = Command::new("/usr/bin/zip")
+        .args(["-qry", archive.to_str().unwrap(), "dnsrivet-test"])
+        .current_dir(root.0.join("zip-stage"))
+        .status()
+        .unwrap();
+    assert!(zip_status.success());
+
+    let package = dist_dir.join("DNSRivet-v0.4.3.pkg");
+    let other_archive = other_dir.join("dnsrivet-v0.4.3-macos-universal2.zip");
+    std::fs::write(&package, b"pre-staple-pkg-bytes").unwrap();
+    std::fs::copy(&archive, &other_archive).unwrap();
+
+    let log_path = root.0.join("calls.log");
+    let xcrun = bin_dir.join("xcrun");
+    let spctl = bin_dir.join("spctl");
+    let codesign = bin_dir.join("codesign");
+    std::fs::write(
+        &xcrun,
+        format!(
+            r#"#!/bin/sh
+set -eu
+printf 'xcrun %s\n' "$*" >> '{}'
+if [ "$1" = "stapler" ] && [ "$2" = "staple" ]; then
+    printf '%s' "-stapled-ticket" >> "$3"
+fi
+"#,
+            log_path.display()
+        ),
+    )
+    .unwrap();
+    std::fs::write(
+        &spctl,
+        format!(
+            r#"#!/bin/sh
+set -eu
+printf 'spctl %s\n' "$*" >> '{}'
+case "$*" in
+    *"--type execute"*)
+        if [ "${{REJECT_EXECUTE:-0}}" = "1" ]; then
+            echo "rejected by Gatekeeper" >&2
+            exit 3
+        fi
+        echo "the code is valid but does not seem to be an app" >&2
+        exit 3
+        ;;
+esac
+"#,
+            log_path.display()
+        ),
+    )
+    .unwrap();
+    std::fs::write(
+        &codesign,
+        format!(
+            "#!/bin/sh\nset -eu\nprintf 'codesign %s\\n' \"$*\" >> '{}'\n",
+            log_path.display()
+        ),
+    )
+    .unwrap();
+    for stub in [&xcrun, &spctl, &codesign] {
+        std::fs::set_permissions(stub, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+
+    std::fs::copy(
+        manifest_dir.join("scripts/release-helpers.sh"),
+        scripts_dir.join("release-helpers.sh"),
+    )
+    .unwrap();
+    let isolated_notarize =
+        std::fs::read_to_string(manifest_dir.join("scripts/notarize-release.sh"))
+            .unwrap()
+            .replace("/usr/bin/xcrun", xcrun.to_str().unwrap())
+            .replace("/usr/sbin/spctl", spctl.to_str().unwrap())
+            .replace("/usr/bin/codesign", codesign.to_str().unwrap());
+    let script = scripts_dir.join("notarize-release.sh");
+    std::fs::write(&script, isolated_notarize).unwrap();
+
+    let run_notarize = |pkg: &Path, zip: &Path, reject_execute: bool| {
+        let _ = std::fs::remove_file(&log_path);
+        Command::new("/bin/sh")
+            .arg(&script)
+            .arg(pkg)
+            .arg(zip)
+            .env("DNSRIVET_NOTARY_PROFILE", "test-profile")
+            .env("REJECT_EXECUTE", if reject_execute { "1" } else { "0" })
+            .output()
+            .unwrap()
+    };
+
+    // 1. Mismatched directories and swapped arguments fail before any xcrun call.
+    let diff_dir = run_notarize(&package, &other_archive, false);
+    assert!(!diff_dir.status.success());
+    assert!(String::from_utf8_lossy(&diff_dir.stderr).contains("same release directory"));
+    assert!(!log_path.exists());
+
+    let swapped = run_notarize(&archive, &package, false);
+    assert!(!swapped.status.success());
+    assert!(String::from_utf8_lossy(&swapped.stderr).contains(".pkg"));
+    assert!(!log_path.exists());
+
+    // 2. Unrelated or symlinked SHA256SUMS is rejected without touching it or calling xcrun.
+    let checksums = dist_dir.join("SHA256SUMS");
+    let unrelated = format!("{}  other-file.tar.gz\n", "a".repeat(64));
+    std::fs::write(&checksums, &unrelated).unwrap();
+    let rejected = run_notarize(&package, &archive, false);
+    assert!(!rejected.status.success());
+    assert!(String::from_utf8_lossy(&rejected.stderr).contains("unrelated SHA256SUMS"));
+    assert_eq!(std::fs::read_to_string(&checksums).unwrap(), unrelated);
+    assert!(!log_path.exists());
+
+    std::fs::remove_file(&checksums).unwrap();
+    let target = root.0.join("elsewhere");
+    std::fs::write(&target, b"keep").unwrap();
+    symlink(&target, &checksums).unwrap();
+    let sym_rejected = run_notarize(&package, &archive, false);
+    assert!(!sym_rejected.status.success());
+    assert!(String::from_utf8_lossy(&sym_rejected.stderr).contains("non-regular"));
+    assert!(!log_path.exists());
+    std::fs::remove_file(&checksums).unwrap();
+
+    // 3. Rerun with a stale owned SHA256SUMS that fails Gatekeeper after stapling:
+    //    the stale manifest must be gone instead of mismatching the stapled PKG.
+    let stale_sums = Command::new("/usr/bin/shasum")
+        .args([
+            "-a",
+            "256",
+            archive.file_name().unwrap().to_str().unwrap(),
+            package.file_name().unwrap().to_str().unwrap(),
+        ])
+        .current_dir(&dist_dir)
+        .output()
+        .unwrap();
+    assert!(stale_sums.status.success());
+    std::fs::write(&checksums, &stale_sums.stdout).unwrap();
+
+    let failed_gatekeeper = run_notarize(&package, &archive, true);
+    assert!(!failed_gatekeeper.status.success());
+    assert!(
+        !checksums.exists(),
+        "stale SHA256SUMS must not remain after stapling"
+    );
+
+    // 4. Successful notarization writes a verified 0644 SHA256SUMS matching post-staple bytes.
+    let ok = run_notarize(&package, &archive, false);
+    assert!(
+        ok.status.success(),
+        "notarize failed: {}",
+        String::from_utf8_lossy(&ok.stderr)
+    );
+    assert!(checksums.is_file());
+    assert_eq!(
+        std::fs::metadata(&checksums).unwrap().permissions().mode() & 0o777,
+        0o644
+    );
+    let verify = Command::new("/usr/bin/shasum")
+        .args(["-a", "256", "-c", "SHA256SUMS"])
+        .current_dir(&dist_dir)
+        .output()
+        .unwrap();
+    assert!(
+        verify.status.success(),
+        "SHA256SUMS verification failed: {}",
+        String::from_utf8_lossy(&verify.stderr)
+    );
+    // No leftover temp manifest files.
+    let entries: Vec<_> = std::fs::read_dir(&dist_dir)
+        .unwrap()
+        .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+        .collect();
+    assert!(
+        entries.iter().all(|name| !name.starts_with(".SHA256SUMS")),
+        "unexpected temp files in dist: {entries:?}"
+    );
+}

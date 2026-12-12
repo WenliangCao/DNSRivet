@@ -1,6 +1,9 @@
 #!/bin/sh
 set -eu
 
+project_root=$(CDPATH='' cd -- "$(dirname -- "$0")/.." && pwd)
+. "$project_root/scripts/release-helpers.sh"
+
 if [ "$#" -ne 2 ]; then
     echo "usage: DNSRIVET_NOTARY_PROFILE=<profile> $0 PATH.pkg PATH.zip" >&2
     exit 2
@@ -12,16 +15,20 @@ fi
 
 package=$1
 archive=$2
+checksum_dir=$(validate_release_pair "$package" "$archive")
+package_name=$(basename -- "$package")
+archive_name=$(basename -- "$archive")
+
 for artifact in "$package" "$archive"; do
-    if [ ! -f "$artifact" ]; then
-        echo "artifact not found: $artifact" >&2
-        exit 1
-    fi
     /usr/bin/xcrun notarytool submit "$artifact" \
         --keychain-profile "$DNSRIVET_NOTARY_PROFILE" \
         --wait \
         --timeout 30m
 done
+
+# Stapling mutates the PKG bytes. Remove any prior manifest for this release
+# pair before stapling so a later failure never leaves a stale SHA256SUMS.
+invalidate_release_checksums "$checksum_dir" "$archive_name" "$package_name"
 
 # Installer tickets can be stapled. ZIP tickets are looked up online by
 # Gatekeeper using the signed binary's code directory hash.
@@ -59,17 +66,9 @@ if [ "$assess_status" -ne 0 ]; then
     esac
 fi
 
-# Stapling changes the PKG bytes, so release checksums must be generated only
-# after notarization is complete.
-checksum_dir=$(CDPATH='' cd -- "$(dirname -- "$package")" && pwd -P)
-archive_dir=$(CDPATH='' cd -- "$(dirname -- "$archive")" && pwd -P)
-if [ "$archive_dir" != "$checksum_dir" ]; then
-    echo "PKG and ZIP must be in the same release directory" >&2
-    exit 1
-fi
-(
-    cd "$checksum_dir"
-    /usr/bin/shasum -a 256 "$(basename -- "$archive")" "$(basename -- "$package")" > SHA256SUMS
-)
+# Publish SHA256SUMS only after notarization, stapling, and Gatekeeper checks
+# have all passed, using a verified temp file and atomic rename.
+write_release_checksums "$checksum_dir" "$archive_name" "$package_name"
 
 echo "notarization and Gatekeeper validation passed"
+/bin/ls -lh "$archive" "$package" "$checksum_dir/SHA256SUMS"
