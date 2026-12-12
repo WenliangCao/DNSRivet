@@ -955,6 +955,20 @@ fn dhcp_resolvers(device: &str, denied: &[IpAddr]) -> Result<Vec<SocketAddr>, St
             .collect();
         servers = filter_fallback_servers(candidates, denied);
     }
+    servers.retain_mut(|addr| {
+        if let SocketAddr::V6(v6) = addr
+            && v6.ip().is_unicast_link_local()
+        {
+            let Ok(index) = if_nametoindex(device) else {
+                return false;
+            };
+            if v6.scope_id() != 0 && v6.scope_id() != index {
+                return false;
+            }
+            v6.set_scope_id(index);
+        }
+        true
+    });
     if servers.is_empty() {
         return Err("DHCP reported no usable DNS server".into());
     }
@@ -964,12 +978,23 @@ fn dhcp_resolvers(device: &str, denied: &[IpAddr]) -> Result<Vec<SocketAddr>, St
 fn parse_ipconfig_summary(text: &str) -> Vec<SocketAddr> {
     text.lines()
         .filter_map(|line| line.trim().split_once(':'))
-        .filter(|(key, _)| {
-            key.trim().starts_with("domain_name_server")
-                || key.trim().starts_with("DNS_SERVERS (23)")
-                || key.trim().starts_with("RDNSS")
+        .filter_map(|(key, value)| {
+            let key = key.trim();
+            if key.starts_with("domain_name_server") || key.starts_with("DNS_SERVERS (23)") {
+                return Some(value);
+            }
+            // macOS prints IPv6 RA option 25 as "lifetime 5400s, addr: ...".
+            // Lifetime zero withdraws an advertised resolver (RFC 8106).
+            if key.starts_with("rdnss option (25)") {
+                let (lifetime, addresses) =
+                    value.trim().strip_prefix("lifetime ")?.split_once("s,")?;
+                if lifetime.parse::<u32>().ok()? != 0 {
+                    return Some(addresses);
+                }
+            }
+            None
         })
-        .flat_map(|(_, value)| value.trim_matches([' ', '{', '}']).split([',', ' ', '\t']))
+        .flat_map(|value| value.trim_matches([' ', '{', '}']).split([',', ' ', '\t']))
         .filter_map(|token| parse_dns_socket(token).ok())
         .collect()
 }
@@ -1995,6 +2020,20 @@ resolver #1
         assert!(error.contains("switch back to"));
         let decoded: Backup = toml::from_str(&toml::to_string(&backup).unwrap()).unwrap();
         assert_eq!(decoded.location.as_deref(), Some("Home"));
+    }
+
+    #[test]
+    fn router_advertisement_dns_ignores_withdrawn_and_unrelated_options() {
+        let summary = r#"
+          rdnss option (25), length 24 (3):  lifetime 5400s, addr: 2001:db8::53
+          rdnss option (25), length 24 (3):  lifetime 0s, addr: 2001:db8::12
+          rdnss option (25), length 24 (3):  lifetime ???, addr: 2001:db8::11
+          <unknown> option (7), length 8 (1): 2001:db8::9
+        "#;
+        assert_eq!(
+            parse_ipconfig_summary(summary),
+            ["[2001:db8::53]:53".parse::<SocketAddr>().unwrap()]
+        );
     }
 
     #[test]
