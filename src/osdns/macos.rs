@@ -425,13 +425,13 @@ fn saved_fallback(backup: &Backup, denied: &[IpAddr]) -> Fallback {
     }
 }
 
+#[derive(Debug, PartialEq, Eq)]
 pub enum TickOutcome {
     /// Gate not satisfied (no backup, no marker): nothing to guard.
     NotActive,
     /// Every backed-up service still points exactly at the takeover address.
     Clean {
-        captured: Option<Vec<SocketAddr>>,
-        capture_error: Option<String>,
+        captured: Result<Vec<SocketAddr>, String>,
     },
     /// Drift was detected and corrected.
     Reasserted {
@@ -439,8 +439,7 @@ pub enum TickOutcome {
         /// Global DNS captured while takeover was lost — the only moment the
         /// current network's real resolvers are visible. Runtime-only; the
         /// restore backup is never rewritten.
-        captured: Vec<SocketAddr>,
-        capture_error: Option<String>,
+        captured: Result<Vec<SocketAddr>, String>,
     },
 }
 
@@ -476,35 +475,40 @@ pub fn watchdog_tick(server: IpAddr) -> Result<TickOutcome, String> {
         .into_iter()
         .map(str::to_string)
         .collect();
-    let capture = capture_runtime_fallback(server);
-    if drifted.is_empty() {
-        return Ok(TickOutcome::Clean {
-            captured: capture.as_ref().ok().cloned(),
-            capture_error: capture.err(),
-        });
-    }
+    reconcile_watchdog_drift(
+        drifted,
+        || capture_runtime_fallback(server),
+        |name| set_dns_servers(name, std::slice::from_ref(&expected)),
+        flush_caches,
+    )
+}
 
-    // Capture before reassert: right now scutil still shows the network's
-    // own resolvers; afterwards it will only show the loopback again.
-    let (captured, capture_error) = match capture {
-        Ok(servers) => (servers, None),
-        Err(error) => (Vec::new(), Some(error)),
-    };
+/// Capture runtime fallback before repairing drifted services so scutil still
+/// exposes the network's own resolvers. A capture failure never blocks repair.
+fn reconcile_watchdog_drift(
+    drifted: Vec<String>,
+    capture: impl FnOnce() -> Result<Vec<SocketAddr>, String>,
+    mut reassert: impl FnMut(&str) -> Result<(), String>,
+    flush: impl FnOnce(),
+) -> Result<TickOutcome, String> {
+    let captured = capture();
+    if drifted.is_empty() {
+        return Ok(TickOutcome::Clean { captured });
+    }
 
     let mut errors = Vec::new();
     for name in &drifted {
-        if let Err(err) = set_dns_servers(name, std::slice::from_ref(&expected)) {
+        if let Err(err) = reassert(name) {
             errors.push(err);
         }
     }
-    flush_caches();
+    flush();
     if !errors.is_empty() {
         return Err(format!("reassert incomplete: {}", errors.join("; ")));
     }
     Ok(TickOutcome::Reasserted {
         corrected: drifted,
         captured,
-        capture_error,
     })
 }
 
@@ -2142,5 +2146,107 @@ resolver #1
         drop(guard);
         let released = release_on_startup_failure_at(&lock_path, || Ok(true)).unwrap();
         assert!(released);
+    }
+
+    #[test]
+    fn reconcile_watchdog_drift_captures_before_repair_and_never_skips_repair_on_capture_error() {
+        use std::cell::RefCell;
+
+        let dns: SocketAddr = "192.0.2.53:53".parse().unwrap();
+        let events = RefCell::new(Vec::<String>::new());
+
+        // Clean path passes through both Ok and Err capture outcomes without modifying DNS.
+        let clean_ok = reconcile_watchdog_drift(
+            Vec::new(),
+            || Ok(vec![dns]),
+            |_| panic!("clean tick must not reassert"),
+            || panic!("clean tick must not flush"),
+        )
+        .unwrap();
+        assert_eq!(
+            clean_ok,
+            TickOutcome::Clean {
+                captured: Ok(vec![dns])
+            }
+        );
+
+        let clean_err = reconcile_watchdog_drift(
+            Vec::new(),
+            || Err("no non-loopback server".into()),
+            |_| panic!("clean tick must not reassert"),
+            || panic!("clean tick must not flush"),
+        )
+        .unwrap();
+        assert_eq!(
+            clean_err,
+            TickOutcome::Clean {
+                captured: Err("no non-loopback server".into())
+            }
+        );
+
+        // Drift path captures BEFORE reasserting, then flushes.
+        let repaired = reconcile_watchdog_drift(
+            vec!["Wi-Fi".into()],
+            || {
+                events.borrow_mut().push("capture".into());
+                Ok(vec![dns])
+            },
+            |name| {
+                events.borrow_mut().push(format!("reassert:{name}"));
+                Ok(())
+            },
+            || events.borrow_mut().push("flush".into()),
+        )
+        .unwrap();
+        assert_eq!(
+            repaired,
+            TickOutcome::Reasserted {
+                corrected: vec!["Wi-Fi".into()],
+                captured: Ok(vec![dns]),
+            }
+        );
+        assert_eq!(*events.borrow(), ["capture", "reassert:Wi-Fi", "flush"]);
+
+        // Capture failure must not prevent repairing drifted services.
+        events.borrow_mut().clear();
+        let repaired_without_capture = reconcile_watchdog_drift(
+            vec!["Wi-Fi".into(), "Ethernet".into()],
+            || {
+                events.borrow_mut().push("capture-err".into());
+                Err("scutil unavailable".into())
+            },
+            |name| {
+                events.borrow_mut().push(format!("reassert:{name}"));
+                Ok(())
+            },
+            || events.borrow_mut().push("flush".into()),
+        )
+        .unwrap();
+        assert_eq!(
+            repaired_without_capture,
+            TickOutcome::Reasserted {
+                corrected: vec!["Wi-Fi".into(), "Ethernet".into()],
+                captured: Err("scutil unavailable".into()),
+            }
+        );
+        assert_eq!(
+            *events.borrow(),
+            [
+                "capture-err",
+                "reassert:Wi-Fi",
+                "reassert:Ethernet",
+                "flush"
+            ]
+        );
+
+        // Incomplete repair returns an error even after flushing.
+        let err = reconcile_watchdog_drift(
+            vec!["Wi-Fi".into()],
+            || Ok(vec![dns]),
+            |_| Err("networksetup failed".into()),
+            || {},
+        )
+        .unwrap_err();
+        assert!(err.contains("reassert incomplete: networksetup failed"));
     }
 }

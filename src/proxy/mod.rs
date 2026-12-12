@@ -172,63 +172,102 @@ async fn watchdog_loop(server: IpAddr, resolver: Arc<Resolver>) {
         let current = before.source().is_some()
             && before == Route::current()
             && matches!(updates.has_changed(), Ok(false));
-        match outcome {
-            Ok(crate::osdns::TickOutcome::NotActive) => {
-                log::debug!("takeover watchdog idle: takeover not active");
-            }
-            Ok(crate::osdns::TickOutcome::Clean {
-                captured,
-                capture_error,
-            }) => {
-                if let Some(captured) = captured
-                    && current
-                {
-                    log::info!("runtime system DNS fallback refreshed: {captured:?}");
-                    resolver.update_system(captured);
-                } else if let Some(reason) = capture_error {
+        if let Some(period) = apply_watchdog_outcome(
+            outcome,
+            server,
+            current,
+            &resolver,
+            &mut ticks_since_reassert,
+            &mut flap_strikes,
+            &mut slow_mode,
+        ) {
+            set_watchdog_interval(&mut interval, period);
+        }
+    }
+}
+
+fn apply_watchdog_outcome(
+    outcome: Result<crate::osdns::TickOutcome, String>,
+    server: IpAddr,
+    current: bool,
+    resolver: &Resolver,
+    ticks_since_reassert: &mut Option<u32>,
+    flap_strikes: &mut u32,
+    slow_mode: &mut bool,
+) -> Option<Duration> {
+    match outcome {
+        Ok(crate::osdns::TickOutcome::NotActive) => {
+            log::debug!("takeover watchdog idle: takeover not active");
+            None
+        }
+        Ok(crate::osdns::TickOutcome::Clean { captured }) => {
+            match captured {
+                Ok(servers) if !servers.is_empty() && current => {
+                    log::info!("runtime system DNS fallback refreshed: {servers:?}");
+                    resolver.update_system(servers);
+                }
+                Ok(_) => {
+                    log::debug!(
+                        "runtime system DNS fallback not refreshed: route changed or capture empty"
+                    );
+                }
+                Err(reason) => {
                     log::debug!("runtime system DNS fallback not refreshed: {reason}");
                 }
-                if record_stable_tick(&mut ticks_since_reassert, &mut flap_strikes, &mut slow_mode)
-                {
-                    set_watchdog_interval(&mut interval, WATCHDOG_INTERVAL);
-                    log::info!("DNS settings stable again; watchdog back to normal cadence");
+            }
+            if record_stable_tick(ticks_since_reassert, flap_strikes, slow_mode) {
+                log::info!("DNS settings stable again; watchdog back to normal cadence");
+                return Some(WATCHDOG_INTERVAL);
+            }
+            None
+        }
+        Ok(crate::osdns::TickOutcome::Reasserted {
+            corrected,
+            captured,
+        }) => {
+            log::warn!(
+                "system DNS no longer pointed at {server} on {corrected:?}; takeover reasserted"
+            );
+            match captured {
+                Ok(servers) if !servers.is_empty() && current => {
+                    log::info!("runtime system DNS fallback refreshed: {servers:?}");
+                    resolver.update_system(servers);
+                }
+                Ok(servers) if servers.is_empty() => {
+                    log::warn!(
+                        "could not capture the current network DNS; keeping the previous fallback list: no usable DNS server was reported"
+                    );
+                }
+                Ok(_) => {
+                    log::debug!(
+                        "runtime system DNS fallback discarded: route or fallback changed during probe"
+                    );
+                }
+                Err(reason) => {
+                    log::warn!(
+                        "could not capture the current network DNS; keeping the previous fallback list: {reason}"
+                    );
                 }
             }
-            Ok(crate::osdns::TickOutcome::Reasserted {
-                corrected,
-                captured,
-                capture_error,
-            }) => {
+            *flap_strikes = if ticks_since_reassert.is_some() {
+                *flap_strikes + 1
+            } else {
+                1
+            };
+            *ticks_since_reassert = Some(0);
+            if *flap_strikes >= FLAP_STRIKES && !*slow_mode {
+                *slow_mode = true;
                 log::warn!(
-                    "system DNS no longer pointed at {server} on {corrected:?}; takeover reasserted"
+                    "DNS settings keep being rewritten externally; another DNS manager may be active — checking every {}s from now on",
+                    WATCHDOG_SLOW_INTERVAL.as_secs()
                 );
-                if captured.is_empty() {
-                    log::warn!(
-                        "could not capture the current network DNS; keeping the previous fallback list: {}",
-                        capture_error
-                            .as_deref()
-                            .unwrap_or("no usable DNS server was reported")
-                    );
-                } else if current {
-                    log::info!("runtime system DNS fallback refreshed: {captured:?}");
-                    resolver.update_system(captured);
-                }
-                flap_strikes = if ticks_since_reassert.is_some() {
-                    flap_strikes + 1
-                } else {
-                    1
-                };
-                ticks_since_reassert = Some(0);
-                if flap_strikes >= FLAP_STRIKES && !slow_mode {
-                    slow_mode = true;
-                    set_watchdog_interval(&mut interval, WATCHDOG_SLOW_INTERVAL);
-                    log::warn!(
-                        "DNS settings keep being rewritten externally; another DNS manager may be active — checking every {}s from now on",
-                        WATCHDOG_SLOW_INTERVAL.as_secs()
-                    );
-                }
+                return Some(WATCHDOG_SLOW_INTERVAL);
             }
-            Err(err) => log::warn!("takeover watchdog: {err}"),
+            None
+        }
+        Err(err) => {
+            log::warn!("takeover watchdog: {err}");
+            None
         }
     }
 }
@@ -1952,5 +1991,163 @@ mod tests {
         );
 
         responder.abort();
+    }
+
+    #[test]
+    fn watchdog_outcome_updates_fallback_only_when_current_and_manages_flap_cadence() {
+        let initial: SocketAddr = "192.0.2.1:53".parse().unwrap();
+        let refreshed: SocketAddr = "192.0.2.2:53".parse().unwrap();
+        let reasserted: SocketAddr = "192.0.2.3:53".parse().unwrap();
+        let server: IpAddr = "127.0.0.1".parse().unwrap();
+
+        let manager = Arc::new(Manager::new(vec![], &[], vec![initial]).unwrap());
+        let resolver = test_resolver(
+            manager.clone(),
+            Cache::new(true, 4),
+            Arc::new(Semaphore::new(4)),
+        );
+        let fallback = || manager.system_updates().borrow().clone();
+
+        let mut ticks = None;
+        let mut strikes = 0;
+        let mut slow = false;
+
+        // Clean + Err / empty / stale route must keep the existing fallback list.
+        for (captured, current) in [
+            (Err("no non-loopback DNS".into()), true),
+            (Ok(Vec::new()), true),
+            (Ok(vec![refreshed]), false),
+        ] {
+            assert_eq!(
+                apply_watchdog_outcome(
+                    Ok(crate::osdns::TickOutcome::Clean { captured }),
+                    server,
+                    current,
+                    &resolver,
+                    &mut ticks,
+                    &mut strikes,
+                    &mut slow,
+                ),
+                None
+            );
+            assert_eq!(fallback(), vec![initial]);
+        }
+
+        // Clean + Ok + current refreshes fallback.
+        assert_eq!(
+            apply_watchdog_outcome(
+                Ok(crate::osdns::TickOutcome::Clean {
+                    captured: Ok(vec![refreshed])
+                }),
+                server,
+                true,
+                &resolver,
+                &mut ticks,
+                &mut strikes,
+                &mut slow,
+            ),
+            None
+        );
+        assert_eq!(fallback(), vec![refreshed]);
+
+        // Reasserted + Err or stale route keeps previous fallback; Reasserted + Ok + current updates.
+        assert_eq!(
+            apply_watchdog_outcome(
+                Ok(crate::osdns::TickOutcome::Reasserted {
+                    corrected: vec!["Wi-Fi".into()],
+                    captured: Err("scutil failed".into()),
+                }),
+                server,
+                true,
+                &resolver,
+                &mut ticks,
+                &mut strikes,
+                &mut slow,
+            ),
+            None
+        );
+        assert_eq!(fallback(), vec![refreshed]);
+
+        assert_eq!(
+            apply_watchdog_outcome(
+                Ok(crate::osdns::TickOutcome::Reasserted {
+                    corrected: vec!["Wi-Fi".into()],
+                    captured: Ok(vec![reasserted]),
+                }),
+                server,
+                false,
+                &resolver,
+                &mut ticks,
+                &mut strikes,
+                &mut slow,
+            ),
+            None
+        );
+        assert_eq!(fallback(), vec![refreshed]);
+
+        // Third reassert triggers slow cadence and refreshes when current.
+        assert_eq!(
+            apply_watchdog_outcome(
+                Ok(crate::osdns::TickOutcome::Reasserted {
+                    corrected: vec!["Wi-Fi".into()],
+                    captured: Ok(vec![reasserted]),
+                }),
+                server,
+                true,
+                &resolver,
+                &mut ticks,
+                &mut strikes,
+                &mut slow,
+            ),
+            Some(WATCHDOG_SLOW_INTERVAL)
+        );
+        assert!(slow);
+        assert_eq!(fallback(), vec![reasserted]);
+
+        // NotActive and outer Err must not touch fallback or flap recovery.
+        assert_eq!(
+            apply_watchdog_outcome(
+                Ok(crate::osdns::TickOutcome::NotActive),
+                server,
+                true,
+                &resolver,
+                &mut ticks,
+                &mut strikes,
+                &mut slow,
+            ),
+            None
+        );
+        assert_eq!(
+            apply_watchdog_outcome(
+                Err("reassert incomplete".into()),
+                server,
+                true,
+                &resolver,
+                &mut ticks,
+                &mut strikes,
+                &mut slow,
+            ),
+            None
+        );
+        assert!(slow);
+        assert_eq!(fallback(), vec![reasserted]);
+
+        // FLAP_WINDOW_TICKS consecutive Clean ticks restore normal cadence.
+        for step in 1..=FLAP_WINDOW_TICKS {
+            let next_period = apply_watchdog_outcome(
+                Ok(crate::osdns::TickOutcome::Clean {
+                    captured: Err("only loopback".into()),
+                }),
+                server,
+                true,
+                &resolver,
+                &mut ticks,
+                &mut strikes,
+                &mut slow,
+            );
+            let expected = (step == FLAP_WINDOW_TICKS).then_some(WATCHDOG_INTERVAL);
+            assert_eq!(next_period, expected);
+        }
+        assert!(!slow);
     }
 }
