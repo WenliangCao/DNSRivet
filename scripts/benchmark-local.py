@@ -191,6 +191,9 @@ def main():
     args = parser.parse_args()
     if args.queries < 1 or args.samples < 1 or any(not 1 <= n <= 128 for n in args.concurrency):
         parser.error("positive query/sample counts and concurrency between 1 and 128 are required")
+    # Each TCP worker owns one persistent connection. UDP workers share a socket.
+    if "tcp-cached" in args.mode and any(n > 64 for n in args.concurrency):
+        parser.error("tcp-cached concurrency cannot exceed 64 (server TCP connection limit)")
     asyncio.run(benchmark(args))
 
 
