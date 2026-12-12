@@ -518,7 +518,7 @@ async fn resolve_query(
         let max_payload = meta
             .as_ref()
             .map_or_else(|| wire::udp_payload_size(query), |meta| meta.udp_size);
-        wire::truncate_to(&mut response, max_payload);
+        wire::truncate_to(&mut response, max_payload, query);
     }
     response
 }
@@ -1227,6 +1227,51 @@ mod tests {
             }
             let _ = sock.send_to(&resp, peer).await;
         }
+    }
+
+    #[tokio::test]
+    async fn truncated_edns_cache_hits_keep_opt_and_tcp_retries_get_full_data() {
+        let server = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let config = crate::config::load_text(&format!(
+            "[upstream.0]\nendpoint = '{}'\ntimeout = 500\n",
+            server.local_addr().unwrap()
+        ))
+        .unwrap()
+        .config;
+        let manager = Manager::new(config.upstreams, &[], Vec::new()).unwrap();
+        let cache = Cache::new(true, 1);
+        let mut query = named_a_query(1, &[b"big", b"test"]);
+        let end = query.len();
+        query[11] = 1;
+        query.extend_from_slice(&[0, 0, 41, 2, 0, 0, 0, 0, 0, 0, 0]);
+        let task = tokio::spawn(async move {
+            let mut buf = [0; 512];
+            let (_, peer) = server.recv_from(&mut buf).await.unwrap();
+            let mut response = buf[..end].to_vec();
+            response[2] = 0x81;
+            response[3] = 0x80;
+            response[7] = 32;
+            for _ in 0..32 {
+                response
+                    .extend_from_slice(&[0xc0, 12, 0, 1, 0, 1, 0, 0, 0, 60, 0, 4, 192, 0, 2, 1]);
+            }
+            response.extend_from_slice(&[0, 0, 41, 16, 0, 0, 0, 0, 0, 0, 0]);
+            server.send_to(&response, peer).await.unwrap();
+        });
+        for id in [1, 2] {
+            query[1] = id;
+            let response = resolve_query(&manager, &cache, &[], &query, false).await;
+            assert_eq!(response[1], id);
+            assert_ne!(response[2] & 2, 0);
+            assert_eq!(&response[6..12], &[0, 0, 0, 0, 0, 1]);
+            assert_eq!(&response[end..], &[0, 0, 41, 16, 0, 0, 0, 0, 0, 0, 0]);
+            assert!(response.len() <= 512);
+        }
+        task.await.unwrap();
+        let full = resolve_query(&manager, &cache, &[], &query, true).await;
+        assert_eq!(full[2] & 2, 0);
+        assert_eq!(full[7], 32);
+        assert_eq!(full.len(), end + 32 * 16 + 11);
     }
 
     #[tokio::test]
