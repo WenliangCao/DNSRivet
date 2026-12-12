@@ -39,9 +39,18 @@ pub fn start(
         }
     }
 
-    let installed_config = install_config(config_path, generated_config)?;
-    let loaded = config::load(&installed_config)
-        .map_err(|e| format!("{}: {e}", installed_config.display()))?;
+    let destination = Path::new(CONFIG_PATH);
+    let (replacement, loaded) = match config_candidate(config_path, generated_config)? {
+        Some((bytes, loaded)) => (Some(bytes), loaded),
+        None if destination.is_file() => (
+            None,
+            config::load(destination).map_err(|e| format!("{}: {e}", destination.display()))?,
+        ),
+        None => return Err(
+            "no system config found; pass --config PATH or at least one --upstream TYPE=ENDPOINT"
+                .into(),
+        ),
+    };
     let dns_ip = takeover_address(&loaded.config.listeners)?;
 
     // Hold all sockets until the plist is ready. This detects existing DNS
@@ -53,36 +62,29 @@ pub fn start(
         .map_err(|e| format!("resolve current executable: {e}"))?;
     let binary = install_binary(&current_binary)?;
     install_command(&binary, &current_binary)?;
-    launchd::write_plist(&binary, &installed_config)?;
-    drop(listeners);
+    start_config_transaction(destination, replacement.as_deref(), || {
+        launchd::write_plist(&binary, destination).map_err(StartFailure::Stopped)?;
+        drop(listeners);
 
-    launchd::set_enabled(true)?;
-    if let Err(err) = launchd::bootstrap() {
-        let _ = launchd::remove_plist();
-        return Err(err);
-    }
+        let cleanup =
+            |err: String| cleanup_failed_start(&err, launchd::bootout, launchd::remove_plist);
+        launchd::set_enabled(true)
+            .and_then(|()| launchd::bootstrap())
+            .map_err(cleanup)?;
+        let probe_addr = SocketAddr::new(dns_ip, 53);
+        wait_for_dns(probe_addr, Duration::from_secs(15))
+            .map_err(|err| cleanup(format!("service started but failed its DNS probe: {err}")))?;
 
-    let probe_addr = SocketAddr::new(dns_ip, 53);
-    if let Err(err) = wait_for_dns(probe_addr, Duration::from_secs(15)) {
-        return Err(cleanup_failed_start(
-            &format!("service started but failed its DNS probe: {err}"),
-            launchd::bootout,
-            launchd::remove_plist,
-        ));
-    }
-
-    if let Err(err) = osdns::take_over(dns_ip) {
-        if osdns::backup_exists() {
-            return Err(format!(
-                "DNS takeover failed and rollback was incomplete: {err}; the service was left running so any network service still using {dns_ip} can resolve—run `dnsrivet stop` to retry restoration"
-            ));
+        if let Err(err) = osdns::take_over(dns_ip) {
+            if osdns::backup_exists() {
+                return Err(StartFailure::Retain(format!(
+                    "DNS takeover failed and rollback was incomplete: {err}; the service was left running so any network service still using {dns_ip} can resolve—run `dnsrivet stop` to retry restoration"
+                )));
+            }
+            return Err(cleanup(format!("DNS takeover failed: {err}")));
         }
-        return Err(cleanup_failed_start(
-            &format!("DNS takeover failed: {err}"),
-            launchd::bootout,
-            launchd::remove_plist,
-        ));
-    }
+        Ok(())
+    })?;
 
     Ok(format!(
         "service started; system DNS now uses {dns_ip} (backup: {})",
@@ -90,18 +92,24 @@ pub fn start(
     ))
 }
 
+enum StartFailure {
+    Stopped(String),
+    // A live service may still depend on the replacement.
+    Retain(String),
+}
+
 fn cleanup_failed_start(
     failure: &str,
     stop: impl FnOnce() -> Result<bool, String>,
     remove_plist: impl FnOnce() -> Result<(), String>,
-) -> String {
+) -> StartFailure {
     let stopped = match stop() {
         Ok(stopped) => stopped,
         Err(err) => {
-            return format!(
+            return StartFailure::Retain(format!(
                 "{failure}; could not stop service: {err}; service may still be running, \
                  so the launchd plist was retained; run `dnsrivet stop` to retry"
-            );
+            ));
         }
     };
     let status = if stopped {
@@ -109,10 +117,10 @@ fn cleanup_failed_start(
     } else {
         "service was not loaded"
     };
-    match remove_plist() {
+    StartFailure::Stopped(match remove_plist() {
         Ok(()) => format!("{failure}; {status}"),
         Err(err) => format!("{failure}; {status}; could not remove launchd plist: {err}"),
-    }
+    })
 }
 
 pub fn stop() -> Result<String, String> {
@@ -145,7 +153,7 @@ pub fn restart(
     }
     refresh_installed_binary()?;
     if config_path.is_some() || generated_config.is_some() {
-        let replacement = config_bytes(config_path, generated_config)?
+        let (replacement, _) = config_candidate(config_path, generated_config)?
             .expect("replacement requested when a config source is present");
         return restart_with_config(&replacement);
     }
@@ -295,23 +303,53 @@ fn require_root() -> Result<(), String> {
     }
 }
 
-fn install_config(explicit: Option<PathBuf>, generated: Option<String>) -> Result<PathBuf, String> {
-    let destination = Path::new(CONFIG_PATH);
-    if let Some(bytes) = config_bytes(explicit, generated)? {
-        write_config(destination, &bytes)?;
-    } else if !destination.is_file() {
-        return Err(
-            "no system config found; pass --config PATH or at least one --upstream TYPE=ENDPOINT"
-                .into(),
-        );
+fn start_config_transaction(
+    destination: &Path,
+    replacement: Option<&[u8]>,
+    activate: impl FnOnce() -> Result<(), StartFailure>,
+) -> Result<(), String> {
+    let previous = if let Some(bytes) = replacement {
+        let saved = match std::fs::read(destination) {
+            Ok(bytes) => Some(bytes),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => None,
+            Err(err) => {
+                return Err(format!(
+                    "read installed config {}: {err}",
+                    destination.display()
+                ));
+            }
+        };
+        write_config(destination, bytes)?;
+        saved
+    } else {
+        None
+    };
+    let failure = match activate() {
+        Ok(()) => return Ok(()),
+        Err(StartFailure::Retain(err)) if replacement.is_some() => {
+            return Err(format!("{err}; replacement configuration retained"));
+        }
+        Err(StartFailure::Retain(err)) => return Err(err),
+        Err(StartFailure::Stopped(err)) if replacement.is_none() => return Err(err),
+        Err(StartFailure::Stopped(err)) => err,
+    };
+    let rollback = match previous {
+        Some(bytes) => write_config(destination, &bytes),
+        None => std::fs::remove_file(destination).map_err(|e| e.to_string()),
+    };
+    match rollback {
+        Ok(()) => Err(format!("{failure}; configuration change rolled back")),
+        Err(err) => Err(format!(
+            "{failure}; configuration rollback failed for {}: {err}",
+            destination.display()
+        )),
     }
-    Ok(destination.to_path_buf())
 }
 
-fn config_bytes(
+fn config_candidate(
     explicit: Option<PathBuf>,
     generated: Option<String>,
-) -> Result<Option<Vec<u8>>, String> {
+) -> Result<Option<(Vec<u8>, config::Loaded)>, String> {
     match (explicit, generated) {
         (Some(_), Some(_)) => Err("config path and generated config cannot be combined".into()),
         (Some(path), None) => {
@@ -322,12 +360,12 @@ fn config_bytes(
                 std::fs::read(&path).map_err(|e| format!("read config {}: {e}", path.display()))?;
             let text = std::str::from_utf8(&bytes)
                 .map_err(|e| format!("{} is not UTF-8: {e}", path.display()))?;
-            config::load_text(text).map_err(|e| format!("{}: {e}", path.display()))?;
-            Ok(Some(bytes))
+            let loaded = config::load_text(text).map_err(|e| format!("{}: {e}", path.display()))?;
+            Ok(Some((bytes, loaded)))
         }
         (None, Some(text)) => {
-            config::load_text(&text)?;
-            Ok(Some(text.into_bytes()))
+            let loaded = config::load_text(&text)?;
+            Ok(Some((text.into_bytes(), loaded)))
         }
         (None, None) => Ok(None),
     }
@@ -388,8 +426,6 @@ fn restart_config_transaction(
 }
 
 fn write_config(path: &Path, bytes: &[u8]) -> Result<(), String> {
-    std::fs::create_dir_all(SUPPORT_DIR)
-        .map_err(|e| format!("create support directory {SUPPORT_DIR}: {e}"))?;
     atomic_file::write(path, 0o600, |file, _| file.write_all(bytes))
         .map_err(|e| format!("install config {}: {e}", path.display()))
 }
@@ -746,12 +782,60 @@ mod tests {
     }
 
     #[test]
+    fn start_rolls_back_only_after_a_confirmed_stop() {
+        let root = std::env::temp_dir().join(format!(
+            "dnsrivet-start-test-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir(&root).unwrap();
+        let path = root.join("config.toml");
+        let read = || std::fs::read(&path).unwrap();
+        let old = b"# installed\r\n  ";
+        let new = b"# candidate\n";
+        let error = start_config_transaction(&path, Some(new), || {
+            assert_eq!(read(), new);
+            Err(StartFailure::Stopped("bootstrap failed".into()))
+        })
+        .unwrap_err();
+        assert!(error.contains("bootstrap failed"));
+        assert!(!path.exists());
+        std::fs::write(&path, old).unwrap();
+        for failure in ["bootstrap", "probe", "takeover"] {
+            start_config_transaction(&path, Some(new), || {
+                assert_eq!(read(), new);
+                Err(cleanup_failed_start(failure, || Ok(true), || Ok(())))
+            })
+            .unwrap_err();
+            assert_eq!(read(), old);
+        }
+        start_config_transaction(&path, None, || Err(StartFailure::Stopped("probe".into())))
+            .unwrap_err();
+        assert_eq!(read(), old);
+        let error = start_config_transaction(&path, Some(new), || {
+            Err(StartFailure::Retain("still running".into()))
+        })
+        .unwrap_err();
+        assert!(error.contains("configuration retained"));
+        assert_eq!(read(), new);
+        start_config_transaction(&path, Some(old), || Ok(())).unwrap();
+        assert_eq!(read(), old);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
     fn failed_start_keeps_plist_when_stopping_fails() {
         let error = cleanup_failed_start(
             "DNS takeover failed: original error",
             || Err("launchctl bootout failed".into()),
             || panic!("must retain the plist while the service may still be running"),
         );
+        let StartFailure::Retain(error) = error else {
+            panic!()
+        };
         assert!(error.contains("DNS takeover failed: original error"));
         assert!(error.contains("launchctl bootout failed"));
         assert!(error.contains("service may still be running"));
@@ -781,6 +865,9 @@ mod tests {
                     Ok(())
                 },
             );
+            let StartFailure::Stopped(error) = error else {
+                panic!()
+            };
             assert!(removed);
             assert!(error.contains("DNS probe failed"));
             assert!(error.contains(if stopped {
@@ -798,6 +885,9 @@ mod tests {
             || Ok(true),
             || Err("permission denied".into()),
         );
+        let StartFailure::Stopped(error) = error else {
+            panic!()
+        };
         assert!(error.contains("DNS probe failed"));
         assert!(error.contains("service was stopped"));
         assert!(error.contains("could not remove launchd plist: permission denied"));
