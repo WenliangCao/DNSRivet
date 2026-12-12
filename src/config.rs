@@ -99,8 +99,6 @@ pub enum SplitTarget {
     System,
     Upstream(usize),
     Direct(SocketAddr),
-    /// Index into the current generation of interface-bound resolvers.
-    Scoped(usize),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -205,13 +203,12 @@ impl Config {
             (_, Some(index)) => &routes[index].suffix,
             _ => "default",
         };
-        let target = rule
-            .map(|rule| rule.target)
-            .or_else(|| scoped.map(SplitTarget::Scoped));
-        let (destination, transport) = match target {
-            Some(SplitTarget::Direct(addr)) => (addr.to_string(), "UDP/TCP".into()),
-            Some(SplitTarget::System) => ("system".into(), "UDP/TCP".into()),
-            Some(SplitTarget::Scoped(index)) => {
+        let target = rule.map(|rule| rule.target);
+        let split = target.is_some() || scoped.is_some();
+        let (destination, transport) = match (target, scoped) {
+            (Some(SplitTarget::Direct(addr)), _) => (addr.to_string(), "UDP/TCP".into()),
+            (Some(SplitTarget::System), _) => ("system".into(), "UDP/TCP".into()),
+            (None, Some(index)) => {
                 let route = &routes[index];
                 let destination = if route.servers.is_empty() {
                     "unavailable".into()
@@ -225,11 +222,11 @@ impl Config {
                 };
                 (format!("{kind} {destination}"), "UDP/TCP".into())
             }
-            Some(SplitTarget::Upstream(index)) => (
+            (Some(SplitTarget::Upstream(index)), _) => (
                 self.upstream_keys[index].clone(),
                 self.upstreams[index].proto.as_str().to_string(),
             ),
-            None => (
+            (None, None) => (
                 self.upstream_keys.join(" -> "),
                 self.upstreams
                     .iter()
@@ -239,15 +236,14 @@ impl Config {
             ),
         };
         let cache = if self.service.cache_enable
-            && !matches!(
-                target,
-                Some(SplitTarget::System | SplitTarget::Direct(_) | SplitTarget::Scoped(_))
-            ) {
+            && scoped.is_none()
+            && !matches!(target, Some(SplitTarget::System | SplitTarget::Direct(_)))
+        {
             "eligible"
         } else {
             "bypass"
         };
-        let fallback = if target.is_some() {
+        let fallback = if split {
             "disabled"
         } else {
             "system if all upstreams fail to answer"
@@ -255,9 +251,7 @@ impl Config {
         let mut output = format!(
             "Domain       {domain}\nMatched      {matched}\nTarget       {destination}\nTransport    {transport}\nCache        {cache}\nFallback     {fallback}"
         );
-        if target.is_some()
-            && let Some(cap) = self.service.split_negative_ttl
-        {
+        if split && let Some(cap) = self.service.split_negative_ttl {
             output.push_str(&format!("\nNegative TTL <= {cap}s"));
         }
         Ok(output)

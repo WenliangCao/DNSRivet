@@ -43,6 +43,15 @@ impl Cache {
             return;
         }
         self.generation.fetch_add(1, Ordering::Relaxed);
+        self.evict(rules);
+    }
+
+    /// Scoped requests track their effective route separately. Evict affected
+    /// entries without retiring unrelated in-flight split queries.
+    pub fn evict(&self, rules: &[impl AsRef<str>]) {
+        if rules.is_empty() {
+            return;
+        }
         if let Some(entries) = &self.entries {
             entries
                 .lock()

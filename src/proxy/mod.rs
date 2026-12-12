@@ -6,6 +6,7 @@ mod network;
 pub(crate) use network::Route;
 
 use crate::config::{Config, SplitRule, SplitTarget};
+use crate::osdns::ScopedRoute;
 use crate::upstream::Manager;
 use crate::wire;
 use cache::Cache;
@@ -268,14 +269,17 @@ impl Resolver {
             return;
         }
         let previous = active.send_replace(next);
-        self.cache.invalidate(&previous);
-        self.cache.invalidate(&active.borrow());
+        self.cache.evict(&previous);
+        self.cache.evict(&active.borrow());
         self.flush.notify_one();
     }
 
     fn update_system(&self, servers: Vec<SocketAddr>) {
-        if self.manager.set_system_fallback(servers) {
-            self.invalidate_split();
+        if self.manager.set_system_fallback(servers) && !self.rules.is_empty() {
+            // System requests observe the resolver list directly. A new list
+            // alone does not change an explicit upstream or direct target.
+            self.cache.evict(&self.rules);
+            self.flush.notify_one();
         }
     }
 
@@ -468,21 +472,32 @@ fn tcp_frame(query: &[u8], mut response: Vec<u8>) -> Vec<u8> {
     framed
 }
 
-/// A miss carries the chosen route and the already parsed cache key.
+#[derive(Debug, PartialEq, Eq)]
+enum Destination {
+    Default,
+    Manual(SplitTarget),
+    // A table index can refer to a different tunnel after a refresh.
+    Scoped(Box<ScopedRoute>),
+}
+
 struct Miss {
     generation: u64,
-    target: Option<SplitTarget>,
+    target: Destination,
     meta: Option<wire::QueryMeta>,
 }
 
-fn scoped_index(query: &[u8], routes: &[crate::osdns::ScopedRoute]) -> Result<Option<usize>, u8> {
+fn scoped_route<'a>(
+    query: &[u8],
+    routes: &'a [ScopedRoute],
+) -> Result<Option<&'a ScopedRoute>, u8> {
     let Some(index) = wire::match_domain_suffix(query, routes) else {
         return Ok(None);
     };
-    if routes[index].suffix == crate::osdns::NAT64_NAME && !wire::nat64_discovery(query)? {
+    let route = &routes[index];
+    if route.suffix == crate::osdns::NAT64_NAME && !wire::nat64_discovery(query)? {
         return Ok(None);
     }
-    Ok(Some(index))
+    Ok(Some(route))
 }
 
 /// None means the reply is ready in `response`; misses leave it untouched.
@@ -499,21 +514,24 @@ fn lookup(
         return None;
     }
     let target = if let Some(i) = wire::match_domain_suffix(query, rules) {
-        Some(rules[i].target)
+        Destination::Manual(rules[i].target)
     } else if let Some(active) = &manager.scoped {
-        match scoped_index(query, &active.borrow()) {
-            Ok(index) => index.map(SplitTarget::Scoped),
+        match scoped_route(query, &active.borrow()) {
+            Ok(Some(route)) => Destination::Scoped(Box::new(route.clone())),
+            Ok(None) => Destination::Default,
             Err(rcode) => {
                 *response = wire::error_response(query, rcode);
                 return None;
             }
         }
     } else {
-        None
+        Destination::Default
     };
     let meta = match target {
-        Some(SplitTarget::System | SplitTarget::Direct(_) | SplitTarget::Scoped(_)) => None,
-        _ => cache.query_meta(query),
+        Destination::Default | Destination::Manual(SplitTarget::Upstream(_)) => {
+            cache.query_meta(query)
+        }
+        _ => None,
     };
     if let Some(parsed) = &meta
         && cache.get_into(parsed, [query[0], query[1]], response)
@@ -555,28 +573,51 @@ impl Miss {
         query: &[u8],
         client_tcp: bool,
     ) -> Vec<u8> {
-        if self.generation != cache.generation() {
-            return wire::servfail_response(query);
-        }
-        let answer = match self.target {
-            Some(target) => manager.forward_split(query, client_tcp, target).await,
-            None => manager.forward_answer(query, client_tcp).await,
+        let answer = match &self.target {
+            Destination::Manual(target) => {
+                if self.generation != cache.generation() {
+                    return wire::servfail_response(query);
+                }
+                let result = manager.forward_split(query, client_tcp, *target).await;
+                if self.generation != cache.generation() {
+                    return wire::servfail_response(query);
+                }
+                result
+            }
+            target => {
+                let selected = match target {
+                    Destination::Scoped(route) => Some(route.as_ref()),
+                    _ => None,
+                };
+                let request = async {
+                    match selected {
+                        Some(route) => manager.forward_scoped(query, client_tcp, route).await,
+                        None => manager.forward_answer(query, client_tcp).await,
+                    }
+                };
+                if let Some(active) = &manager.scoped {
+                    // wait_for checks the current snapshot before waiting. Poll it
+                    // first to catch changes during the UDP task handoff as well.
+                    let mut updates = active.subscribe();
+                    tokio::select! {
+                        biased;
+                        _ = updates.wait_for(|routes| scoped_route(query, routes) != Ok(selected)) => None,
+                        answer = request => answer,
+                    }
+                } else {
+                    request.await
+                }
+            }
         };
         let Some(mut answer) = answer else {
             return wire::servfail_response(query);
         };
-        if self.generation != cache.generation()
-            && (self.target.is_some() || manager.scoped.is_some())
-        {
-            return wire::servfail_response(query);
-        }
-        if self.target.is_some()
+        if self.target != Destination::Default
             && let Some(cap) = cache.split_negative_ttl
         {
             wire::cap_negative_ttl(&mut answer.bytes, cap);
         }
         if answer.cacheable
-            && self.generation == cache.generation()
             && let Some(meta) = &self.meta
         {
             cache.insert(meta, &answer.bytes);
@@ -1321,6 +1362,97 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn in_flight_queries_follow_effective_routes_across_scoped_refreshes() {
+        let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let addr = socket.local_addr().unwrap();
+        let config = crate::config::load_text(&format!("[upstream.0]\nendpoint='{addr}'"))
+            .unwrap()
+            .config;
+        let mut manager = Manager::new(config.upstreams, &[], vec![]).unwrap();
+        manager.scoped = Some(tokio::sync::watch::Sender::new(Vec::new()));
+        let mut r = test_resolver(
+            Arc::new(manager),
+            Cache::new(true, 4),
+            Arc::new(Semaphore::new(1)),
+        );
+        let query = named_a_query(7, &[b"host", b"corp"]);
+        let vpn = ScopedRoute {
+            suffix: "corp".into(),
+            interface: std::num::NonZeroU32::new(nix::net::if_::if_nametoindex("lo0").unwrap()),
+            servers: vec![addr],
+        };
+        let other = ScopedRoute {
+            suffix: "unrelated".into(),
+            ..vpn.clone()
+        };
+        let new_dns = ScopedRoute {
+            servers: vec!["127.0.0.1:1".parse().unwrap()],
+            ..vpn.clone()
+        };
+        let new_link = ScopedRoute {
+            interface: Some(std::num::NonZeroU32::MAX),
+            ..vpn.clone()
+        };
+        let mut buf = [0; 512];
+        for (before, after, expected) in [
+            (vec![], vec![other.clone()], 0),
+            (vec![], vec![vpn.clone()], 2),
+            (vec![vpn.clone()], vec![other.clone(), vpn.clone()], 0),
+            (vec![vpn.clone()], vec![new_dns], 2),
+            (vec![vpn.clone()], vec![new_link], 2),
+            (vec![vpn.clone()], vec![], 2),
+        ] {
+            r.update_scoped(before);
+            let request = resolve_query(&r.manager, &r.cache, &[], &query, false);
+            let upstream = async {
+                let (n, peer) =
+                    tokio::time::timeout(Duration::from_secs(2), socket.recv_from(&mut buf))
+                        .await
+                        .unwrap()
+                        .unwrap();
+                // Publish only after the actual datagram, before replying.
+                r.update_scoped(after);
+                buf[2] |= 0x80;
+                socket.send_to(&buf[..n], peer).await.unwrap();
+            };
+            let (response, ()) = tokio::join!(request, upstream);
+            assert_eq!(response[3] & 15, expected);
+        }
+
+        // UDP may also queue a miss before polling the forwarding future.
+        r.update_scoped(vec![vpn.clone()]);
+        let miss = lookup(&r.manager, &r.cache, &[], &query, false, &mut Vec::new()).unwrap();
+        r.update_scoped(vec![other]);
+        assert_eq!(
+            miss.forward(&r.manager, &r.cache, &query, false).await[3] & 15,
+            2
+        );
+        assert!(socket.try_recv_from(&mut buf).is_err());
+
+        // An explicit upstream stays in force across system and VPN updates.
+        let r = Arc::get_mut(&mut r).unwrap();
+        r.rules.push(SplitRule {
+            suffix: "corp".into(),
+            target: SplitTarget::Upstream(0),
+        });
+        let miss = lookup(
+            &r.manager,
+            &r.cache,
+            &r.rules,
+            &query,
+            false,
+            &mut Vec::new(),
+        )
+        .unwrap();
+        r.update_system(vec![addr]);
+        r.update_scoped(vec![vpn]);
+        let task = tokio::spawn(counting_responder(Arc::new(socket), 0, 60, Arc::default()));
+        let reply = miss.forward(&r.manager, &r.cache, &query, false).await;
+        assert_eq!(reply[3] & 15, 0);
+        task.abort();
+    }
+
+    #[tokio::test]
     async fn vpn_discovery_replaces_cached_answers_and_never_uses_default_on_failure() {
         let public = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
         let vpn = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
@@ -1365,7 +1497,7 @@ mod tests {
             &mut Vec::new(),
         )
         .unwrap();
-        assert_eq!(forced.target, Some(SplitTarget::System));
+        assert_eq!(forced.target, Destination::Manual(SplitTarget::System));
         vpn_route.servers.clear();
         r.update_scoped(vec![vpn_route]);
         assert_eq!(ask().await[3] & 15, 2);
@@ -1389,7 +1521,7 @@ mod tests {
             interface: std::num::NonZeroU32::new(nix::net::if_::if_nametoindex("lo0").unwrap()),
             servers: vec![addr],
         };
-        manager.scoped = Some(tokio::sync::watch::Sender::new(vec![route]));
+        manager.scoped = Some(tokio::sync::watch::Sender::new(vec![route.clone()]));
         let cache = Cache::new(true, 4);
         let mut query = named_a_query(7, &[b"IPv4only", b"arpa"]);
         let target = |q: &[u8], rules: &[SplitRule]| {
@@ -1397,10 +1529,13 @@ mod tests {
                 .unwrap()
                 .target
         };
-        assert_eq!(target(&query, &[]), None);
+        assert_eq!(target(&query, &[]), Destination::Default);
         let n = query.len();
         query[n - 3] = 28;
-        assert_eq!(target(&query, &[]), Some(SplitTarget::Scoped(0)));
+        assert_eq!(
+            target(&query, &[]),
+            Destination::Scoped(Box::new(route.clone()))
+        );
         assert_eq!(
             target(
                 &query,
@@ -1409,12 +1544,12 @@ mod tests {
                     target: SplitTarget::System
                 }]
             ),
-            Some(SplitTarget::System)
+            Destination::Manual(SplitTarget::System)
         );
         let mut child = named_a_query(8, &[b"sub", b"ipv4only", b"arpa"]);
         let n = child.len();
         child[n - 3] = 28;
-        assert_eq!(target(&child, &[]), None);
+        assert_eq!(target(&child, &[]), Destination::Default);
         for tcp in [true, false] {
             assert_eq!(
                 resolve_query(&manager, &cache, &[], &query, tcp).await[3] & 15,
@@ -1425,7 +1560,10 @@ mod tests {
         padded[11] = 1;
         padded.extend_from_slice(&[0, 0, 41, 4, 208, 0, 0, 0, 0, 0, 6, 0, 12, 0, 2, 0, 0]);
         assert!(wire::parse_query_meta(&padded).is_none());
-        assert_eq!(target(&padded, &[]), Some(SplitTarget::Scoped(0)));
+        assert_eq!(
+            target(&padded, &[]),
+            Destination::Scoped(Box::new(route.clone()))
+        );
         assert_eq!(
             resolve_query(&manager, &cache, &[], &padded, false).await[3] & 15,
             3

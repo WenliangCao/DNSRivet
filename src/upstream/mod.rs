@@ -252,9 +252,6 @@ impl Manager {
             return None;
         }
         let (bytes, cacheable) = match target {
-            SplitTarget::Scoped(index) => {
-                (self.query_scoped(query, client_tcp, index).await?, false)
-            }
             SplitTarget::System => (
                 self.query_system_servers(query, client_tcp, false).await?,
                 false,
@@ -449,25 +446,28 @@ impl Manager {
         failures.join("; ")
     }
 
-    async fn query_scoped(&self, query: &[u8], client_tcp: bool, index: usize) -> Option<Vec<u8>> {
+    /// The caller monitors the selected interface and servers for changes.
+    pub async fn forward_scoped(
+        &self,
+        query: &[u8],
+        client_tcp: bool,
+        route: &crate::osdns::ScopedRoute,
+    ) -> Option<Answer> {
         let _permit = self.system_attempts.try_acquire().ok()?;
-        let mut updates = self.scoped.as_ref()?.subscribe();
-        let route = updates.borrow_and_update().get(index)?.clone();
         let interface = route.interface?;
-        for server in route.servers {
+        for &server in &route.servers {
             if is_self_address(server, &self.listeners) {
                 continue;
             }
             let attempt = legacy::query_scoped(server, query, client_tcp, interface);
-            let result = tokio::select! {
-                biased;
-                _ = updates.changed() => return None,
-                result = tokio::time::timeout(Duration::from_secs(2), attempt) => result,
-            };
+            let result = tokio::time::timeout(Duration::from_secs(2), attempt).await;
             if let Ok(Ok(response)) = result
                 && response[3] & 15 != 2
             {
-                return Some(response);
+                return Some(Answer {
+                    bytes: response,
+                    cacheable: false,
+                });
             }
         }
         None
