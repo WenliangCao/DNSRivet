@@ -345,8 +345,14 @@ pub fn is_multi_question_query(message: &[u8]) -> bool {
         && read_u16(message, 4).is_some_and(|count| count > 1)
 }
 
-/// Return the index of the first matching suffix in `suffixes` (caller-sorted
-/// longest-first) for `query`'s first QNAME on a label boundary.
+/// Keep configuration ordering and lookup in lockstep. Matching is on wire
+/// bytes: a non-UTF-8 label need not prevent a match on its parent domain.
+pub fn suffix_order(a: &[u8], b: &[u8]) -> std::cmp::Ordering {
+    b.len().cmp(&a.len()).then_with(|| a.cmp(b))
+}
+
+/// Find the longest match in a table sorted by `suffix_order`. Probe only
+/// whole-label suffixes of this query instead of visiting every rule.
 pub fn match_domain_suffix(query: &[u8], suffixes: &[impl AsRef<str>]) -> Option<usize> {
     if suffixes.is_empty()
         || query.len() < HEADER_LEN
@@ -369,15 +375,17 @@ pub fn match_domain_suffix(query: &[u8], suffixes: &[impl AsRef<str>]) -> Option
     if embedded_dot || len == 0 {
         return None;
     }
-    let qname = &mut name[..len - 1];
-    qname.make_ascii_lowercase();
-    suffixes.iter().position(|entry| {
-        let suffix = entry.as_ref().as_bytes();
-        &*qname == suffix
-            || qname
-                .strip_suffix(suffix)
-                .is_some_and(|prefix| prefix.ends_with(b"."))
-    })
+    let mut candidate = &mut name[..len - 1];
+    candidate.make_ascii_lowercase();
+    loop {
+        match suffixes.binary_search_by(|rule| suffix_order(rule.as_ref().as_bytes(), candidate)) {
+            Ok(index) => return Some(index),
+            Err(index) if index == suffixes.len() => return None, // shorter parents cannot match
+            Err(_) => {}
+        }
+        let dot = candidate.iter().position(|&b| b == b'.')?;
+        candidate = &mut candidate[dot + 1..];
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -1122,6 +1130,34 @@ mod tests {
         resp.extend_from_slice(&10u32.to_be_bytes());
         resp.extend_from_slice(&[0, 2, 0xc0, 0x0c]);
         assert_eq!(cache_ttl(&resp, 1), Some(300));
+    }
+
+    #[test]
+    fn split_lookup_matches_a_linear_scan_across_equal_length_rules_and_parents() {
+        let mut rules: Vec<_> = (0..512).map(|i| format!("n{i:03}.example")).collect();
+        rules.extend(["example".into(), "x.n007.example".into()]);
+        rules.sort_by(|a, b| suffix_order(a.as_bytes(), b.as_bytes()));
+        for i in [0, 7, 42, 256, 511, 512] {
+            for tail in ["EXAMPLE", "missing"] {
+                let name = format!("X.N{i:03}.{tail}");
+                let mut wire = Vec::new();
+                for label in name.split('.') {
+                    wire.push(label.len() as u8);
+                    wire.extend_from_slice(label.as_bytes());
+                }
+                wire.push(0);
+                let name = name.to_ascii_lowercase();
+                let expected = rules.iter().position(|rule| {
+                    name == *rule || name.strip_suffix(rule).is_some_and(|p| p.ends_with('.'))
+                });
+                assert_eq!(
+                    match_domain_suffix(&named_question(&wire), &rules),
+                    expected
+                );
+            }
+        }
+        let binary = named_question(b"\x01\xff\x07EXAMPLE\0");
+        assert_eq!(match_domain_suffix(&binary, &rules), Some(rules.len() - 1));
     }
 
     #[test]

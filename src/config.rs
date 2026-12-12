@@ -238,8 +238,8 @@ pub fn load_text(text: &str) -> Result<Loaded, String> {
         };
         split_dns.push(SplitRule { suffix, target });
     }
-    split_dns.sort_by(|left, right| {
-        (right.suffix.len(), &left.suffix).cmp(&(left.suffix.len(), &right.suffix))
+    split_dns.sort_unstable_by(|a, b| {
+        crate::wire::suffix_order(a.suffix.as_bytes(), b.suffix.as_bytes())
     });
     if split_dns
         .windows(2)
