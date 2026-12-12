@@ -227,3 +227,50 @@ fn shell_scripts_pass_posix_syntax_check() {
         );
     }
 }
+
+#[test]
+fn homebrew_version_check_and_render_require_three_numeric_components() {
+    let dir = TempRoot::new("formula");
+    let script = Path::new(env!("CARGO_MANIFEST_DIR")).join("scripts/render-homebrew-formula.sh");
+    let output = dir.0.join("dnsrivet.rb");
+    for version in [
+        "",
+        ".",
+        "...",
+        ".1.2",
+        "1..2",
+        "1.2.",
+        "1",
+        "1.2",
+        "1.2.3.4",
+        "v1.2.3",
+        "1.2.3-rc1",
+        "1.2.3\n",
+        "0.4.3",
+        "12.34.56",
+    ] {
+        let valid = matches!(version, "0.4.3" | "12.34.56");
+        let check = Command::new(&script)
+            .args(["--check-version", version])
+            .output()
+            .unwrap();
+        let render = Command::new(&script)
+            .arg(version)
+            .arg("a".repeat(64))
+            .arg(&output)
+            .output()
+            .unwrap();
+        for result in [check, render] {
+            assert_eq!(result.status.success(), valid, "{version:?} {result:?}");
+        }
+        assert_eq!(output.exists(), valid);
+        if valid {
+            assert!(
+                std::fs::read_to_string(&output)
+                    .unwrap()
+                    .contains(&format!("v{version}"))
+            );
+            std::fs::remove_file(&output).unwrap();
+        }
+    }
+}
