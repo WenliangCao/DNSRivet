@@ -240,7 +240,7 @@ impl Bootstrap {
     /// Queries bootstrap servers in order; under `IpStack::Both`, queries
     /// subsequent servers for a missing family if one family errored.
     async fn lookup(&self, host: &str, stack: IpStack) -> Result<(Vec<IpAddr>, u64), String> {
-        let name = Name::from_str(host).map_err(|e| format!("invalid hostname {host:?}: {e}"))?;
+        let name = Name::from_str(host).map_err(|e| format!("invalid hostname: {e}"))?;
         let mut need_a = stack != IpStack::V6;
         let mut need_aaaa = stack != IpStack::V4;
         let mut a_errored = false;
@@ -290,10 +290,10 @@ impl Bootstrap {
                 MAX_TTL_SECS
             };
             let ttl = min_ttl.clamp(MIN_TTL_SECS, max_ttl);
-            log::debug!("bootstrap: {host} -> {ips:?} (ttl {ttl}s)");
+            log::debug!("bootstrap: {ips:?} (ttl {ttl}s)");
             return Ok((ips, ttl));
         }
-        Err(format!("bootstrap failed for {host}: {last_err}"))
+        Err(format!("bootstrap failed: {last_err}"))
     }
 }
 
@@ -561,7 +561,7 @@ mod tests {
 
         let started = std::time::Instant::now();
         let err = boot.resolve("dns.example", IpStack::V4).await.unwrap_err();
-        assert!(err.contains("bootstrap failed for dns.example"), "{err}");
+        assert!(err.contains("bootstrap failed:"), "{err}");
         assert!(
             started.elapsed() < UDP_TIMEOUT / 2,
             "{:?}",
@@ -621,7 +621,7 @@ mod tests {
     async fn refresh_failure_without_cache_is_an_error() {
         let boot = Arc::new(Bootstrap::with_servers(vec![dead_server().await]));
         let err = boot.resolve("dns.example", IpStack::V4).await.unwrap_err();
-        assert!(err.contains("bootstrap failed for dns.example"), "{err}");
+        assert!(err.contains("bootstrap failed:"), "{err}");
     }
 
     #[tokio::test]

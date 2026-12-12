@@ -2,6 +2,7 @@
 //! (tracing/env_logger are deliberately avoided for binary size.)
 
 use log::{LevelFilter, Log, Metadata, Record};
+use std::borrow::Cow;
 use std::fs::{File, OpenOptions};
 use std::io::Write;
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
@@ -18,6 +19,17 @@ struct Logger {
     sink: Mutex<Sink>,
 }
 
+/// Keep the diagnostic prefix, but never print a URL or its continuation.
+/// Dependency errors may include a URL in quotes or with unescaped whitespace.
+pub fn redact(message: &str) -> Cow<'_, str> {
+    let Some((before, _)) = message.split_once("://") else {
+        return Cow::Borrowed(message);
+    };
+    let prefix = before
+        .trim_end_matches(|c: char| c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | '.'));
+    Cow::Owned(format!("{prefix}[redacted]"))
+}
+
 impl Log for Logger {
     fn enabled(&self, metadata: &Metadata) -> bool {
         metadata.level() <= self.level
@@ -28,13 +40,17 @@ impl Log for Logger {
         if !self.enabled(record.metadata()) {
             return;
         }
-        let line = format!(
-            "{} {:5} {}: {}\n",
+        let mut line = format!(
+            "{} {:5} {}: {}",
             timestamp(),
             record.level(),
             record.target(),
             record.args()
         );
+        if let Cow::Owned(safe) = redact(&line) {
+            line = safe;
+        }
+        line.push('\n');
         let mut sink = self.sink.lock().unwrap();
         let _ = match &mut *sink {
             Sink::Stderr => std::io::stderr().write_all(line.as_bytes()),
@@ -107,6 +123,15 @@ fn civil_from_days(z: i64) -> (i64, u32, u32) {
 mod tests {
     use super::*;
     use std::os::unix::fs::symlink;
+
+    #[test]
+    fn redact_url_in_transport_errors() {
+        assert_eq!(
+            redact("dial failed: HtTpS://user:key@id.example/a b?secret#fragment"),
+            "dial failed: [redacted]"
+        );
+        assert_eq!(redact("retry after 5s"), "retry after 5s");
+    }
 
     #[test]
     fn init_rejects_symlink_log_path() {

@@ -458,7 +458,8 @@ cached (RFC 5452).
   resolve them. Configure `[split_dns]` to route private suffixes to `system`, a
   direct `IP[:PORT]`, or a dedicated upstream.
 - The daemon runs as root for port 53 and system DNS management.
-- Debug logs can contain queried domain names and complete upstream URLs.
+- Configuration errors omit endpoint values and TOML source. Logs redact URLs.
+  Debug output can still contain domains, addresses and custom upstream names.
 - Service commands modify system-wide `launchd` and network DNS state and
   therefore require `sudo`.
 - The source intentionally refuses to compile for non-macOS targets.
@@ -786,7 +787,7 @@ question 一致，才会被返回或写入缓存（RFC 5452）。
   配置上游，公共上游可能获知这些名字却无法解析；如需本机或内网解析，可通过
   `[split_dns]` 将对应后缀路由到 `system`、直连 `IP[:PORT]` 或专用上游。
 - 守护进程仍以 root 运行，以绑定 53 端口并管理系统 DNS。
-- debug 日志可能包含查询域名和完整上游 URL。
+- 配置错误不会回显上游端点或 TOML 原文。日志会隐藏 URL。debug 日志仍可能包含域名、IP 和自定义上游名称。
 - 服务命令修改系统级 `launchd` 和网络 DNS，因此需要 `sudo`。
 - 源码会主动拒绝在非 macOS 目标上编译。
 - 依赖公告、输入约束和审计例外见 [`SECURITY.md`](SECURITY.md)。

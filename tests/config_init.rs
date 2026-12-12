@@ -225,3 +225,32 @@ fn config_check_preserves_legacy_display_names_until_a_rule_uses_them() {
         }
     }
 }
+
+#[test]
+fn config_errors_omit_endpoint_credentials_and_toml_source() {
+    let dir = TestDirectory::new();
+    for line in [
+        "endpoint = 'resolver.example/private-id?key=secret'",
+        "endpoint = 'https://user:secret@resolver.example/profile'",
+        "endpoint = 'https://resolver.example/private-id?key=secret",
+        "endpoint = ['resolver.example/secret']",
+        "endpoint = 'resolver.example/secret'\ntype = 'dot'",
+    ] {
+        std::fs::write(
+            dir.0.join("dnsrivet.toml"),
+            format!("[upstream.0]\n{line}\n"),
+        )
+        .unwrap();
+        let check = Command::new(env!("CARGO_BIN_EXE_dnsrivet"))
+            .args(["config", "check"])
+            .current_dir(&dir.0)
+            .output()
+            .unwrap();
+        assert!(!check.status.success());
+        let error = String::from_utf8_lossy(&check.stderr);
+        assert!(
+            !error.contains("secret") && !error.contains("private-id"),
+            "{error}"
+        );
+    }
+}

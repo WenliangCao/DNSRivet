@@ -173,14 +173,23 @@ pub fn load(path: &Path) -> Result<Loaded, String> {
 }
 
 pub fn load_text(text: &str) -> Result<Loaded, String> {
-    let table: toml::Table = text.parse().map_err(|e| format!("TOML parse error: {e}"))?;
+    let table: toml::Table = text.parse().map_err(|err: toml::de::Error| {
+        // TOML's Display includes the offending source line (possibly an endpoint).
+        let offset = err.span().map_or(0, |span| span.start.min(text.len()));
+        let line = text.as_bytes()[..offset]
+            .iter()
+            .filter(|&&b| b == b'\n')
+            .count()
+            + 1;
+        format!("TOML parse error on line {line}")
+    })?;
 
     let mut warnings = Vec::new();
     scan_unknown(&table, &mut warnings);
 
     let raw: RawConfig = table
         .try_into()
-        .map_err(|e| format!("invalid config: {e}"))?;
+        .map_err(|_| "invalid config: check field types and table structure".to_string())?;
 
     let service = parse_service(raw.service, &mut warnings)?;
 
@@ -258,7 +267,7 @@ pub fn load_text(text: &str) -> Result<Loaded, String> {
                 ""
             };
             return Err(format!(
-                "[split_dns] {raw_suffix:?}: ambiguous target {raw_target:?}: {entries}{reason}"
+                "[split_dns] {raw_suffix:?}: ambiguous target: {entries}{reason}"
             ));
         }
         let target = if key == "system" {
@@ -270,7 +279,7 @@ pub fn load_text(text: &str) -> Result<Loaded, String> {
         {
             SplitTarget::Direct(addr)
         } else {
-            return Err(format!("[split_dns] invalid target {raw_target:?}"));
+            return Err(format!("[split_dns] invalid target for {suffix:?}"));
         };
         split_dns.push(SplitRule { suffix, target });
     }
@@ -341,9 +350,7 @@ pub fn quick_toml(
             (Some(eq_pos), Some(scheme_pos)) if scheme_pos < eq_pos => ("", spec.as_str()),
             (None, _) if !spec.is_empty() => ("", spec.as_str()),
             _ => {
-                return Err(format!(
-                    "invalid --upstream {spec:?}; expected TYPE=ENDPOINT"
-                ));
+                return Err("invalid --upstream; expected TYPE=ENDPOINT".into());
             }
         };
         raw.upstream.insert(
@@ -478,9 +485,9 @@ fn parse_upstream(
         "dot" => Some(Proto::Dot),
         "doq" => Some(Proto::Doq),
         "legacy" => Some(Proto::Legacy),
-        other => {
+        _ => {
             return Err(format!(
-                "{ctx} invalid type {other:?} (expected doh, doh3, dot, doq or legacy)"
+                "{ctx} invalid type (expected doh, doh3, dot, doq or legacy)"
             ));
         }
     };
@@ -494,7 +501,7 @@ fn parse_upstream(
         Some("h3") => Some(Proto::Doh3),
         Some("quic") => Some(Proto::Doq),
         Some("tls") | Some("dot") => Some(Proto::Dot),
-        Some(other) => return Err(format!("{ctx} unsupported endpoint scheme {other:?}://")),
+        Some(_) => return Err(format!("{ctx} unsupported endpoint scheme")),
         None => None,
     };
 
@@ -515,10 +522,7 @@ fn parse_upstream(
             Proto::Legacy
         }
         (None, None) => {
-            return Err(format!(
-                "{ctx} type is required for endpoint {:?}",
-                raw.endpoint
-            ));
+            return Err(format!("{ctx} type is required for this endpoint"));
         }
     };
 
@@ -528,9 +532,8 @@ fn parse_upstream(
         let path = if path.is_empty() || path == "/" {
             if scheme.is_none() {
                 warnings.push(format!(
-                    "{ctx} bare {} endpoint; assuming https://{}/dns-query",
-                    proto.as_str(),
-                    hostport
+                    "{ctx} bare {} endpoint; assuming /dns-query",
+                    proto.as_str()
                 ));
             }
             "/dns-query".to_string()
@@ -549,7 +552,7 @@ fn parse_upstream(
     };
 
     let (mut host, port) = split_host_port(hostport, proto.default_port())
-        .ok_or_else(|| format!("{ctx} invalid endpoint host: {hostport:?}"))?;
+        .ok_or_else(|| format!("{ctx} invalid endpoint host"))?;
     if port == 0 {
         return Err(format!("{ctx} port must not be 0"));
     }
@@ -563,7 +566,7 @@ fn parse_upstream(
                 .next()
                 .is_some_and(|label| label.bytes().all(|byte| byte.is_ascii_digit()))
         {
-            return Err(format!("{ctx} invalid endpoint hostname: {host:?}"));
+            return Err(format!("{ctx} invalid endpoint hostname"));
         }
     }
     if matches!(proto, Proto::Doh | Proto::Doh3) && matches!(ip_literal, Some(IpAddr::V6(_))) {
@@ -579,7 +582,7 @@ fn parse_upstream(
         Some(
             raw.bootstrap_ip
                 .parse::<IpAddr>()
-                .map_err(|_| format!("{ctx} invalid bootstrap_ip: {:?}", raw.bootstrap_ip))?,
+                .map_err(|_| format!("{ctx} invalid bootstrap_ip"))?,
         )
     };
 
