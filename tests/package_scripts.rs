@@ -213,6 +213,7 @@ fn shell_scripts_pass_posix_syntax_check() {
         "packaging/macos/scripts/preinstall",
         "packaging/macos/scripts/postinstall",
         "scripts/build-release.sh",
+        "scripts/release-helpers.sh",
         "scripts/notarize-release.sh",
     ] {
         let output = Command::new("/bin/sh")
@@ -272,5 +273,27 @@ fn homebrew_version_check_and_render_require_three_numeric_components() {
             );
             std::fs::remove_file(&output).unwrap();
         }
+    }
+}
+
+fn release_helper(command: &str) -> Command {
+    let mut shell = Command::new("/bin/sh");
+    shell
+        .arg("-c")
+        .arg(format!(r#"set -eu; . "$1"; shift; {command} "$@""#))
+        .arg("release-test")
+        .arg(Path::new(env!("CARGO_MANIFEST_DIR")).join("scripts/release-helpers.sh"));
+    shell
+}
+
+#[test]
+fn release_version_check_invokes_the_actual_cli_and_rejects_mismatches() {
+    for (expected, success) in [(env!("CARGO_PKG_VERSION"), true), ("wrong-version", false)] {
+        let output = release_helper("verify_native_version")
+            .arg(env!("CARGO_BIN_EXE_dnsrivet"))
+            .arg(expected)
+            .output()
+            .unwrap();
+        assert_eq!(output.status.success(), success, "{output:?}");
     }
 }

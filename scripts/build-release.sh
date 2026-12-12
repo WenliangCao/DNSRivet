@@ -2,6 +2,7 @@
 set -eu
 
 project_root=$(CDPATH='' cd -- "$(dirname -- "$0")/.." && pwd)
+. "$project_root/scripts/release-helpers.sh"
 dist_dir="$project_root/dist"
 work_dir=$(mktemp -d "${TMPDIR:-/tmp}/dnsrivet-release.XXXXXX")
 trap 'rm -rf "$work_dir"' EXIT HUP INT TERM
@@ -72,9 +73,8 @@ for target in aarch64-apple-darwin x86_64-apple-darwin; do
     slice="$work_dir/dnsrivet-$target"
     /bin/cp "$target_dir/$target/release/dnsrivet" "$slice"
     # Check before stripping invalidates the native linker's ad-hoc signature.
-    if [ "$target" = "$native" ] && [ "$("$slice" --version)" != "DNSRivet $version" ]; then
-        echo "release binary does not match Cargo.toml version $version" >&2
-        exit 1
+    if [ "$target" = "$native" ]; then
+        verify_native_version "$slice" "$version"
     fi
     /usr/bin/strip "$slice"
     /usr/bin/nm -U "$slice" > "$work_dir/symbols"
