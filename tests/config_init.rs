@@ -186,3 +186,42 @@ fn config_check_and_quick_init_agree_on_static_listener_conflicts() {
     ]);
     assert!(other_port.status.success(), "{other_port:?}");
 }
+
+#[test]
+fn config_check_preserves_legacy_display_names_until_a_rule_uses_them() {
+    let dir = TestDirectory::new();
+    let path = dir.0.join("legacy.toml");
+    for name in ["Cloudflare", "1.1.1.1", "System", "upstream.1"] {
+        let base = format!(
+            "[upstream.0]\nname = {name:?}\nendpoint = '192.0.2.1'\n\
+                            [upstream.1]\nname = 'Cloudflare'\nendpoint = '192.0.2.2'\n"
+        );
+        for (rule, valid) in [
+            (String::new(), true),
+            ("[split_dns]\n".to_string(), true),
+            (
+                "[split_dns]\n'corp.test' = 'upstream.0'\n".to_string(),
+                true,
+            ),
+            (format!("[split_dns]\n'corp.test' = {name:?}\n"), false),
+        ] {
+            std::fs::write(&path, format!("{base}{rule}")).unwrap();
+            let result = Command::new(env!("CARGO_BIN_EXE_dnsrivet"))
+                .args(["config", "check", "--config"])
+                .arg(&path)
+                .output()
+                .unwrap();
+            assert_eq!(result.status.success(), valid, "{name} {rule:?} {result:?}");
+            if !valid {
+                let error = String::from_utf8_lossy(&result.stderr);
+                assert!(
+                    error.contains("ambiguous") && error.contains("[upstream.0]"),
+                    "{error}"
+                );
+                if matches!(name, "Cloudflare" | "upstream.1") {
+                    assert!(error.contains("[upstream.1]"), "{error}");
+                }
+            }
+        }
+    }
+}

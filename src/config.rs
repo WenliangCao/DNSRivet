@@ -219,35 +219,21 @@ pub fn load_text(text: &str) -> Result<Loaded, String> {
             }
         }
         upstreams.push(parsed);
-        keys.push(key);
+        keys.push(format!("upstream.{key}"));
     }
     if upstreams.is_empty() {
         return Err("at least one [upstream.N] section is required".into());
     }
-    // Give each table key and alias exactly one meaning. A default name
-    // equal to its own table key is intentional.
-    let mut targets: BTreeMap<_, _> = keys
-        .iter()
-        .enumerate()
-        .map(|(index, key)| (format!("upstream.{key}"), index))
-        .collect();
-    for (index, upstream) in upstreams.iter().enumerate() {
-        let name = &upstream.name;
-        if name.eq_ignore_ascii_case("system")
-            || split_host_port(name, 53).is_some_and(|(host, _)| host.parse::<IpAddr>().is_ok())
-        {
-            return Err(format!(
-                "[upstream.{}] reserved split DNS target {name:?}",
-                keys[index]
-            ));
-        }
-        if let Some(other) = targets.insert(name.clone(), index)
-            && other != index
-        {
-            return Err(format!(
-                "ambiguous split DNS target {name:?}: [upstream.{}] and [upstream.{}]",
-                keys[other], keys[index]
-            ));
+    // Names also serve as display labels. Only a rule that uses a name
+    // needs to resolve it unambiguously; a default alias equals its own key.
+    let mut targets: BTreeMap<&str, Vec<usize>> = BTreeMap::new();
+    if !raw.split_dns.is_empty() {
+        for (index, key) in keys.iter().enumerate() {
+            targets.entry(key).or_default().push(index);
+            let name = split_target_key(&upstreams[index].name);
+            if name != key {
+                targets.entry(name).or_default().push(index);
+            }
         }
     }
     let mut split_dns = Vec::with_capacity(raw.split_dns.len());
@@ -256,12 +242,30 @@ pub fn load_text(text: &str) -> Result<Loaded, String> {
         if !valid_dns_name(&suffix) {
             return Err(format!("[split_dns] invalid suffix {raw_suffix:?}"));
         }
-        let target = if raw_target.eq_ignore_ascii_case("system") {
+        let key = split_target_key(&raw_target);
+        let matches = targets.get(key).map(Vec::as_slice).unwrap_or_default();
+        let direct = split_host_port(&raw_target, 53)
+            .and_then(|(host, port)| Some(SocketAddr::new(host.parse().ok()?, port)));
+        if matches.len() > 1 || (!matches.is_empty() && (key == "system" || direct.is_some())) {
+            let entries = matches
+                .iter()
+                .map(|&i| format!("[{}]", keys[i]))
+                .collect::<Vec<_>>()
+                .join(", ");
+            let reason = if key == "system" || direct.is_some() {
+                " conflicts with a reserved system or IP target"
+            } else {
+                ""
+            };
+            return Err(format!(
+                "[split_dns] {raw_suffix:?}: ambiguous target {raw_target:?}: {entries}{reason}"
+            ));
+        }
+        let target = if key == "system" {
             SplitTarget::System
-        } else if let Some(&index) = targets.get(&raw_target) {
-            SplitTarget::Upstream(index)
-        } else if let Some(addr) = split_host_port(&raw_target, 53)
-            .and_then(|(host, port)| Some(SocketAddr::new(host.parse().ok()?, port)))
+        } else if let [index] = matches {
+            SplitTarget::Upstream(*index)
+        } else if let Some(addr) = direct
             .filter(|addr| addr.port() != 0 && !crate::upstream::is_self_address(*addr, &listeners))
         {
             SplitTarget::Direct(addr)
@@ -620,6 +624,14 @@ fn parse_upstream(
     })
 }
 
+fn split_target_key(name: &str) -> &str {
+    if name.eq_ignore_ascii_case("system") {
+        "system"
+    } else {
+        name
+    }
+}
+
 fn valid_dns_name(name: &str) -> bool {
     (1..=253).contains(&name.len())
         && name.split('.').all(|label| {
@@ -850,26 +862,32 @@ mod tests {
     }
 
     #[test]
-    fn split_dns_aliases_cannot_hide_table_keys_or_other_targets() {
-        let config = |alias: &str| {
+    fn split_dns_reports_only_ambiguity_used_by_a_rule() {
+        let config = |alias: &str, target: &str| {
             format!(
                 "[upstream.0]\nname = {alias:?}\nendpoint = '192.0.2.1'\n\
              [upstream.1]\nname = 'office'\nendpoint = '192.0.2.2'\n\
-             [split_dns]\n'corp.test' = 'upstream.1'\n"
+             [split_dns]\n'corp.test' = {target:?}\n"
             )
         };
         for alias in ["office", "upstream.1"] {
-            let error = load_text(&config(alias)).unwrap_err();
+            let error = load_text(&config(alias, alias)).unwrap_err();
             assert!(
                 error.contains("[upstream.0]") && error.contains("[upstream.1]"),
                 "{error}"
             );
         }
-        for alias in ["SYSTEM", "192.0.2.4", "[2001:db8::1]:5353", "2001:db8::1"] {
-            assert!(load_text(&config(alias)).unwrap_err().contains("reserved"));
+        for alias in ["System", "192.0.2.4", "[2001:db8::1]:5353", "2001:db8::1"] {
+            let error = load_text(&config(alias, &alias.to_ascii_lowercase())).unwrap_err();
+            assert!(
+                error.contains("[upstream.0]") && error.contains("reserved"),
+                "{error}"
+            );
         }
-        let loaded = load_text(&config("upstream.0")).unwrap();
-        assert_eq!(loaded.config.split_dns[0].target, SplitTarget::Upstream(1));
+        for alias in ["upstream.0", "office", "upstream.1", "System", "1.1.1.1"] {
+            let loaded = load_text(&config(alias, "upstream.0")).unwrap();
+            assert_eq!(loaded.config.split_dns[0].target, SplitTarget::Upstream(0));
+        }
     }
 
     #[test]
