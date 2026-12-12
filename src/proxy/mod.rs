@@ -36,20 +36,23 @@ fn watchdog_address(managed: bool, listeners: &[SocketAddr]) -> Option<IpAddr> {
 }
 
 pub async fn serve(config: Config, managed: bool) -> Result<(), String> {
-    let system_fallback = match crate::osdns::fallback_servers(&config.listeners) {
-        Ok(servers) => {
-            if servers.is_empty() {
-                log::warn!("no usable system DNS fallback server was found");
-            } else {
-                log::info!("system DNS fallback ready: {servers:?}");
+    // Take one baseline for both startup lookup and subsequent change detection.
+    let route = current_route_source();
+    let system_fallback =
+        match crate::osdns::fallback_servers(&config.listeners, route.filter(|_| managed)) {
+            Ok(servers) => {
+                if servers.is_empty() {
+                    log::warn!("no usable system DNS fallback server was found");
+                } else {
+                    log::info!("system DNS fallback ready: {servers:?}");
+                }
+                servers
             }
-            servers
-        }
-        Err(err) => {
-            log::warn!("system DNS fallback unavailable: {err}");
-            Vec::new()
-        }
-    };
+            Err(err) => {
+                log::warn!("system DNS fallback unavailable: {err}");
+                Vec::new()
+            }
+        };
     let manager = Arc::new(Manager::new(
         config.upstreams,
         &config.listeners,
@@ -97,7 +100,12 @@ pub async fn serve(config: Config, managed: bool) -> Result<(), String> {
         tokio::spawn(watchdog_loop(takeover_ip, manager.clone()));
     }
 
-    tokio::spawn(fallback_refresh_loop(config.listeners, manager));
+    tokio::spawn(fallback_refresh_loop(
+        config.listeners,
+        manager,
+        route,
+        managed,
+    ));
     wait_for_shutdown().await;
     log::info!("shutting down");
     Ok(())
@@ -113,8 +121,12 @@ fn current_route_source() -> Option<IpAddr> {
 }
 
 /// Route checks do not send packets; spawn ipconfig only after a source change.
-async fn fallback_refresh_loop(listeners: Vec<SocketAddr>, manager: Arc<Manager>) {
-    let mut previous = current_route_source();
+async fn fallback_refresh_loop(
+    listeners: Vec<SocketAddr>,
+    manager: Arc<Manager>,
+    mut previous: Option<IpAddr>,
+    managed: bool,
+) {
     let mut retries = 0u8;
     let mut interval = tokio::time::interval(Duration::from_secs(1));
     interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
@@ -126,7 +138,7 @@ async fn fallback_refresh_loop(listeners: Vec<SocketAddr>, manager: Arc<Manager>
         {
             let listeners = listeners.clone();
             match tokio::task::spawn_blocking(move || {
-                crate::osdns::dhcp_fallback(current, &listeners)
+                crate::osdns::route_fallback(current, &listeners, managed)
             })
             .await
             {
@@ -135,12 +147,12 @@ async fn fallback_refresh_loop(listeners: Vec<SocketAddr>, manager: Arc<Manager>
                     manager.set_system_fallback(servers);
                 }
                 Ok(Err(err)) if retries < 3 => {
-                    log::debug!("runtime DHCP DNS fallback not refreshed: {err}");
+                    log::debug!("runtime route DNS fallback not refreshed: {err}");
                     retries += 1;
                     continue;
                 }
-                Ok(Err(err)) => log::debug!("runtime DHCP DNS fallback not refreshed: {err}"),
-                Err(err) => log::warn!("runtime DHCP DNS refresh task failed: {err}"),
+                Ok(Err(err)) => log::debug!("runtime route DNS fallback not refreshed: {err}"),
+                Err(err) => log::warn!("runtime route DNS refresh task failed: {err}"),
             }
         }
         previous = source;

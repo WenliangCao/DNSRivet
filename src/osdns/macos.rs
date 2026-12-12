@@ -330,9 +330,12 @@ fn dns_may_depend_on_takeover(backup: &Backup, name: &str, servers: &[String]) -
             .any(|value| parse_dns_socket(value).is_ok_and(|address| address.ip().is_loopback()))
 }
 
-/// Direct DNS servers that were effective before system takeover. The proxy
-/// queries these addresses itself, never through the now-looping OS resolver.
-pub fn fallback_servers(listeners: &[SocketAddr]) -> Result<Vec<SocketAddr>, String> {
+/// Prefer current network DNS when restarting an active takeover. The
+/// original backup is for restoration, not necessarily today's network.
+pub fn fallback_servers(
+    listeners: &[SocketAddr],
+    managed_route: Option<IpAddr>,
+) -> Result<Vec<SocketAddr>, String> {
     let denied: Vec<IpAddr> = listeners.iter().map(SocketAddr::ip).collect();
     let candidates = if backup_exists() {
         let backup = match read_backup() {
@@ -345,6 +348,20 @@ pub fn fallback_servers(listeners: &[SocketAddr]) -> Result<Vec<SocketAddr>, Str
         };
         if !matches!(backup.version, 1 | 2) {
             return Err(format!("unsupported DNS backup version {}", backup.version));
+        }
+        if let Some(source) = managed_route
+            && marker_exists()
+        {
+            if let Ok(servers) = effective_dns_servers() {
+                let current = filter_fallback_servers(servers, &denied);
+                if !current.is_empty() {
+                    return Ok(current);
+                }
+            }
+            match resolvers_for_source(source, &denied, Some(&backup)) {
+                Ok(servers) => return Ok(servers),
+                Err(err) => log::debug!("using saved DNS fallback: {err}"),
+            }
         }
         let mut candidates: Vec<SocketAddr> = backup
             .fallback_servers
@@ -741,9 +758,26 @@ pub fn watchdog_stamp() -> Option<(std::time::SystemTime, std::time::SystemTime)
     ))
 }
 
-/// Read DHCP DNS from the interface selected by the default route, even while
-/// scutil exposes only the takeover resolver. Scoped VPN resolvers stay excluded.
-pub fn dhcp_fallback(source: IpAddr, listeners: &[SocketAddr]) -> Result<Vec<SocketAddr>, String> {
+/// Refresh the active interface without updating the restoration snapshot.
+pub fn route_fallback(
+    source: IpAddr,
+    listeners: &[SocketAddr],
+    managed: bool,
+) -> Result<Vec<SocketAddr>, String> {
+    let backup = if managed && takeover_state() == TakeoverState::Active {
+        Some(read_backup()?)
+    } else {
+        None
+    };
+    let denied: Vec<_> = listeners.iter().map(SocketAddr::ip).collect();
+    resolvers_for_source(source, &denied, backup.as_ref())
+}
+
+fn resolvers_for_source(
+    source: IpAddr,
+    denied: &[IpAddr],
+    backup: Option<&Backup>,
+) -> Result<Vec<SocketAddr>, String> {
     let interface = nix::ifaddrs::getifaddrs()
         .map_err(|e| e.to_string())?
         .find(|interface| {
@@ -757,24 +791,81 @@ pub fn dhcp_fallback(source: IpAddr, listeners: &[SocketAddr]) -> Result<Vec<Soc
             })
         })
         .ok_or_else(|| format!("no interface found for route source {source}"))?;
-    let denied: Vec<_> = listeners.iter().map(SocketAddr::ip).collect();
-    let mut servers = run(
-        "/usr/sbin/ipconfig",
-        &["getsummary", &interface.interface_name],
-    )
-    .and_then(|output| stdout(&output, "read DHCP summary"))
-    .map(|text| filter_fallback_servers(parse_ipconfig_summary(&text), &denied))
-    .unwrap_or_default();
+    let device = &interface.interface_name;
+    if let Some(backup) = backup {
+        verify_location(backup, &current_location()?)?;
+        if backup
+            .services
+            .iter()
+            .any(|service| !service.servers.is_empty())
+        {
+            let order = stdout(
+                &run(NETWORKSETUP, &["-listnetworkserviceorder"])?,
+                "map network services to interfaces",
+            )?;
+            return interface_resolvers(backup, &order, device, denied, || {
+                dhcp_resolvers(device, denied)
+            });
+        }
+    }
+    dhcp_resolvers(device, denied)
+}
+
+// A saved nonempty DNS list is an explicit preference, not a DHCP lease.
+// If we cannot identify the service, do not silently override that preference.
+fn interface_resolvers(
+    backup: &Backup,
+    order: &str,
+    device: &str,
+    denied: &[IpAddr],
+    dhcp: impl FnOnce() -> Result<Vec<SocketAddr>, String>,
+) -> Result<Vec<SocketAddr>, String> {
+    let mut current = None;
+    for line in order.lines().map(str::trim) {
+        if let Some((index, name)) = line.strip_prefix('(').and_then(|s| s.split_once(") ")) {
+            current = index.parse::<usize>().ok().map(|_| name.trim());
+        } else if let Some((_, name)) = line.rsplit_once("Device: ")
+            && name.strip_suffix(')') == Some(device)
+            && let Some(service) = backup
+                .services
+                .iter()
+                .find(|s| Some(s.name.as_str()) == current)
+        {
+            if service.servers.is_empty() {
+                return dhcp();
+            }
+            let manual = filter_fallback_servers(
+                service
+                    .servers
+                    .iter()
+                    .filter_map(|s| parse_dns_socket(s).ok())
+                    .collect(),
+                denied,
+            );
+            if !manual.is_empty() {
+                return Ok(manual);
+            }
+            return Err(format!("no usable manual DNS server for {device}"));
+        }
+    }
+    Err(format!("cannot identify the saved service for {device}"))
+}
+
+fn dhcp_resolvers(device: &str, denied: &[IpAddr]) -> Result<Vec<SocketAddr>, String> {
+    let mut servers = run("/usr/sbin/ipconfig", &["getsummary", device])
+        .and_then(|output| stdout(&output, "read DHCP summary"))
+        .map(|text| filter_fallback_servers(parse_ipconfig_summary(&text), denied))
+        .unwrap_or_default();
     if servers.is_empty() {
         let output = run(
             "/usr/sbin/ipconfig",
-            &["getoption", &interface.interface_name, "domain_name_server"],
+            &["getoption", device, "domain_name_server"],
         )?;
         let candidates = stdout(&output, "read DHCP DNS")?
             .split_whitespace()
             .filter_map(|value| parse_dns_socket(value).ok())
             .collect();
-        servers = filter_fallback_servers(candidates, &denied);
+        servers = filter_fallback_servers(candidates, denied);
     }
     if servers.is_empty() {
         return Err("DHCP reported no usable DNS server".into());
@@ -1034,6 +1125,29 @@ resolver #1
             serialize_dns_socket(parse_dns_socket("2001:db8::53").unwrap()),
             "2001:db8::53"
         );
+    }
+
+    #[test]
+    fn current_interface_dns_wins_on_restart_without_mutating_restore_data() {
+        let mut backup = restore_backup();
+        backup.fallback_servers = vec!["192.0.2.10".into()];
+        let order = "(1) Wi-Fi\n(Hardware Port: Wi-Fi, Device: en0)\n(2) USB LAN\n(Hardware Port: USB, Device: en1)\n";
+        let b: SocketAddr = "192.0.2.20:53".parse().unwrap();
+        assert_eq!(
+            interface_resolvers(&backup, order, "en1", &[], || Ok(vec![b])).unwrap(),
+            [b]
+        );
+        let manual: SocketAddr = "192.0.2.53:53".parse().unwrap();
+        assert_eq!(
+            interface_resolvers(&backup, order, "en0", &[], || panic!("manual DNS wins")).unwrap(),
+            [manual]
+        );
+        assert!(
+            interface_resolvers(&backup, order, "en2", &[], || panic!("unknown service")).is_err()
+        );
+        assert_eq!(backup.fallback_servers, ["192.0.2.10"]);
+        assert_eq!(backup.services[0].servers, ["192.0.2.53"]);
+        assert!(backup.services[1].servers.is_empty());
     }
 
     #[test]
