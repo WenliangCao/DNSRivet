@@ -329,3 +329,50 @@ esac
         );
     }
 }
+
+#[test]
+fn release_selects_one_cargo_binary_and_propagates_build_failures() {
+    let dir = TempRoot::new("cargo");
+    let cargo = dir.0.join("fake cargo");
+    std::fs::write(
+        &cargo,
+        r#"#!/bin/sh
+set -eu
+case " $* " in
+    *" --target aarch64-apple-darwin --bin dnsrivet --message-format=json "*) ;;
+    *) exit 9 ;;
+esac
+printf '%s\n' "$MESSAGES"
+exit "$BUILD_STATUS"
+"#,
+    )
+    .unwrap();
+    std::fs::set_permissions(&cargo, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let ignored = r#"{"reason":"compiler-artifact","target":{"name":"other","kind":["bin"]},"executable":"/other"}
+{"reason":"compiler-artifact","target":{"name":"dnsrivet","kind":["lib"]},"executable":"/lib"}
+{"reason":"compiler-artifact","target":{"name":"dnsrivet","kind":["bin"]},"executable":null}
+{"reason":"build-finished","success":true}"#;
+    let binary = r#"{"reason":"compiler-artifact","target":{"name":"dnsrivet","kind":["bin"]},"executable":"/custom output/dnsrivet","fresh":true}"#;
+    let run = |messages: &str, code: &str| {
+        release_helper("release_executable")
+            .arg(&cargo)
+            .arg("aarch64-apple-darwin")
+            .arg(dir.0.join("messages.json"))
+            .env("MESSAGES", messages)
+            .env("BUILD_STATUS", code)
+            .output()
+            .unwrap()
+    };
+    let valid = run(&format!("{ignored}\n{binary}"), "0");
+    assert!(valid.status.success(), "{valid:?}");
+    assert_eq!(valid.stdout, b"/custom output/dnsrivet\n");
+    for messages in [ignored.to_string(), format!("{binary}\n{binary}")] {
+        let rejected = run(&messages, "0");
+        assert!(!rejected.status.success());
+        assert!(String::from_utf8_lossy(&rejected.stderr).contains("expected exactly one"));
+        assert!(rejected.stdout.is_empty());
+    }
+    let failure = run(binary, "17");
+    assert_eq!(failure.status.code(), Some(17));
+    assert!(failure.stdout.is_empty());
+}

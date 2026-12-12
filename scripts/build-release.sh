@@ -26,6 +26,10 @@ if ! command -v "$cargo" >/dev/null 2>&1; then
     echo "cargo not found: $cargo" >&2
     exit 1
 fi
+if ! command -v python3 >/dev/null 2>&1; then
+    echo "python3 is required to read Cargo artifact metadata" >&2
+    exit 1
+fi
 if [ ! -x "$rustup" ]; then
     echo "rustup not found: $rustup" >&2
     exit 1
@@ -59,19 +63,16 @@ fi
 "$rustup" target add --toolchain stable aarch64-apple-darwin x86_64-apple-darwin
 
 cd "$project_root"
-# Never copy from a default or shared target directory: Cargo may be
-# configured to write elsewhere, leaving stale but valid artifacts there.
-target_dir="$work_dir/target"
 case "$(uname -m)" in
     arm64) native=aarch64-apple-darwin ;;
     x86_64) native=x86_64-apple-darwin ;;
     *) echo "unsupported release host architecture" >&2; exit 1 ;;
 esac
-"$cargo" +stable test --all-targets --all-features --locked --target-dir "$target_dir"
+"$cargo" +stable test --all-targets --all-features --locked
 for target in aarch64-apple-darwin x86_64-apple-darwin; do
-    "$cargo" +stable build --release --locked --target "$target" --target-dir "$target_dir"
+    artifact=$(release_executable "$cargo" "$target" "$work_dir/$target.json")
     slice="$work_dir/dnsrivet-$target"
-    /bin/cp "$target_dir/$target/release/dnsrivet" "$slice"
+    /bin/cp "$artifact" "$slice"
     # Check before stripping invalidates the native linker's ad-hoc signature.
     if [ "$target" = "$native" ]; then
         verify_native_version "$slice" "$version"
