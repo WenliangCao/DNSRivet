@@ -61,6 +61,9 @@ fn main() -> ExitCode {
             force,
             quick,
         } => service_result(config_init(output, force, &quick)),
+        cli::Command::ConfigExplain { config, domain } => service_result(
+            load_config_file(config).and_then(|(loaded, _)| loaded.config.explain(&domain)),
+        ),
         cli::Command::ConfigCheck { config } => service_result(config_check(config)),
     }
 }

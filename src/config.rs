@@ -86,6 +86,7 @@ pub struct Config {
     pub service: Service,
     pub listeners: Vec<SocketAddr>,
     pub upstreams: Vec<Upstream>,
+    pub upstream_keys: Vec<String>,
     pub split_dns: Vec<SplitRule>,
 }
 
@@ -168,6 +169,60 @@ pub struct Upstream {
     /// 0 = no overall query deadline (explicit opt-in only; omitted fields become 5000).
     pub timeout_ms: u64,
     pub ip_stack: IpStack,
+}
+
+impl Config {
+    /// Explain routing for a conventional query without touching any resolver.
+    pub fn explain(&self, domain: &str) -> Result<String, String> {
+        let name = domain
+            .strip_suffix('.')
+            .unwrap_or(domain)
+            .to_ascii_lowercase();
+        if domain != "." && !valid_dns_name(&name.replace('_', "x")) {
+            return Err("invalid domain (use an ASCII DNS name)".into());
+        }
+        let rule = crate::wire::match_suffix(name.as_bytes(), &self.split_dns)
+            .map(|index| &self.split_dns[index]);
+        let matched = rule.map_or("default", |rule| rule.suffix.as_str());
+        let target = rule.map(|rule| rule.target);
+        let (destination, transport) = match target {
+            Some(SplitTarget::Direct(addr)) => (addr.to_string(), "UDP/TCP".into()),
+            Some(SplitTarget::System) => ("system".into(), "UDP/TCP".into()),
+            Some(SplitTarget::Upstream(index)) => (
+                self.upstream_keys[index].clone(),
+                self.upstreams[index].proto.as_str().to_string(),
+            ),
+            None => (
+                self.upstream_keys.join(" -> "),
+                self.upstreams
+                    .iter()
+                    .map(|up| up.proto.as_str())
+                    .collect::<Vec<_>>()
+                    .join(" -> "),
+            ),
+        };
+        let cache = if self.service.cache_enable
+            && !matches!(target, Some(SplitTarget::System | SplitTarget::Direct(_)))
+        {
+            "eligible"
+        } else {
+            "bypass"
+        };
+        let fallback = if rule.is_some() {
+            "disabled"
+        } else {
+            "system if all upstreams fail to answer"
+        };
+        let mut output = format!(
+            "Domain       {domain}\nMatched      {matched}\nTarget       {destination}\nTransport    {transport}\nCache        {cache}\nFallback     {fallback}"
+        );
+        if rule.is_some()
+            && let Some(cap) = self.service.split_negative_ttl
+        {
+            output.push_str(&format!("\nNegative TTL <= {cap}s"));
+        }
+        Ok(output)
+    }
 }
 
 pub fn load(path: &Path) -> Result<Loaded, String> {
@@ -301,6 +356,7 @@ pub fn load_text(text: &str) -> Result<Loaded, String> {
             service,
             listeners,
             upstreams,
+            upstream_keys: keys,
             split_dns,
         },
         warnings,

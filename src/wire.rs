@@ -432,7 +432,11 @@ pub fn match_domain_suffix(query: &[u8], suffixes: &[impl AsRef<str>]) -> Option
         return None;
     }
     name[..len - 1].make_ascii_lowercase();
-    let mut candidate = &name[..len - 1];
+    match_suffix(&name[..len - 1], suffixes)
+}
+
+/// Match a normalized lower-case name using the same ordering as wire lookups.
+pub fn match_suffix(mut candidate: &[u8], suffixes: &[impl AsRef<str>]) -> Option<usize> {
     // Tiny tables fit a short scan and avoid probing once per QNAME label.
     if suffixes.len() <= 8 {
         return suffixes.iter().position(|rule| {

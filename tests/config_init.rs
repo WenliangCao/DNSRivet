@@ -254,3 +254,72 @@ fn config_errors_omit_endpoint_credentials_and_toml_source() {
         );
     }
 }
+
+#[test]
+fn config_explain_uses_longest_suffix_and_keeps_profiles_private() {
+    let dir = TestDirectory::new();
+    std::fs::write(
+        dir.0.join("dnsrivet.toml"),
+        r#"
+[upstream.2]
+endpoint = 'https://dns.example/secret'
+[upstream.10]
+name = 'corporate'
+endpoint = 'tls://private.example'
+[split_dns]
+'corp.example' = 'corporate'
+'vpn.corp.example' = '10.0.0.53'
+'home.arpa' = 'system'
+"#,
+    )
+    .unwrap();
+    let explain = |args: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_dnsrivet"))
+            .args(["config", "explain"])
+            .args(args)
+            .current_dir(&dir.0)
+            .output()
+            .unwrap()
+    };
+    for (name, matched, target, cache) in [
+        (
+            "App.VPN.corp.EXAMPLE.",
+            "vpn.corp.example",
+            "10.0.0.53:53",
+            "bypass",
+        ),
+        (
+            "_ldap._tcp.corp.example",
+            "corp.example",
+            "upstream.10",
+            "eligible",
+        ),
+        ("home.arpa", "home.arpa", "system", "bypass"),
+        (
+            "notcorp.example",
+            "default",
+            "upstream.2 -> upstream.10",
+            "eligible",
+        ),
+    ] {
+        let output = explain(&[name]);
+        assert!(output.status.success(), "{output:?}");
+        let report = String::from_utf8(output.stdout).unwrap();
+        assert!(
+            report.contains(&format!("Matched      {matched}\n")),
+            "{report}"
+        );
+        assert!(
+            report.contains(&format!("Target       {target}\n")),
+            "{report}"
+        );
+        assert!(
+            report.contains(&format!("Cache        {cache}\n")),
+            "{report}"
+        );
+        assert!(!report.contains("secret") && !report.contains("private.example"));
+    }
+    for args in [&[][..], &["a..b"], &["a", "b"], &["a", "--no-cache"]] {
+        assert!(!explain(args).status.success());
+    }
+}

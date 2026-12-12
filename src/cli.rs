@@ -16,6 +16,7 @@ COMMANDS:
     uninstall    Remove the service and restore system DNS
     config init  Write a TOML config from command-line options
     config check Validate a TOML config without starting the proxy
+    config explain DOMAIN  Preview DNS routing without sending a query
     version      Print version
 
 OPTIONS:
@@ -75,6 +76,10 @@ pub enum Command {
         force: bool,
         quick: QuickArgs,
     },
+    ConfigExplain {
+        config: Option<PathBuf>,
+        domain: String,
+    },
     ConfigCheck {
         config: Option<PathBuf>,
     },
@@ -125,7 +130,9 @@ where
 
     let command = positionals.first().map(String::as_str);
     let action = positionals.get(1).map(String::as_str);
-    if positionals.len() > 2 {
+    if positionals.len() > 2
+        && !(command == Some("config") && action == Some("explain") && positionals.len() == 3)
+    {
         return Err(custom("too many command arguments"));
     }
 
@@ -183,6 +190,19 @@ where
                 quick,
             })
         }
+        (Some("config"), Some("explain")) => {
+            check_options("config explain")?;
+            if !quick.is_empty() {
+                return Err(custom(
+                    "config explain does not accept quick-config options",
+                ));
+            }
+            let domain = positionals
+                .get(2)
+                .cloned()
+                .ok_or_else(|| custom("config explain requires a domain"))?;
+            Ok(Command::ConfigExplain { config, domain })
+        }
         (Some("config"), Some("check")) => {
             check_options("config check")?;
             if !quick.is_empty() {
@@ -194,7 +214,7 @@ where
         (Some("status"), None) => no_options(Command::Status),
         (Some("uninstall"), None) => no_options(Command::Uninstall),
         (Some("version"), None) => no_options(Command::Version),
-        (Some("config"), None) => Err(custom("config requires either init or check")),
+        (Some("config"), None) => Err(custom("config requires init, check or explain")),
         (Some(other), None) => Err(custom(&format!("unknown command: {other}"))),
         (Some(command), Some(action)) => {
             Err(custom(&format!("unknown command: {command} {action}")))

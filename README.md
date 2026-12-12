@@ -211,7 +211,11 @@ options:
 ./target/release/dnsrivet config init \
   --upstream 'doh3=https://resolver.example/profile'
 ./target/release/dnsrivet config check --config dnsrivet.toml
+./target/release/dnsrivet config explain git.corp.internal --config dnsrivet.toml
 ```
+
+`config explain DOMAIN` shows the matched suffix, destination, transport, cache
+eligibility and fallback policy without sending a query or printing endpoint URLs.
 
 `config init` refuses to replace an existing file unless `--force` is present.
 Generated files use mode `0600`.
@@ -593,7 +597,10 @@ cp example.config.toml dnsrivet.toml
 ./target/release/dnsrivet config init \
   --upstream 'doh3=https://resolver.example/profile'
 ./target/release/dnsrivet config check --config dnsrivet.toml
+./target/release/dnsrivet config explain git.corp.internal --config dnsrivet.toml
 ```
+
+`config explain DOMAIN` 显示匹配后缀、目标、协议、缓存和回退策略，不发送查询，也不打印上游 URL。
 
 如果目标文件已存在，`config init` 默认拒绝覆盖，只有显式加入 `--force` 才会替换；
 生成文件权限为 `0600`。
