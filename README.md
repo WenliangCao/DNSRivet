@@ -335,10 +335,13 @@ skipped with a warning, allowing other services to be repaired without inventing
 its original DNS settings.
 
 A lightweight route-source check runs once per second. After a source change,
-DNSRivet reads DHCP DNS from the selected interface with `ipconfig`, even while
-`scutil` exposes only the takeover resolver. Watchdog checks also refresh from
-non-loopback global resolvers when available. If neither source exposes usable
-servers, the previous list is retained. A network change that keeps the same
+DNSRivet checks the selected interface. During takeover it uses the saved manual
+DNS only for the same location and service. Otherwise it reads the current
+service's manual DNS before trying DHCP. This read-only check excludes loopback
+and never rewrites the restore snapshot. Watchdog checks also refresh from
+non-loopback global resolvers when available. If no resolver is usable, a
+running instance keeps its last list; a managed restart retries discovery
+rather than defaulting to another network's saved list. A network change that keeps the same
 source address, DHCPv6-only DNS, or VPN-scoped DNS may not be detected by the DHCP
 refresh; captive portal access is not guaranteed. Use `sudo dnsrivet stop` to
 restore the network's resolver when necessary.
@@ -652,8 +655,10 @@ DNS。中途失败会回滚已修改的服务。
 如果 macOS 报告了启动后新出现的启用网络服务，看门狗会先记录该服务原有的 DNS，
 再将它指向 DNSRivet；执行 `stop` 时会连同原有服务一起恢复。每次看门狗检查时，
 DNSRivet 还会尝试从非 loopback 全局 resolver 刷新运行时回退列表。另有每秒一次的
-轻量路由源地址检查；地址变化时，通过 `ipconfig` 读取对应接口的 DHCP DNS，因此
-接管仍完好时也能刷新。读取不到可用地址则保留旧列表。同源地址换网、仅 DHCPv6
+轻量路由源地址检查。地址变化时，接管中的服务仅对同一网络位置、同一服务沿用备份中的
+手动 DNS；否则先读取当前服务的手动 DNS，再尝试 DHCP。只读探测会过滤回环地址，
+不改写恢复快照。无可用地址时，运行中的服务保留上次列表，托管服务重启则重试探测，
+不默认使用其他网络的旧列表。同源地址换网、仅 DHCPv6
 或 VPN scoped DNS 不保证能刷新，强制门户也不保证可用；必要时执行
 `sudo dnsrivet stop` 恢复网络原解析器。
 

@@ -38,21 +38,26 @@ fn watchdog_address(managed: bool, listeners: &[SocketAddr]) -> Option<IpAddr> {
 pub async fn serve(config: Config, managed: bool) -> Result<(), String> {
     // Take one baseline for both startup lookup and subsequent change detection.
     let route = current_route_source();
-    let system_fallback =
-        match crate::osdns::fallback_servers(&config.listeners, route.filter(|_| managed)) {
-            Ok(servers) => {
-                if servers.is_empty() {
-                    log::warn!("no usable system DNS fallback server was found");
-                } else {
-                    log::info!("system DNS fallback ready: {servers:?}");
-                }
-                servers
+    let system_fallback = match crate::osdns::fallback_servers(&config.listeners, managed, route) {
+        Ok(servers) => {
+            if servers.is_empty() {
+                log::warn!("no usable system DNS fallback server was found");
+            } else {
+                log::info!("system DNS fallback ready: {servers:?}");
             }
-            Err(err) => {
-                log::warn!("system DNS fallback unavailable: {err}");
-                Vec::new()
-            }
-        };
+            servers
+        }
+        Err(err) => {
+            log::warn!("system DNS fallback unavailable: {err}");
+            Vec::new()
+        }
+    };
+    // If startup raced DHCP, retry even if the source stays unchanged.
+    let previous = if managed && system_fallback.is_empty() {
+        None
+    } else {
+        route
+    };
     let manager = Arc::new(Manager::new(
         config.upstreams,
         &config.listeners,
@@ -103,7 +108,7 @@ pub async fn serve(config: Config, managed: bool) -> Result<(), String> {
     tokio::spawn(fallback_refresh_loop(
         config.listeners,
         manager,
-        route,
+        previous,
         managed,
     ));
     wait_for_shutdown().await;
