@@ -28,15 +28,6 @@ const WATCHDOG_SLOW_INTERVAL: Duration = Duration::from_secs(1800);
 const FLAP_WINDOW_TICKS: u32 = 3;
 const FLAP_STRIKES: u32 = 3;
 
-/// The listeners and in-flight requests share one immutable routing table
-/// and one global query budget. Clone a single handle on dispatch.
-struct Resolver {
-    manager: Arc<Manager>,
-    cache: Cache,
-    rules: Vec<SplitRule>,
-    inflight: Arc<Semaphore>,
-}
-
 pub async fn serve(config: Config) -> Result<(), String> {
     let system_fallback = match crate::osdns::fallback_servers(&config.listeners) {
         Ok(servers) => {
@@ -262,10 +253,20 @@ fn record_stable_tick(
     false
 }
 
+/// The listeners and in-flight requests share one immutable routing table
+/// and one global query budget. Clone a single handle on dispatch.
+struct Resolver {
+    manager: Arc<Manager>,
+    cache: Cache,
+    rules: Vec<SplitRule>,
+    inflight: Arc<Semaphore>,
+}
+
 async fn udp_loop(sock: Arc<UdpSocket>, resolver: Arc<Resolver>) {
     // The extra byte detects datagrams clipped by recv_from. Oversized input
     // must not be forwarded as if it were a complete, valid 4 KiB query.
     let mut buf = vec![0u8; MAX_QUERY_SIZE + 1];
+    let mut response = Vec::new();
     let mut last_warning = None;
     loop {
         let (n, peer) = match sock.recv_from(&mut buf).await {
@@ -287,11 +288,30 @@ async fn udp_loop(sock: Arc<UdpSocket>, resolver: Arc<Resolver>) {
             }
             continue;
         };
-        let query = buf[..n].to_vec();
+        let query = &buf[..n];
+        let Resolver { cache, rules, .. } = &*resolver;
+        let Some(miss) = lookup(cache, rules, query, false, &mut response) else {
+            // Tokio's recv_from still provides cooperative scheduling. Never
+            // let one blocked send stall reception or shed the global permit.
+            if let Err(e) = sock.try_send_to(&response, peer)
+                && e.kind() == std::io::ErrorKind::WouldBlock
+            {
+                let sock = sock.clone();
+                let reply = std::mem::take(&mut response);
+                tokio::spawn(async move {
+                    let _ = sock.send_to(&reply, peer).await;
+                    drop(permit);
+                });
+            }
+            continue;
+        };
+        let query = query.to_vec();
         let sock = sock.clone();
         let resolver = resolver.clone();
         tokio::spawn(async move {
-            let response = resolver.resolve(&query, false).await;
+            let response = miss
+                .forward(&resolver.manager, &resolver.cache, &query, false)
+                .await;
             let _ = sock.send_to(&response, peer).await;
             drop(permit);
         });
@@ -348,12 +368,10 @@ async fn tcp_conn(stream: TcpStream, resolver: Arc<Resolver>) -> std::io::Result
         if writer_failed.load(Ordering::Acquire) {
             break;
         }
-        let mut lenbuf = [0u8; 2];
-        match tokio::time::timeout(TCP_IDLE_TIMEOUT, reader.read_exact(&mut lenbuf)).await {
-            Err(_) | Ok(Err(_)) => break,
-            Ok(Ok(_)) => {}
-        }
-        let n = u16::from_be_bytes(lenbuf) as usize;
+        let Ok(Ok(size)) = tokio::time::timeout(TCP_IDLE_TIMEOUT, reader.read_u16()).await else {
+            break;
+        };
+        let n = usize::from(size);
         if !(12..=MAX_QUERY_SIZE).contains(&n) {
             return Ok(());
         }
@@ -383,7 +401,13 @@ async fn tcp_conn(stream: TcpStream, resolver: Arc<Resolver>) -> std::io::Result
         let writer_failed = writer_failed.clone();
         pending.spawn(async move {
             let _permits = permits;
-            let response = resolver.resolve(&query, true).await;
+            let Resolver {
+                manager,
+                cache,
+                rules,
+                ..
+            } = &*resolver;
+            let response = resolve_query(manager, cache, rules, &query, true).await;
             let frame = tcp_frame(&query, response);
             // Answers may finish out of order; serialize only the complete frame writes.
             let mut guard = writer.lock().await;
@@ -418,33 +442,41 @@ fn tcp_frame(query: &[u8], mut response: Vec<u8>) -> Vec<u8> {
     framed
 }
 
-impl Resolver {
-    async fn resolve(&self, query: &[u8], client_tcp: bool) -> Vec<u8> {
-        resolve_query(&self.manager, &self.cache, &self.rules, query, client_tcp).await
-    }
+/// A miss carries the chosen route and the already parsed cache key.
+struct Miss {
+    target: Option<SplitTarget>,
+    meta: Option<wire::QueryMeta>,
 }
 
-/// Share the same local-answer gate between UDP and TCP clients.
-fn local_response(
+/// None means the reply is ready in `response`; misses leave it untouched.
+fn lookup(
     cache: &Cache,
+    rules: &[SplitRule],
     query: &[u8],
-    meta: Option<&wire::QueryMeta>,
+    client_tcp: bool,
     response: &mut Vec<u8>,
-) -> bool {
-    // RFC 9619: malformed multi-question queries must never reach upstreams.
+) -> Option<Miss> {
     if wire::is_multi_question_query(query) {
         *response = formerr(query);
-        return true;
+        return None;
     }
-    if let Some(meta) = meta
-        && cache.get_into(meta, [query[0], query[1]], response)
+    let target = wire::match_domain_suffix(query, rules).map(|i| rules[i].target);
+    let meta = match target {
+        Some(SplitTarget::System | SplitTarget::Direct(_)) => None,
+        _ => cache.query_meta(query),
+    };
+    if let Some(parsed) = &meta
+        && cache.get_into(parsed, [query[0], query[1]], response)
     {
-        let end = 12 + meta.key.qname.len();
+        let end = 12 + parsed.key.qname.len();
         response[12..end].copy_from_slice(&query[12..end]);
         log::debug!("cache hit");
-        return true;
+        if !client_tcp && response.len() > 512 {
+            *response = udp_response(query, meta, std::mem::take(response));
+        }
+        return None;
     }
-    false
+    Some(Miss { target, meta })
 }
 
 async fn resolve_query(
@@ -454,27 +486,44 @@ async fn resolve_query(
     query: &[u8],
     client_tcp: bool,
 ) -> Vec<u8> {
-    let target = wire::match_domain_suffix(query, rules).map(|index| rules[index].target);
-    let bypass_cache = matches!(target, Some(SplitTarget::System | SplitTarget::Direct(_)));
-    let meta = (!bypass_cache).then(|| cache.query_meta(query)).flatten();
     let mut response = Vec::new();
-    if !local_response(cache, query, meta.as_ref(), &mut response) {
-        let answer = match target {
+    match lookup(cache, rules, query, client_tcp, &mut response) {
+        Some(miss) => miss.forward(manager, cache, query, client_tcp).await,
+        None => response,
+    }
+}
+
+impl Miss {
+    async fn forward(
+        self,
+        manager: &Manager,
+        cache: &Cache,
+        query: &[u8],
+        client_tcp: bool,
+    ) -> Vec<u8> {
+        let answer = match self.target {
             Some(target) => manager.forward_split(query, client_tcp, target).await,
             None => manager.forward_answer(query, client_tcp).await,
         };
-        if let Some(answer) = answer {
-            if answer.cacheable
-                && let Some(meta) = meta.as_ref()
-            {
-                cache.insert(meta, &answer.bytes);
-            }
-            response = answer.bytes;
+        let Some(answer) = answer else {
+            return wire::servfail_response(query);
+        };
+        if answer.cacheable
+            && let Some(meta) = &self.meta
+        {
+            cache.insert(meta, &answer.bytes);
+        }
+        if client_tcp {
+            answer.bytes
         } else {
-            response = wire::servfail_response(query);
+            udp_response(query, self.meta, answer.bytes)
         }
     }
-    if !client_tcp {
+}
+
+fn udp_response(query: &[u8], meta: Option<wire::QueryMeta>, mut response: Vec<u8>) -> Vec<u8> {
+    // All clients may receive at least 512 bytes, even without EDNS.
+    if response.len() > 512 {
         let max_payload = meta
             .as_ref()
             .map_or_else(|| wire::udp_payload_size(query), |meta| meta.udp_size);
@@ -515,24 +564,6 @@ mod tests {
             rules: vec![],
             inflight,
         })
-    }
-
-    async fn forward(
-        manager: &Manager,
-        cache: &Cache,
-        query: &[u8],
-        client_tcp: bool,
-        meta: Option<&wire::QueryMeta>,
-    ) -> Vec<u8> {
-        let Some(answer) = manager.forward_answer(query, client_tcp).await else {
-            return wire::servfail_response(query);
-        };
-        if answer.cacheable
-            && let Some(meta) = meta
-        {
-            cache.insert(meta, &answer.bytes);
-        }
-        answer.bytes
     }
 
     fn multi_question_query() -> Vec<u8> {
@@ -657,10 +688,7 @@ mod tests {
         );
 
         for client_tcp in [false, true] {
-            let mut response = Vec::new();
-            if !local_response(&cache, &query, meta.as_ref(), &mut response) {
-                response = forward(&manager, &cache, &query, client_tcp, meta.as_ref()).await;
-            }
+            let response = resolve_query(&manager, &cache, &[], &query, client_tcp).await;
             assert_eq!(response.len(), 12);
             assert_eq!(&response[..2], &query[..2]);
             assert_ne!(response[2] & 0x80, 0);
@@ -694,23 +722,18 @@ mod tests {
         let cache = Cache::new(true, 2);
         let meta = cache.query_meta(&query).unwrap();
         assert_eq!(
-            forward(&manager, &cache, &query, false, Some(&meta)).await,
+            resolve_query(&manager, &cache, &[], &query, false).await,
             answer
         );
-        assert!(!local_response(
-            &cache,
-            &query,
-            Some(&meta),
-            &mut Vec::new()
-        ));
+        assert!(lookup(&cache, &[], &query, false, &mut Vec::new()).is_some());
         responder.await.unwrap();
         cache.insert(&meta, &answer);
         let mut upper = query.clone();
         upper[13] = b'A';
         let mut response = Vec::new();
-        assert!(local_response(&cache, &upper, Some(&meta), &mut response));
+        assert!(lookup(&cache, &[], &upper, false, &mut response).is_none());
         assert_eq!(response[13], b'A');
-        assert!(local_response(&cache, &query, Some(&meta), &mut response));
+        assert!(lookup(&cache, &[], &query, false, &mut response).is_none());
         assert_eq!(response[13], b'a');
     }
     #[tokio::test]
@@ -1094,7 +1117,7 @@ mod tests {
 
         let manager = Manager::new(vec![], &[], Vec::new()).unwrap();
         let cache = Cache::new(false, 1);
-        let resp = forward(&manager, &cache, &query, false, None).await;
+        let resp = resolve_query(&manager, &cache, &[], &query, false).await;
         assert_eq!(resp.len(), question_end);
         assert_eq!(&resp[..2], &[0x42, 0x42]);
         assert_eq!(resp[2], 0x81);
