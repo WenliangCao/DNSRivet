@@ -180,12 +180,24 @@ pub fn adjust_ttls(message: &mut [u8], elapsed_secs: u64) -> bool {
     offset == message.len()
 }
 
+pub struct CachePolicy {
+    pub ttl: u32,
+    // No heap allocation for a normal positive reply. Keep offsets only,
+    // so the caller can normalize the cached copy, never the first answer.
+    pub negative_soa_ttls: Vec<usize>,
+}
+
+#[cfg(test)]
+pub fn cache_ttl(message: &[u8], query_type: u16) -> Option<u32> {
+    cache_policy(message, query_type).map(|policy| policy.ttl)
+}
+
 /// Determine how long a successful response is safe to cache.
 ///
 /// Positive answers use the minimum answer TTL, capped at one day.
 /// NXDOMAIN/NODATA uses RFC 2308's min(SOA TTL, SOA.MINIMUM), capped at
 /// 600 seconds. A zero TTL is never cached, and short TTLs are not extended.
-pub fn cache_ttl(message: &[u8], query_type: u16) -> Option<u32> {
+pub fn cache_policy(message: &[u8], query_type: u16) -> Option<CachePolicy> {
     if message.len() < HEADER_LEN || message[2] & 0x80 == 0 || message[2] & 0x02 != 0 {
         return None;
     }
@@ -200,6 +212,7 @@ pub fn cache_ttl(message: &[u8], query_type: u16) -> Option<u32> {
     let mut offset = questions_end(message)?;
     let mut positive_min: Option<u32> = None;
     let mut soa_min: Option<u32> = None;
+    let mut soa_offsets = Vec::new();
     let mut has_requested_answer = false;
     let mut has_cname = false;
 
@@ -218,6 +231,7 @@ pub fn cache_ttl(message: &[u8], query_type: u16) -> Option<u32> {
         }
         if in_authority && rr.kind == TYPE_SOA {
             let minimum = soa_minimum(message, &rr)?;
+            soa_offsets.push(rr.ttl_offset);
             let negative = rr.ttl.min(minimum);
             soa_min = Some(soa_min.map_or(negative, |ttl| ttl.min(negative)));
         }
@@ -233,11 +247,17 @@ pub fn cache_ttl(message: &[u8], query_type: u16) -> Option<u32> {
         if has_cname {
             ttl = ttl.min(positive_min?);
         }
-        return (ttl > 0).then_some(ttl.min(600));
+        return (ttl > 0).then_some(CachePolicy {
+            ttl: ttl.min(600),
+            negative_soa_ttls: soa_offsets,
+        });
     }
 
     let ttl = positive_min?;
-    (ttl > 0).then_some(ttl.min(86_400))
+    (ttl > 0).then_some(CachePolicy {
+        ttl: ttl.min(86_400),
+        negative_soa_ttls: Vec::new(),
+    })
 }
 
 /// Truncate an oversized UDP response to its header and question section and

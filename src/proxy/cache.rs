@@ -89,11 +89,17 @@ impl Cache {
         let Some(entries) = &self.entries else {
             return;
         };
-        let Some(ttl) = wire::cache_ttl(response, meta.key.qtype) else {
+        let Some(policy) = wire::cache_policy(response, meta.key.qtype) else {
             return;
         };
         let mut stored: Box<[u8]> = response.into();
         stored[..2].fill(0);
+        // RFC 2308 §§5–6: age the negative TTL, not the upstream SOA's
+        // original TTL. Never rewrite SOA.MINIMUM or a positive SOA answer.
+        let ttl = policy.ttl;
+        for offset in policy.negative_soa_ttls {
+            stored[offset..offset + 4].copy_from_slice(&ttl.to_be_bytes());
+        }
         entries.lock().unwrap().put(
             meta.key.clone(),
             Entry {
@@ -335,6 +341,48 @@ mod tests {
             cache.insert(&edns, &with_opt);
             assert_eq!(cache.get(&plain, [0, 4]).unwrap()[11], 0);
             assert_eq!(cache.get(&edns, [0, 5]).unwrap()[11], 1);
+        }
+    }
+
+    #[test]
+    fn negative_soa_counts_down_from_the_actual_cache_lifetime() {
+        let meta = wire::parse_query_meta(&query(1)).unwrap();
+        for (rcode, cname) in [(3, false), (0, false), (3, true), (0, true)] {
+            let mut answer = query(1);
+            answer[2] = 0x81;
+            answer[3] = 0x80 | rcode;
+            if cname {
+                answer[7] = 1;
+                answer.extend_from_slice(&[0xc0, 12, 0, 5, 0, 1, 0, 0, 0, 120, 0, 3, 1, b'b', 0]);
+            }
+            answer[9] = 1;
+            answer.extend_from_slice(&[0xc0, 12, 0, 6, 0, 1]);
+            let soa = answer.len();
+            answer.extend_from_slice(&300u32.to_be_bytes());
+            answer.extend_from_slice(&[0, 24, 0xc0, 12, 0xc0, 12]);
+            answer.extend_from_slice(&[0; 16]);
+            answer.extend_from_slice(&60u32.to_be_bytes());
+            let cache = Cache::new(true, 1);
+            cache.insert(&meta, &answer);
+            let inserted = cache
+                .entries
+                .as_ref()
+                .unwrap()
+                .lock()
+                .unwrap()
+                .peek(&meta.key)
+                .unwrap()
+                .aged_at;
+            let mut hit = Vec::new();
+            for age in [0, 2, 59] {
+                assert!(cache.get_into_at(&meta, [0, 2], &mut hit, || inserted
+                    + Duration::from_secs(age)));
+                assert_eq!(&hit[soa..soa + 4], &(60 - age as u32).to_be_bytes());
+                assert_eq!(&hit[soa + 4..], &answer[soa + 4..]);
+            }
+            assert_eq!(&answer[soa..soa + 4], &300u32.to_be_bytes());
+            assert!(!cache.get_into_at(&meta, [0, 3], &mut hit, || inserted
+                + Duration::from_secs(60)));
         }
     }
 
