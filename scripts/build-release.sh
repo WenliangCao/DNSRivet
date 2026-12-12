@@ -58,12 +58,24 @@ fi
 "$rustup" target add --toolchain stable aarch64-apple-darwin x86_64-apple-darwin
 
 cd "$project_root"
-"$cargo" +stable test --all-targets --all-features --locked
+# Never copy from a default or shared target directory: Cargo may be
+# configured to write elsewhere, leaving stale but valid artifacts there.
+target_dir="$work_dir/target"
+case "$(uname -m)" in
+    arm64) native=aarch64-apple-darwin ;;
+    x86_64) native=x86_64-apple-darwin ;;
+    *) echo "unsupported release host architecture" >&2; exit 1 ;;
+esac
+"$cargo" +stable test --all-targets --all-features --locked --target-dir "$target_dir"
 for target in aarch64-apple-darwin x86_64-apple-darwin; do
-    "$cargo" +stable build --release --locked --target "$target"
-    # Work on copies: the build directory may be shared with other checkouts.
+    "$cargo" +stable build --release --locked --target "$target" --target-dir "$target_dir"
     slice="$work_dir/dnsrivet-$target"
-    /bin/cp "$project_root/target/$target/release/dnsrivet" "$slice"
+    /bin/cp "$target_dir/$target/release/dnsrivet" "$slice"
+    # Check before stripping invalidates the native linker's ad-hoc signature.
+    if [ "$target" = "$native" ] && [ "$("$slice" --version)" != "DNSRivet $version" ]; then
+        echo "release binary does not match Cargo.toml version $version" >&2
+        exit 1
+    fi
     /usr/bin/strip "$slice"
     /usr/bin/nm -U "$slice" > "$work_dir/symbols"
     symbols=$(/usr/bin/awk 'NF { n++ } END { print n+0 }' "$work_dir/symbols")
@@ -78,6 +90,7 @@ universal="$work_dir/dnsrivet"
     "$work_dir/dnsrivet-aarch64-apple-darwin" \
     "$work_dir/dnsrivet-x86_64-apple-darwin" \
     -output "$universal"
+/usr/bin/lipo "$universal" -verify_arch arm64 x86_64
 /bin/chmod 0755 "$universal"
 /usr/bin/codesign --force \
     --identifier io.github.wenliangcao.dnsrivet \
