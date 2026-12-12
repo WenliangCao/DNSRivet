@@ -375,15 +375,27 @@ pub fn match_domain_suffix(query: &[u8], suffixes: &[impl AsRef<str>]) -> Option
     }
     name[..len - 1].make_ascii_lowercase();
     let mut candidate = &name[..len - 1];
-    loop {
-        match suffixes.binary_search_by(|rule| suffix_order(rule.as_ref().as_bytes(), candidate)) {
-            Ok(index) => return Some(index),
-            Err(index) if index == suffixes.len() => return None, // shorter parents cannot match
-            Err(_) => {}
+    // Tiny tables fit a short scan and avoid probing once per QNAME label.
+    if suffixes.len() <= 8 {
+        return suffixes.iter().position(|rule| {
+            candidate
+                .strip_suffix(rule.as_ref().as_bytes())
+                .is_some_and(|p| p.is_empty() || p.ends_with(b"."))
+        });
+    }
+    let longest = suffixes.first()?.as_ref().len();
+    let shortest = suffixes.last()?.as_ref().len();
+    while candidate.len() >= shortest {
+        if candidate.len() <= longest
+            && let Ok(index) =
+                suffixes.binary_search_by(|rule| suffix_order(rule.as_ref().as_bytes(), candidate))
+        {
+            return Some(index);
         }
         let dot = candidate.iter().position(|&b| b == b'.')?;
         candidate = &candidate[dot + 1..];
     }
+    None
 }
 
 #[derive(Clone, Copy)]
