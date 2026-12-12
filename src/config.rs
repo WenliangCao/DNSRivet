@@ -268,7 +268,7 @@ pub fn quick_toml(
     timeout_ms: Option<u64>,
     cache_size: Option<usize>,
     no_cache: bool,
-) -> Result<String, String> {
+) -> Result<(String, Loaded), String> {
     if upstreams.is_empty() {
         return Err("quick configuration requires at least one upstream".into());
     }
@@ -277,11 +277,9 @@ pub fn quick_toml(
     raw.service.cache_enable = !no_cache;
     raw.service.cache_size = cache_size.unwrap_or(4096);
 
-    let listeners: Vec<String> = if listeners.is_empty() {
-        vec!["127.0.0.1:53".into()]
-    } else {
-        listeners.to_vec()
-    };
+    if listeners.is_empty() {
+        raw.listener.insert("0".into(), RawListener::default());
+    }
     for (index, value) in listeners.iter().enumerate() {
         let addr: SocketAddr = value
             .parse()
@@ -336,8 +334,8 @@ pub fn quick_toml(
 
     let text =
         toml::to_string_pretty(&raw).map_err(|e| format!("serialize quick configuration: {e}"))?;
-    load_text(&text)?;
-    Ok(text)
+    let loaded = load_text(&text)?;
+    Ok((text, loaded))
 }
 
 /// Unknown or intentionally unsupported config sections/fields: warn instead
@@ -397,7 +395,8 @@ fn scan_unknown(root: &toml::Table, warnings: &mut Vec<String>) {
 /// "0", "1", "10" should order numerically, not lexically.
 fn sorted_numeric<T>(map: BTreeMap<String, T>) -> Vec<(String, T)> {
     let mut entries: Vec<_> = map.into_iter().collect();
-    entries.sort_by_key(|(k, _)| (k.parse::<u64>().unwrap_or(u64::MAX), k.clone()));
+    // Stable sort preserves BTreeMap's lexical tie-break without cloning keys.
+    entries.sort_by_key(|(k, _)| k.parse::<u64>().unwrap_or(u64::MAX));
     entries
 }
 
@@ -682,8 +681,38 @@ mod tests {
     }
 
     #[test]
+    fn numeric_order_keeps_lexical_ties_and_non_numeric_keys() {
+        let map = [
+            "1",
+            "10",
+            "001",
+            "z",
+            "2",
+            "a",
+            "01",
+            "18446744073709551615",
+        ]
+        .map(|s| (s.to_owned(), s))
+        .into();
+        let sorted: Vec<_> = sorted_numeric(map).into_iter().map(|(_, v)| v).collect();
+        assert_eq!(
+            sorted,
+            [
+                "001",
+                "01",
+                "1",
+                "2",
+                "10",
+                "18446744073709551615",
+                "a",
+                "z"
+            ]
+        );
+    }
+
+    #[test]
     fn quick_config_round_trips_through_toml_parser() {
-        let text = quick_toml(
+        let (text, _) = quick_toml(
             &["127.0.0.1:5354".into()],
             &[
                 "doh3=https://resolver.example/profile".into(),
@@ -757,7 +786,7 @@ mod tests {
             )
             .is_err()
         );
-        let text = quick_toml(
+        let (text, _) = quick_toml(
             &["0.0.0.0:5354".into()],
             &["dot=dns.example".into()],
             &[],
@@ -790,7 +819,7 @@ mod tests {
         );
         assert!(quick_toml(&[], &["dot=dns.example:0".into()], &[], None, None, false).is_err());
 
-        let trailing =
+        let (trailing, _) =
             quick_toml(&[], &["dot=dns.example.".into()], &[], None, None, false).unwrap();
         let loaded = load_text(&trailing).unwrap();
         assert_eq!(loaded.config.upstreams[0].host, "dns.example");
@@ -803,7 +832,7 @@ mod tests {
             assert!(err.contains("bootstrap_ip"), "{spec}: {err}");
         }
 
-        let query_eq = quick_toml(
+        let (query_eq, _) = quick_toml(
             &[],
             &["https://dns.example/dns-query?a=1".into()],
             &[],
@@ -910,7 +939,7 @@ mod tests {
 
     #[test]
     fn quick_toml_validates_split_dns() {
-        let text = quick_toml(
+        let (text, _) = quick_toml(
             &["127.0.0.1:5354".into()],
             &["doh=https://1.1.1.1/dns-query".into()],
             &[
