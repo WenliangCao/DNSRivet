@@ -244,7 +244,8 @@ a root-only installed configuration.
 
 The command sends `example.com A` directly to each configured upstream in
 order, including private upstreams, with a five-second maximum per probe.
-Hostname bootstrap still applies. It never uses failover or changes macOS
+A successful probe requires an A record for the queried name or the end of
+its CNAME chain. Hostname bootstrap still applies. It never uses failover or changes macOS
 settings. Unreadable configuration, a failed probe, or a confirmed takeover
 problem yields a nonzero exit. Optional network capabilities are informational.
 
@@ -694,7 +695,8 @@ brew uninstall dnsrivet
 安装配置需要 `sudo`。检查本地文件用 `dnsrivet doctor --config dnsrivet.toml`。
 
 诊断按顺序对每个配置上游（包括内网上游）直接发送 `example.com A`，每个最多
-5 秒。主机名仍需引导解析。不会故障转移或更改系统设置。配置不可读、探测失败或
+5 秒。仅当查询域名或其 CNAME 链末端有 A 记录时，探测才算成功。
+主机名仍需引导解析。不会故障转移或更改系统设置。配置不可读、探测失败或
 确认接管异常时返回非零退出码。可选网络能力仅供参考。
 
 ## macOS 服务模式

@@ -5,6 +5,9 @@ use crate::osdns::{self, ScopedRoute, TakeoverState};
 use crate::proxy::Route;
 use crate::upstream::{Manager, is_self_address};
 use crate::{config, service, wire};
+use hickory_net::proto::op::{Message, ResponseCode};
+use hickory_net::proto::rr::{DNSClass, RData};
+use std::collections::HashMap;
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
@@ -140,6 +143,44 @@ fn vpn_report(rules: &[SplitRule], routes: &[ScopedRoute], enabled: bool) -> Str
     )
 }
 
+/// The transport has already matched the question against PROBE. Only a
+/// terminal IN/A reachable from that name counts, regardless of record order.
+fn probe_result(bytes: &[u8]) -> &'static str {
+    let Ok(message) = Message::from_vec(bytes) else {
+        return "malformed response";
+    };
+    match message.metadata.response_code {
+        ResponseCode::NoError => {}
+        ResponseCode::ServFail => return "SERVFAIL",
+        ResponseCode::NXDomain => return "NXDOMAIN",
+        ResponseCode::Refused => return "REFUSED",
+        _ => return "DNS error",
+    }
+    let [question] = message.queries.as_slice() else {
+        return "missing question";
+    };
+    if crate::upstream::legacy::is_truncated(bytes) {
+        return "truncated response";
+    }
+    let mut answers = HashMap::new();
+    for record in &message.answers {
+        if record.dns_class == DNSClass::IN && matches!(record.data, RData::A(_) | RData::CNAME(_))
+        {
+            answers.insert(&record.name, &record.data);
+        }
+    }
+    let mut owner = question.name();
+    // Removing each hop bounds the walk even for a CNAME cycle.
+    while let Some(data) = answers.remove(owner) {
+        match data {
+            RData::A(_) => return "ok",
+            RData::CNAME(alias) => owner = &alias.0,
+            _ => break,
+        }
+    }
+    "no terminal A answer"
+}
+
 async fn probe(config: Config, lines: &mut Vec<String>) -> Result<bool, String> {
     let protocols: Vec<_> = config.upstreams.iter().map(|up| up.proto).collect();
     let manager = Manager::new(config.upstreams, &config.listeners, Vec::new())?;
@@ -150,14 +191,7 @@ async fn probe(config: Config, lines: &mut Vec<String>) -> Result<bool, String> 
         let result = match tokio::time::timeout(PROBE_LIMIT, request).await {
             Err(_) => "timeout",
             Ok(None) => "no valid response (check transport, bootstrap and self-loops)",
-            Ok(Some(answer)) => match answer.bytes[3] & 15 {
-                0 if answer.bytes[6..8] != [0, 0] => "ok",
-                0 => "no answer records",
-                2 => "SERVFAIL",
-                3 => "NXDOMAIN",
-                5 => "REFUSED",
-                _ => "DNS error",
-            },
+            Ok(Some(answer)) => probe_result(&answer.bytes),
         };
         failed |= result != "ok";
         lines.push(format!(
@@ -186,6 +220,35 @@ mod tests {
             servers: Vec::new(),
         });
         assert!(vpn_report(&rules, &routes, true).contains("2 overlap"));
+    }
+
+    #[test]
+    fn probe_follows_aliases_and_rejects_nodata_unrelated_addresses_and_loops() {
+        use hickory_net::proto::op::MessageType;
+        use hickory_net::proto::rr::{
+            Name, Record,
+            rdata::{A, CNAME},
+        };
+        let mut reply = Message::from_vec(PROBE).unwrap();
+        reply.metadata.message_type = MessageType::Response;
+        let name = reply.queries[0].name().clone();
+        let mid = Name::from_ascii("alias.example.").unwrap();
+        let end = Name::from_ascii("target.example.").unwrap();
+        let alias = |from, to| Record::from_rdata(from, 30, RData::CNAME(CNAME(to)));
+        let address =
+            |owner| Record::from_rdata(owner, 30, RData::A(A("192.0.2.1".parse().unwrap())));
+        reply.add_answer(alias(name.clone(), mid.clone()));
+        let result = |m: &Message| probe_result(&m.to_vec().unwrap());
+        assert_eq!(result(&reply), "no terminal A answer");
+        reply.add_answer(address(end.clone()));
+        assert_eq!(result(&reply), "no terminal A answer");
+        let mut cycle = reply.clone();
+        cycle.add_answer(alias(mid.clone(), name));
+        assert_eq!(result(&cycle), "no terminal A answer");
+        reply.add_answer(alias(mid, end));
+        assert_eq!(result(&reply), "ok");
+        reply.answers[1].dns_class = DNSClass::CH;
+        assert_ne!(result(&reply), "ok");
     }
 
     #[tokio::test]
