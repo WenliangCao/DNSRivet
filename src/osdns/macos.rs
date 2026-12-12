@@ -1,5 +1,8 @@
 //! Transactional macOS DNS configuration through `networksetup`.
 
+mod vpn;
+pub use vpn::{tunnel_indices, vpn_routes};
+
 use super::lock::FsLock;
 use crate::atomic_file;
 use nix::net::if_::if_nametoindex;
@@ -811,11 +814,7 @@ pub fn route_fallback(
     resolvers_for_source(source, &denied, backup.as_ref())
 }
 
-fn resolvers_for_source(
-    source: IpAddr,
-    denied: &[IpAddr],
-    backup: Option<&Backup>,
-) -> Result<Vec<SocketAddr>, String> {
+fn device_for_source(source: IpAddr) -> Result<String, String> {
     let interface = nix::ifaddrs::getifaddrs()
         .map_err(|e| e.to_string())?
         .find(|interface| {
@@ -829,11 +828,64 @@ fn resolvers_for_source(
             })
         })
         .ok_or_else(|| format!("no interface found for route source {source}"))?;
-    let device = &interface.interface_name;
-    let Some(backup) = backup else {
-        return dhcp_resolvers(device, denied);
+    Ok(interface.interface_name)
+}
+
+/// Interface-bound DNS learned locally. An unresolved link fails closed.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ScopedRoute {
+    pub suffix: String,
+    pub interface: Option<std::num::NonZeroU32>,
+    pub servers: Vec<SocketAddr>,
+}
+
+impl AsRef<str> for ScopedRoute {
+    fn as_ref(&self) -> &str {
+        &self.suffix
+    }
+}
+
+pub const NAT64_NAME: &str = "ipv4only.arpa";
+
+/// RFC 7050 needs the DNS64 server for this link, never a saved resolver.
+/// Keep a temporary empty route while the interface is coming up.
+pub fn nat64_route(source: IpAddr, listeners: &[SocketAddr]) -> ScopedRoute {
+    let mut route = ScopedRoute {
+        suffix: NAT64_NAME.into(),
+        interface: None,
+        servers: Vec::new(),
     };
-    let location = current_location().ok();
+    if let Ok(device) = device_for_source(source)
+        && let Ok(index) = if_nametoindex(device.as_str())
+        && let Some(index) = std::num::NonZeroU32::new(index)
+    {
+        route.interface = Some(index);
+        let denied: Vec<_> = listeners.iter().map(SocketAddr::ip).collect();
+        if let Ok(mut servers) = dhcp_resolvers(&device, &denied) {
+            servers.retain(SocketAddr::is_ipv6);
+            route.servers = servers;
+        }
+    }
+    route
+}
+
+fn resolvers_for_source(
+    source: IpAddr,
+    denied: &[IpAddr],
+    backup: Option<&Backup>,
+) -> Result<Vec<SocketAddr>, String> {
+    // A partial route loss can leave the other family's manual DNS intact.
+    // Read the live global list again, never the retired runtime snapshot.
+    if backup.is_none()
+        && let Ok(current) = effective_dns_servers()
+    {
+        let live = filter_fallback_servers(current, denied);
+        if !live.is_empty() {
+            return Ok(live);
+        }
+    }
+    let device = &device_for_source(source)?;
+    let location = backup.and_then(|_| current_location().ok());
     let order = run(NETWORKSETUP, &["-listnetworkserviceorder"])
         .and_then(|output| stdout(&output, "map network services to interfaces"))
         .unwrap_or_default();
@@ -865,7 +917,7 @@ fn service_for_device<'a>(order: &'a str, device: &str) -> Option<&'a str> {
 // Read-only discovery: a saved manual list is meaningful only for the same
 // service in the same location. The write/restore paths still use verify_location.
 fn interface_resolvers(
-    backup: &Backup,
+    backup: Option<&Backup>,
     location: Option<&str>,
     service: Option<&str>,
     denied: &[IpAddr],
@@ -873,9 +925,9 @@ fn interface_resolvers(
     dhcp: impl FnOnce() -> Result<Vec<SocketAddr>, String>,
 ) -> Result<Vec<SocketAddr>, String> {
     if let Some(name) = service {
-        let saved = location
-            .filter(|current| Some(*current) == backup.location.as_deref())
-            .and_then(|_| backup.services.iter().find(|s| s.name == name));
+        let saved = backup
+            .filter(|b| location.is_some() && location == b.location.as_deref())
+            .and_then(|b| b.services.iter().find(|s| s.name == name));
         let manual = match saved {
             Some(original) => original.servers.clone(),
             None => read_manual(name).unwrap_or_default(),
@@ -910,6 +962,20 @@ fn dhcp_resolvers(device: &str, denied: &[IpAddr]) -> Result<Vec<SocketAddr>, St
             .collect();
         servers = filter_fallback_servers(candidates, denied);
     }
+    servers.retain_mut(|addr| {
+        if let SocketAddr::V6(v6) = addr
+            && v6.ip().is_unicast_link_local()
+        {
+            let Ok(index) = if_nametoindex(device) else {
+                return false;
+            };
+            if v6.scope_id() != 0 && v6.scope_id() != index {
+                return false;
+            }
+            v6.set_scope_id(index);
+        }
+        true
+    });
     if servers.is_empty() {
         return Err("DHCP reported no usable DNS server".into());
     }
@@ -919,11 +985,23 @@ fn dhcp_resolvers(device: &str, denied: &[IpAddr]) -> Result<Vec<SocketAddr>, St
 fn parse_ipconfig_summary(text: &str) -> Vec<SocketAddr> {
     text.lines()
         .filter_map(|line| line.trim().split_once(':'))
-        .filter(|(key, _)| {
-            key.trim().starts_with("domain_name_server")
-                || key.trim().starts_with("DNS_SERVERS (23)")
+        .filter_map(|(key, value)| {
+            let key = key.trim();
+            if key.starts_with("domain_name_server") || key.starts_with("DNS_SERVERS (23)") {
+                return Some(value);
+            }
+            // macOS prints IPv6 RA option 25 as "lifetime 5400s, addr: ...".
+            // Lifetime zero withdraws an advertised resolver (RFC 8106).
+            if key.starts_with("rdnss option (25)") {
+                let (lifetime, addresses) =
+                    value.trim().strip_prefix("lifetime ")?.split_once("s,")?;
+                if lifetime.parse::<u32>().ok()? != 0 {
+                    return Some(addresses);
+                }
+            }
+            None
         })
-        .flat_map(|(_, value)| value.trim_matches([' ', '{', '}']).split([',', ' ', '\t']))
+        .flat_map(|value| value.trim_matches([' ', '{', '}']).split([',', ' ', '\t']))
         .filter_map(|token| parse_dns_socket(token).ok())
         .collect()
 }
@@ -1032,7 +1110,7 @@ fn parse_dns_servers(text: &str) -> Option<Vec<String>> {
         .collect()
 }
 
-fn flush_caches() {
+pub fn flush_caches() {
     for (program, args) in [
         ("/usr/bin/dscacheutil", &["-flushcache"][..]),
         ("/usr/bin/killall", &["-HUP", "mDNSResponder"][..]),
@@ -1171,6 +1249,35 @@ resolver #1
     }
 
     #[test]
+    fn foreground_refresh_keeps_manual_ipv4_without_a_lease() {
+        let denied = ["192.0.2.99".parse().unwrap()];
+        let recovered = interface_resolvers(
+            None,
+            None,
+            Some("Wi-Fi"),
+            &denied,
+            |name| {
+                assert_eq!(name, "Wi-Fi");
+                Ok(vec!["::1".into(), "192.0.2.99".into(), "192.0.2.53".into()])
+            },
+            || Err("no lease DNS".into()),
+        )
+        .unwrap();
+        assert_eq!(recovered, ["192.0.2.53:53".parse::<SocketAddr>().unwrap()]);
+        let lease = "192.0.2.31:53".parse().unwrap();
+        let recovered = interface_resolvers(
+            None,
+            None,
+            Some("Wi-Fi"),
+            &denied,
+            |_| Ok(vec!["127.0.0.1".into()]),
+            || Ok(vec![lease]),
+        )
+        .unwrap();
+        assert_eq!(recovered, [lease]);
+    }
+
+    #[test]
     fn current_interface_dns_wins_on_restart_without_mutating_restore_data() {
         let mut backup = restore_backup();
         backup.location = Some("Home".into());
@@ -1179,7 +1286,7 @@ resolver #1
         let b: SocketAddr = "192.0.2.20:53".parse().unwrap();
         assert_eq!(
             interface_resolvers(
-                &backup,
+                Some(&backup),
                 Some("Home"),
                 service_for_device(order, "en1"),
                 &[],
@@ -1192,7 +1299,7 @@ resolver #1
         let manual: SocketAddr = "192.0.2.53:53".parse().unwrap();
         assert_eq!(
             interface_resolvers(
-                &backup,
+                Some(&backup),
                 Some("Home"),
                 service_for_device(order, "en0"),
                 &[],
@@ -1204,7 +1311,7 @@ resolver #1
         );
         assert_eq!(
             interface_resolvers(
-                &backup,
+                Some(&backup),
                 Some("Home"),
                 service_for_device(order, "en2"),
                 &[],
@@ -1263,7 +1370,7 @@ resolver #1
         let office: SocketAddr = "192.0.2.88:53".parse().unwrap();
         for location in [Some("Office"), None] {
             let servers = interface_resolvers(
-                &backup,
+                Some(&backup),
                 location,
                 Some("Wi-Fi"),
                 &[],
@@ -1276,7 +1383,7 @@ resolver #1
             .unwrap();
             assert_eq!(servers, [office]);
             let servers = interface_resolvers(
-                &backup,
+                Some(&backup),
                 location,
                 Some("Wi-Fi"),
                 &[],
@@ -1287,7 +1394,7 @@ resolver #1
             assert_eq!(servers, [office]);
             assert!(
                 interface_resolvers(
-                    &backup,
+                    Some(&backup),
                     location,
                     Some("Wi-Fi"),
                     &[],
@@ -1313,7 +1420,7 @@ resolver #1
         let lease: SocketAddr = "192.0.2.40:53".parse().unwrap();
         let denied = ["192.0.2.99".parse().unwrap()];
         let servers = interface_resolvers(
-            &backup,
+            Some(&backup),
             Some("Home"),
             service,
             &denied,
@@ -1338,7 +1445,7 @@ resolver #1
         ] {
             let called = std::cell::Cell::new(false);
             let servers = interface_resolvers(
-                &backup,
+                Some(&backup),
                 Some("Home"),
                 service,
                 &denied,
@@ -1949,6 +2056,20 @@ resolver #1
         assert!(error.contains("switch back to"));
         let decoded: Backup = toml::from_str(&toml::to_string(&backup).unwrap()).unwrap();
         assert_eq!(decoded.location.as_deref(), Some("Home"));
+    }
+
+    #[test]
+    fn router_advertisement_dns_ignores_withdrawn_and_unrelated_options() {
+        let summary = r#"
+          rdnss option (25), length 24 (3):  lifetime 5400s, addr: 2001:db8::53
+          rdnss option (25), length 24 (3):  lifetime 0s, addr: 2001:db8::12
+          rdnss option (25), length 24 (3):  lifetime ???, addr: 2001:db8::11
+          <unknown> option (7), length 8 (1): 2001:db8::9
+        "#;
+        assert_eq!(
+            parse_ipconfig_summary(summary),
+            ["[2001:db8::53]:53".parse::<SocketAddr>().unwrap()]
+        );
     }
 
     #[test]

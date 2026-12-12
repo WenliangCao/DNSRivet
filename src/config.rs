@@ -22,6 +22,9 @@ struct RawService {
     log_path: String,
     cache_enable: bool,
     cache_size: usize,
+    split_negative_ttl: Option<u32>,
+    nat64_discovery: bool,
+    vpn_split_dns: bool,
 }
 
 impl Default for RawService {
@@ -31,6 +34,9 @@ impl Default for RawService {
             log_path: String::new(),
             cache_enable: true,
             cache_size: 4096,
+            split_negative_ttl: None,
+            nat64_discovery: false,
+            vpn_split_dns: false,
         }
     }
 }
@@ -84,6 +90,7 @@ pub struct Config {
     pub service: Service,
     pub listeners: Vec<SocketAddr>,
     pub upstreams: Vec<Upstream>,
+    pub upstream_keys: Vec<String>,
     pub split_dns: Vec<SplitRule>,
 }
 
@@ -112,6 +119,9 @@ pub struct Service {
     pub log_path: Option<String>,
     pub cache_enable: bool,
     pub cache_size: usize,
+    pub split_negative_ttl: Option<u32>,
+    pub nat64_discovery: bool,
+    pub vpn_split_dns: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -167,20 +177,110 @@ pub struct Upstream {
     pub ip_stack: IpStack,
 }
 
+impl Config {
+    /// Explain routing for a conventional query without touching any resolver.
+    pub fn explain(&self, domain: &str) -> Result<String, String> {
+        let name = domain
+            .strip_suffix('.')
+            .unwrap_or(domain)
+            .to_ascii_lowercase();
+        if domain != "." && !valid_dns_name(&name.replace('_', "x")) {
+            return Err("invalid domain (use an ASCII DNS name)".into());
+        }
+        let rule = crate::wire::match_suffix(name.as_bytes(), &self.split_dns)
+            .map(|index| &self.split_dns[index]);
+        let routes =
+            if rule.is_none() && (self.service.nat64_discovery || self.service.vpn_split_dns) {
+                crate::proxy::scoped_routes(self)?
+            } else {
+                Vec::new()
+            };
+        let scoped = crate::wire::match_suffix(name.as_bytes(), &routes).filter(|&i| {
+            routes[i].suffix != crate::osdns::NAT64_NAME || name == crate::osdns::NAT64_NAME
+        });
+        let matched = match (rule, scoped) {
+            (Some(rule), _) => rule.suffix.as_str(),
+            (_, Some(index)) => &routes[index].suffix,
+            _ => "default",
+        };
+        let target = rule.map(|rule| rule.target);
+        let split = target.is_some() || scoped.is_some();
+        let (destination, transport) = match (target, scoped) {
+            (Some(SplitTarget::Direct(addr)), _) => (addr.to_string(), "UDP/TCP".into()),
+            (Some(SplitTarget::System), _) => ("system".into(), "UDP/TCP".into()),
+            (None, Some(index)) => {
+                let route = &routes[index];
+                let destination = if route.servers.is_empty() {
+                    "unavailable".into()
+                } else {
+                    format!("{:?}", route.servers)
+                };
+                let kind = if route.suffix == crate::osdns::NAT64_NAME {
+                    "NAT64 (AAAA only)"
+                } else {
+                    "VPN"
+                };
+                (format!("{kind} {destination}"), "UDP/TCP".into())
+            }
+            (Some(SplitTarget::Upstream(index)), _) => (
+                self.upstream_keys[index].clone(),
+                self.upstreams[index].proto.as_str().to_string(),
+            ),
+            (None, None) => (
+                self.upstream_keys.join(" -> "),
+                self.upstreams
+                    .iter()
+                    .map(|up| up.proto.as_str())
+                    .collect::<Vec<_>>()
+                    .join(" -> "),
+            ),
+        };
+        let cache = if self.service.cache_enable
+            && scoped.is_none()
+            && !matches!(target, Some(SplitTarget::System | SplitTarget::Direct(_)))
+        {
+            "eligible"
+        } else {
+            "bypass"
+        };
+        let fallback = if split {
+            "disabled"
+        } else {
+            "system if all upstreams fail to answer"
+        };
+        let mut output = format!(
+            "Domain       {domain}\nMatched      {matched}\nTarget       {destination}\nTransport    {transport}\nCache        {cache}\nFallback     {fallback}"
+        );
+        if split && let Some(cap) = self.service.split_negative_ttl {
+            output.push_str(&format!("\nNegative TTL <= {cap}s"));
+        }
+        Ok(output)
+    }
+}
+
 pub fn load(path: &Path) -> Result<Loaded, String> {
     let text = std::fs::read_to_string(path).map_err(|e| e.to_string())?;
     load_text(&text)
 }
 
 pub fn load_text(text: &str) -> Result<Loaded, String> {
-    let table: toml::Table = text.parse().map_err(|e| format!("TOML parse error: {e}"))?;
+    let table: toml::Table = text.parse().map_err(|err: toml::de::Error| {
+        // TOML's Display includes the offending source line (possibly an endpoint).
+        let offset = err.span().map_or(0, |span| span.start.min(text.len()));
+        let line = text.as_bytes()[..offset]
+            .iter()
+            .filter(|&&b| b == b'\n')
+            .count()
+            + 1;
+        format!("TOML parse error on line {line}")
+    })?;
 
     let mut warnings = Vec::new();
     scan_unknown(&table, &mut warnings);
 
     let raw: RawConfig = table
         .try_into()
-        .map_err(|e| format!("invalid config: {e}"))?;
+        .map_err(|_| "invalid config: check field types and table structure".to_string())?;
 
     let service = parse_service(raw.service, &mut warnings)?;
 
@@ -258,7 +358,7 @@ pub fn load_text(text: &str) -> Result<Loaded, String> {
                 ""
             };
             return Err(format!(
-                "[split_dns] {raw_suffix:?}: ambiguous target {raw_target:?}: {entries}{reason}"
+                "[split_dns] {raw_suffix:?}: ambiguous target: {entries}{reason}"
             ));
         }
         let target = if key == "system" {
@@ -270,7 +370,7 @@ pub fn load_text(text: &str) -> Result<Loaded, String> {
         {
             SplitTarget::Direct(addr)
         } else {
-            return Err(format!("[split_dns] invalid target {raw_target:?}"));
+            return Err(format!("[split_dns] invalid target for {suffix:?}"));
         };
         split_dns.push(SplitRule { suffix, target });
     }
@@ -289,6 +389,7 @@ pub fn load_text(text: &str) -> Result<Loaded, String> {
             service,
             listeners,
             upstreams,
+            upstream_keys: keys,
             split_dns,
         },
         warnings,
@@ -341,9 +442,7 @@ pub fn quick_toml(
             (Some(eq_pos), Some(scheme_pos)) if scheme_pos < eq_pos => ("", spec.as_str()),
             (None, _) if !spec.is_empty() => ("", spec.as_str()),
             _ => {
-                return Err(format!(
-                    "invalid --upstream {spec:?}; expected TYPE=ENDPOINT"
-                ));
+                return Err("invalid --upstream; expected TYPE=ENDPOINT".into());
             }
         };
         raw.upstream.insert(
@@ -387,7 +486,13 @@ fn scan_unknown(root: &toml::Table, warnings: &mut Vec<String>) {
         for field in service.keys() {
             if !matches!(
                 field.as_str(),
-                "log_level" | "log_path" | "cache_enable" | "cache_size"
+                "log_level"
+                    | "log_path"
+                    | "cache_enable"
+                    | "cache_size"
+                    | "split_negative_ttl"
+                    | "nat64_discovery"
+                    | "vpn_split_dns"
             ) {
                 warnings.push(format!(
                     "[service] field {field:?} is not supported and was ignored"
@@ -437,6 +542,15 @@ fn sorted_numeric<T>(map: BTreeMap<String, T>) -> Vec<(String, T)> {
 }
 
 fn parse_service(raw: RawService, warnings: &mut Vec<String>) -> Result<Service, String> {
+    if raw
+        .split_negative_ttl
+        .is_some_and(|ttl| ttl > crate::wire::MAX_NEGATIVE_TTL)
+    {
+        return Err(format!(
+            "[service] split_negative_ttl must be between 0 and {} seconds",
+            crate::wire::MAX_NEGATIVE_TTL
+        ));
+    }
     if raw.cache_size > 16_384 {
         return Err("[service] cache_size must not exceed 16384 entries".into());
     }
@@ -457,6 +571,9 @@ fn parse_service(raw: RawService, warnings: &mut Vec<String>) -> Result<Service,
         log_path: (!raw.log_path.is_empty()).then_some(raw.log_path),
         cache_enable,
         cache_size: raw.cache_size.max(1),
+        split_negative_ttl: raw.split_negative_ttl,
+        nat64_discovery: raw.nat64_discovery,
+        vpn_split_dns: raw.vpn_split_dns,
     })
 }
 
@@ -478,9 +595,9 @@ fn parse_upstream(
         "dot" => Some(Proto::Dot),
         "doq" => Some(Proto::Doq),
         "legacy" => Some(Proto::Legacy),
-        other => {
+        _ => {
             return Err(format!(
-                "{ctx} invalid type {other:?} (expected doh, doh3, dot, doq or legacy)"
+                "{ctx} invalid type (expected doh, doh3, dot, doq or legacy)"
             ));
         }
     };
@@ -494,7 +611,7 @@ fn parse_upstream(
         Some("h3") => Some(Proto::Doh3),
         Some("quic") => Some(Proto::Doq),
         Some("tls") | Some("dot") => Some(Proto::Dot),
-        Some(other) => return Err(format!("{ctx} unsupported endpoint scheme {other:?}://")),
+        Some(_) => return Err(format!("{ctx} unsupported endpoint scheme")),
         None => None,
     };
 
@@ -515,10 +632,7 @@ fn parse_upstream(
             Proto::Legacy
         }
         (None, None) => {
-            return Err(format!(
-                "{ctx} type is required for endpoint {:?}",
-                raw.endpoint
-            ));
+            return Err(format!("{ctx} type is required for this endpoint"));
         }
     };
 
@@ -528,9 +642,8 @@ fn parse_upstream(
         let path = if path.is_empty() || path == "/" {
             if scheme.is_none() {
                 warnings.push(format!(
-                    "{ctx} bare {} endpoint; assuming https://{}/dns-query",
-                    proto.as_str(),
-                    hostport
+                    "{ctx} bare {} endpoint; assuming /dns-query",
+                    proto.as_str()
                 ));
             }
             "/dns-query".to_string()
@@ -549,7 +662,7 @@ fn parse_upstream(
     };
 
     let (mut host, port) = split_host_port(hostport, proto.default_port())
-        .ok_or_else(|| format!("{ctx} invalid endpoint host: {hostport:?}"))?;
+        .ok_or_else(|| format!("{ctx} invalid endpoint host"))?;
     if port == 0 {
         return Err(format!("{ctx} port must not be 0"));
     }
@@ -563,7 +676,7 @@ fn parse_upstream(
                 .next()
                 .is_some_and(|label| label.bytes().all(|byte| byte.is_ascii_digit()))
         {
-            return Err(format!("{ctx} invalid endpoint hostname: {host:?}"));
+            return Err(format!("{ctx} invalid endpoint hostname"));
         }
     }
     if matches!(proto, Proto::Doh | Proto::Doh3) && matches!(ip_literal, Some(IpAddr::V6(_))) {
@@ -579,7 +692,7 @@ fn parse_upstream(
         Some(
             raw.bootstrap_ip
                 .parse::<IpAddr>()
-                .map_err(|_| format!("{ctx} invalid bootstrap_ip: {:?}", raw.bootstrap_ip))?,
+                .map_err(|_| format!("{ctx} invalid bootstrap_ip"))?,
         )
     };
 
@@ -614,7 +727,7 @@ fn split_target_key(name: &str) -> &str {
     }
 }
 
-fn valid_dns_name(name: &str) -> bool {
+pub(crate) fn valid_dns_name(name: &str) -> bool {
     (1..=253).contains(&name.len())
         && name.split('.').all(|label| {
             (1..=63).contains(&label.len())

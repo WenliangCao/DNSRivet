@@ -1,4 +1,5 @@
 mod launchd;
+pub(crate) use launchd::is_loaded;
 
 use crate::osdns::lock::{FsLock, LIFECYCLE_LOCK_PATH};
 use crate::{atomic_file, config, osdns};
@@ -208,31 +209,30 @@ fn wait_for_reassertion(server: IpAddr, timeout: Duration) -> bool {
 /// that queries flow through the proxy — inside the watchdog's check window
 /// the system DNS can already be drifted — so when the installed config and
 /// backup are readable (root), verify the actual per-service DNS lists too.
-fn takeover_status_line() -> String {
+pub(crate) fn takeover_status() -> Result<String, String> {
     match osdns::takeover_state() {
-        osdns::TakeoverState::NotTakenOver => "takeover: not active".into(),
-        osdns::TakeoverState::Indeterminate => {
+        osdns::TakeoverState::NotTakenOver => Ok("takeover: not active".into()),
+        osdns::TakeoverState::Indeterminate => Err(
             "takeover: indeterminate (backup without marker); watchdog paused; run `sudo dnsrivet stop`".into()
-        }
-        osdns::TakeoverState::Corrupted => {
+        ),
+        osdns::TakeoverState::Corrupted => Err(
             "takeover: state corrupted (marker without backup); run `sudo dnsrivet stop`".into()
-        }
+        ),
         osdns::TakeoverState::Active => match installed_probe_address() {
             Ok(addr) => match osdns::takeover_intact(addr.ip()) {
-                Ok(true) => "takeover: active".into(),
-                Ok(false) => "takeover: armed but drifted (system DNS is not pointing at the \
-                              proxy); the watchdog reasserts it within its check interval"
-                    .into(),
-                Err(err) => format!("takeover: armed (verification failed: {err})"),
+                Ok(true) => Ok("takeover: active".into()),
+                Ok(false) => Err("takeover: armed but drifted (system DNS is not pointing at the proxy); the watchdog reasserts it within its check interval".into()),
+                Err(err) => Err(format!("takeover: armed (verification failed: {err})")),
             },
-            // Unprivileged runs cannot read the installed config or backup.
-            Err(_) => "takeover: armed (rerun with sudo to verify the system DNS)".into(),
+            // Non-root callers may be unable to inspect a healthy takeover.
+            Err(_) if !nix::unistd::geteuid().is_root() => Ok("takeover: armed (rerun with sudo to verify the system DNS)".into()),
+            Err(err) => Err(format!("takeover: armed (installed configuration unavailable: {err})")),
         },
     }
 }
 
 pub fn status() -> Result<String, String> {
-    let takeover = takeover_status_line();
+    let takeover = takeover_status().unwrap_or_else(|message| message);
     if !launchd::is_loaded()? {
         return Ok(format!(
             "{}\n{takeover}",

@@ -10,7 +10,7 @@ use std::net::{IpAddr, SocketAddr};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
-use tokio::sync::Semaphore;
+use tokio::sync::{Semaphore, watch};
 use tokio::task::JoinSet;
 
 /// Includes hedged attempts still running after their client has been answered.
@@ -32,7 +32,8 @@ pub struct Manager {
     system_attempts: Semaphore,
     /// Runtime-refreshable: the watchdog swaps in the current network's DNS
     /// when it recovers a lost takeover. Never persisted to the backup.
-    system_fallback: std::sync::RwLock<Vec<SocketAddr>>,
+    system_fallback: watch::Sender<Vec<SocketAddr>>,
+    pub scoped: Option<watch::Sender<Vec<crate::osdns::ScopedRoute>>>,
     fallback_active: AtomicBool,
     fallback_failed: AtomicBool,
 }
@@ -174,16 +175,26 @@ impl Manager {
             listeners: deny,
             attempts: Arc::new(Semaphore::new(MAX_ATTEMPTS)),
             system_attempts: Semaphore::new(MAX_SYSTEM_ATTEMPTS),
-            system_fallback: std::sync::RwLock::new(system_fallback),
+            system_fallback: watch::Sender::new(system_fallback),
+            scoped: None,
             fallback_active: AtomicBool::new(false),
             fallback_failed: AtomicBool::new(false),
         })
     }
 
-    /// Replace the runtime fallback list. Callers must pass a non-empty,
-    /// freshly captured list; an empty capture keeps the previous one.
-    pub fn set_system_fallback(&self, servers: Vec<SocketAddr>) {
-        *self.system_fallback.write().unwrap() = servers;
+    /// Replacing the list cancels outstanding retries, even on a route loss.
+    pub fn set_system_fallback(&self, servers: Vec<SocketAddr>) -> bool {
+        self.system_fallback.send_if_modified(|active| {
+            if *active == servers {
+                return false;
+            }
+            *active = servers;
+            true
+        })
+    }
+
+    pub fn system_updates(&self) -> watch::Receiver<Vec<SocketAddr>> {
+        self.system_fallback.subscribe()
     }
 
     /// Try each upstream in config order; None when all of them failed.
@@ -435,6 +446,33 @@ impl Manager {
         failures.join("; ")
     }
 
+    /// The caller monitors the selected interface and servers for changes.
+    pub async fn forward_scoped(
+        &self,
+        query: &[u8],
+        client_tcp: bool,
+        route: &crate::osdns::ScopedRoute,
+    ) -> Option<Answer> {
+        let _permit = self.system_attempts.try_acquire().ok()?;
+        let interface = route.interface?;
+        for &server in &route.servers {
+            if is_self_address(server, &self.listeners) {
+                continue;
+            }
+            let attempt = legacy::query_scoped(server, query, client_tcp, interface);
+            let result = tokio::time::timeout(Duration::from_secs(2), attempt).await;
+            if let Ok(Ok(response)) = result
+                && response[3] & 15 != 2
+            {
+                return Some(Answer {
+                    bytes: response,
+                    cacheable: false,
+                });
+            }
+        }
+        None
+    }
+
     async fn query_system_servers(
         &self,
         query: &[u8],
@@ -442,9 +480,8 @@ impl Manager {
         track_fallback: bool,
     ) -> Option<Vec<u8>> {
         let _permit = self.system_attempts.try_acquire().ok()?;
-        // Snapshot and drop the guard before any await: the read guard is not
-        // Send, and holding it would also block the watchdog's refresh.
-        let system_fallback: Vec<SocketAddr> = self.system_fallback.read().unwrap().clone();
+        let mut updates = self.system_updates();
+        let system_fallback = updates.borrow_and_update().clone();
         if system_fallback.is_empty() {
             if track_fallback && !self.fallback_failed.swap(true, Ordering::Relaxed) {
                 log::warn!(
@@ -462,7 +499,12 @@ impl Manager {
         }
         for server in &system_fallback {
             let attempt = legacy::query(*server, query, client_tcp);
-            match tokio::time::timeout(Duration::from_secs(2), attempt).await {
+            let result = tokio::select! {
+                biased;
+                _ = updates.changed() => return None,
+                result = tokio::time::timeout(Duration::from_secs(2), attempt) => result,
+            };
+            match result {
                 Ok(Ok(response)) => {
                     // legacy::query already checks the ID and question, including TCP retries.
                     if response[3] & 0x0f == 2 {
@@ -713,6 +755,35 @@ mod tests {
             assert!(!safe_encrypted_query(&parsed), "{parsed:?}");
             assert!(Request::new(&bytes).message().is_err());
         }
+    }
+
+    #[tokio::test]
+    async fn changing_network_cancels_the_old_system_query_before_retry() {
+        let old = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let addr = old.local_addr().unwrap();
+        let manager = Manager::new(vec![], &[], vec![addr]).unwrap();
+        let request = manager.forward_split(&TEST_QUERY, false, SplitTarget::System);
+        tokio::pin!(request);
+        let mut buf = [0; 512];
+        tokio::select! {
+            _ = &mut request => panic!("missing initial system request"),
+            result = old.recv_from(&mut buf) => { result.unwrap(); }
+        }
+        assert!(!manager.set_system_fallback(vec![addr]));
+        manager.set_system_fallback(vec![]);
+        assert!(
+            tokio::time::timeout(Duration::from_millis(100), request)
+                .await
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            manager
+                .forward_split(&TEST_QUERY, false, SplitTarget::System)
+                .await
+                .is_none()
+        );
+        assert!(old.try_recv_from(&mut buf).is_err());
     }
 
     #[tokio::test]

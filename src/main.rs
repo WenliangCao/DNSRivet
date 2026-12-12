@@ -7,6 +7,7 @@ use std::process::ExitCode;
 mod atomic_file;
 mod cli;
 mod config;
+mod doctor;
 mod logger;
 mod osdns;
 mod proxy;
@@ -27,7 +28,7 @@ fn main() -> ExitCode {
     let cmd = match cli::parse() {
         Ok(cmd) => cmd,
         Err(err) => {
-            eprintln!("error: {err}");
+            eprintln!("error: {}", logger::redact(&err.to_string()));
             eprintln!("{}", cli::USAGE);
             return ExitCode::from(2);
         }
@@ -54,6 +55,7 @@ fn main() -> ExitCode {
         cli::Command::Restart { config, quick } => service_result(
             generated_text(&quick).and_then(|generated| service::restart(config, generated)),
         ),
+        cli::Command::Doctor { config } => service_result(doctor::run(config)),
         cli::Command::Status => service_result(service::status()),
         cli::Command::Uninstall => service_result(service::uninstall()),
         cli::Command::ConfigInit {
@@ -61,6 +63,9 @@ fn main() -> ExitCode {
             force,
             quick,
         } => service_result(config_init(output, force, &quick)),
+        cli::Command::ConfigExplain { config, domain } => service_result(
+            load_config_file(config).and_then(|(loaded, _)| loaded.config.explain(&domain)),
+        ),
         cli::Command::ConfigCheck { config } => service_result(config_check(config)),
     }
 }
@@ -68,11 +73,11 @@ fn main() -> ExitCode {
 fn service_result(result: Result<String, String>) -> ExitCode {
     match result {
         Ok(message) => {
-            println!("{message}");
+            println!("{}", logger::redact(&message));
             ExitCode::SUCCESS
         }
         Err(err) => {
-            eprintln!("error: {err}");
+            eprintln!("error: {}", logger::redact(&err));
             ExitCode::FAILURE
         }
     }
@@ -113,12 +118,12 @@ fn run_inner(
         Ok(None) => match load_config_file(config) {
             Ok(loaded) => loaded,
             Err(err) => {
-                eprintln!("error: {err}");
+                eprintln!("error: {}", logger::redact(&err));
                 return ExitCode::FAILURE;
             }
         },
         Err(err) => {
-            eprintln!("error: {err}");
+            eprintln!("error: {}", logger::redact(&err));
             return ExitCode::FAILURE;
         }
     };
@@ -129,7 +134,7 @@ fn run_inner(
         loaded.config.service.log_level
     };
     if let Err(err) = logger::init(level, loaded.config.service.log_path.as_deref()) {
-        eprintln!("error: {err}");
+        eprintln!("error: {}", logger::redact(&err));
         return ExitCode::FAILURE;
     }
 

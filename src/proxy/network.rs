@@ -1,0 +1,347 @@
+//! Refresh runtime resolvers without changing the DNS restoration snapshot.
+
+use super::Resolver;
+use crate::osdns::ScopedRoute;
+use crate::upstream::encrypted::route_source;
+use std::net::{IpAddr, SocketAddr};
+use std::sync::Arc;
+use std::time::Duration;
+use tokio::task::JoinSet;
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct Route {
+    pub v4: Option<IpAddr>,
+    pub v6: Option<IpAddr>,
+}
+
+impl Route {
+    pub fn current() -> Self {
+        // UDP connect only consults the routing table. Check both families so
+        // losing one route on a dual-stack host also retires stale resolvers.
+        Self {
+            v4: route_source(SocketAddr::from(([1, 1, 1, 1], 53))),
+            v6: route_source(SocketAddr::from((
+                [0x2606, 0x4700, 0x4700, 0, 0, 0, 0, 0x1111],
+                53,
+            ))),
+        }
+    }
+
+    pub fn source(self) -> Option<IpAddr> {
+        self.v4.or(self.v6)
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+pub(super) struct Options {
+    pub nat64: bool,
+    pub vpn: bool,
+}
+
+impl From<&crate::config::Service> for Options {
+    fn from(service: &crate::config::Service) -> Self {
+        Self {
+            nat64: service.nat64_discovery,
+            vpn: service.vpn_split_dns,
+        }
+    }
+}
+
+fn sort_routes(routes: &mut [ScopedRoute]) {
+    routes.sort_by(|a, b| crate::wire::suffix_order(a.suffix.as_bytes(), b.suffix.as_bytes()));
+}
+
+pub(super) fn discover(
+    route: Route,
+    listeners: &[SocketAddr],
+    options: Options,
+    known: &[String],
+) -> Result<Vec<ScopedRoute>, String> {
+    let mut routes = pending_routes(route, options.nat64);
+    if let Some(discovery) = routes.first_mut()
+        && let Some(source) = route.v6
+    {
+        *discovery = crate::osdns::nat64_route(source, listeners);
+    }
+    if options.vpn {
+        routes.extend(crate::osdns::vpn_routes(listeners, known)?);
+        sort_routes(&mut routes);
+    }
+    Ok(routes)
+}
+
+/// Continue matching previously private suffixes during rediscovery, but
+/// never send to an address from the old tunnel.
+fn suspend(resolver: &Resolver, route: Route, options: Options) {
+    let Some(active) = &resolver.manager.scoped else {
+        return;
+    };
+    let mut next = pending_routes(route, options.nat64);
+    for known in active
+        .borrow()
+        .iter()
+        .filter(|r| r.suffix != crate::osdns::NAT64_NAME)
+    {
+        next.push(ScopedRoute {
+            suffix: known.suffix.clone(),
+            interface: None,
+            servers: Vec::new(),
+        });
+    }
+    sort_routes(&mut next);
+    resolver.update_scoped(next);
+}
+
+pub(super) fn apply_scan(
+    resolver: &Resolver,
+    route: Route,
+    options: Options,
+    scan: Result<Vec<ScopedRoute>, String>,
+) {
+    match scan {
+        Ok(routes) => resolver.update_scoped(routes),
+        Err(error) => {
+            log::warn!("scoped DNS discovery failed: {error}");
+            suspend(resolver, route, options);
+        }
+    }
+}
+
+fn pending_routes(route: Route, nat64: bool) -> Vec<ScopedRoute> {
+    // A CLAT address in RFC 7335's 192.0.0.0/29 is not native IPv4.
+    let native_v4 = route.v4.is_some_and(
+        |ip| !matches!(ip, IpAddr::V4(v4) if v4.octets()[..3] == [192,0,0] && v4.octets()[3] < 8),
+    );
+    if nat64 && !native_v4 && route.v6.is_some() {
+        vec![ScopedRoute {
+            suffix: crate::osdns::NAT64_NAME.into(),
+            interface: None,
+            servers: Vec::new(),
+        }]
+    } else {
+        Vec::new()
+    }
+}
+
+/// Retry quickly during DHCP negotiation, then check late leases at low cost.
+const DELAYS: [u64; 4] = [1, 2, 5, 30];
+
+#[derive(Default)]
+struct Discovery {
+    route: Route,
+    generation: u64,
+    failures: usize,
+    due: Option<Duration>,
+}
+
+impl Discovery {
+    fn observe(&mut self, route: Route) -> bool {
+        if self.route == route {
+            return false;
+        }
+        self.route = route;
+        self.generation += 1;
+        self.failures = 0;
+        self.due = route.source().map(|_| Duration::ZERO);
+        true
+    }
+
+    fn failed(&mut self, now: Duration) {
+        self.due = Some(now + Duration::from_secs(DELAYS[self.failures]));
+        self.failures = (self.failures + 1).min(DELAYS.len() - 1);
+    }
+}
+
+pub(super) async fn refresh_loop(
+    listeners: Vec<SocketAddr>,
+    resolver: Arc<Resolver>,
+    route: Route,
+    retry: bool,
+    managed: bool,
+    options: Options,
+) {
+    // A restart with saved servers in the same location is not a transition.
+    let mut discovery = Discovery {
+        route,
+        due: retry.then_some(Duration::ZERO),
+        ..Discovery::default()
+    };
+    let mut interval = tokio::time::interval(Duration::from_secs(1));
+    interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    let mut probes = JoinSet::new();
+    let mut generation = 0;
+    let mut scoped = JoinSet::new();
+    let mut scoped_generation = 0;
+    let tunnel_links = || {
+        if options.vpn {
+            crate::osdns::tunnel_indices()
+        } else {
+            Some(Vec::new())
+        }
+    };
+    let mut links = tunnel_links();
+    if links.is_none() {
+        suspend(&resolver, route, options);
+    }
+    let mut link_generation = 0;
+    // Recheck local DNS independently of default route changes.
+    const SCOPED_REFRESH: Duration = Duration::from_secs(15);
+    let mut next_scan = crate::ttl_now() + SCOPED_REFRESH;
+    loop {
+        // At most one blocking probe. Keep observing while networksetup runs.
+        let mut scan = None;
+        let result = tokio::select! {
+            result = scoped.join_next(), if !scoped.is_empty() => {
+                scan = result;
+                None
+            }
+            _ = interval.tick() => None,
+            result = probes.join_next(), if !probes.is_empty() => result,
+        };
+        let route = Route::current();
+        let moved = discovery.observe(route);
+        if moved {
+            resolver.manager.set_system_fallback(Vec::new());
+            resolver.invalidate_split();
+            log::info!("route changed; previous system DNS retired");
+        }
+        let current_links = tunnel_links();
+        let now = crate::ttl_now();
+        if moved || links != current_links {
+            links = current_links;
+            link_generation += 1;
+            suspend(&resolver, route, options);
+            next_scan = Duration::ZERO;
+        }
+        if let Some(scan) = scan
+            && scoped_generation == link_generation
+        {
+            apply_scan(
+                &resolver,
+                route,
+                options,
+                scan.unwrap_or_else(|e| Err(e.to_string())),
+            );
+        }
+        if let Some(active) = &resolver.manager.scoped
+            && links.is_some()
+            && scoped.is_empty()
+            && now >= next_scan
+        {
+            next_scan = now + SCOPED_REFRESH;
+            scoped_generation = link_generation;
+            let listeners = listeners.clone();
+            let known: Vec<_> = active
+                .borrow()
+                .iter()
+                .filter(|r| r.suffix != crate::osdns::NAT64_NAME)
+                .map(|r| r.suffix.clone())
+                .collect();
+            scoped.spawn_blocking(move || discover(route, &listeners, options, &known));
+        }
+        if let Some(result) = result
+            && generation == discovery.generation
+        {
+            match result {
+                Ok(Ok(servers)) => {
+                    resolver.update_system(servers);
+                    log::info!("runtime system DNS refreshed");
+                }
+                failed => {
+                    discovery.failed(now);
+                    log::debug!("system DNS discovery failed: {failed:?}");
+                }
+            }
+        }
+        if probes.is_empty()
+            && discovery.due.is_some_and(|due| now >= due)
+            && let Some(source) = route.source()
+        {
+            discovery.due = None;
+            generation = discovery.generation;
+            let listeners = listeners.clone();
+            probes
+                .spawn_blocking(move || crate::osdns::route_fallback(source, &listeners, managed));
+        }
+    }
+}
+
+/// Coalesce DNS changes while the interface settles. Only a managed takeover
+/// can flush mDNSResponder, which has no per-domain cache eviction command.
+pub(super) async fn flush_loop(resolver: Arc<Resolver>) {
+    const MIN_INTERVAL: Duration = Duration::from_secs(5);
+    loop {
+        resolver.flush.notified().await;
+        let result = tokio::task::spawn_blocking(|| {
+            if nix::unistd::geteuid().is_root()
+                && crate::osdns::takeover_state() == crate::osdns::TakeoverState::Active
+            {
+                crate::osdns::flush_caches();
+            }
+        })
+        .await;
+        if let Err(err) = result {
+            log::warn!("DNS cache flush task failed: {err}");
+        }
+        tokio::time::sleep(MIN_INTERVAL).await;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn nat64_requires_opt_in_and_an_ipv6_route_without_native_ipv4() {
+        let v6 = Route {
+            v4: None,
+            v6: Some("2001:db8::1".parse().unwrap()),
+        };
+        assert!(pending_routes(v6, false).is_empty());
+        assert!(pending_routes(Route::default(), true).is_empty());
+        assert!(
+            pending_routes(
+                Route {
+                    v4: Some("192.0.2.1".parse().unwrap()),
+                    ..v6
+                },
+                true
+            )
+            .is_empty()
+        );
+        for v4 in [None, Some("192.0.0.2".parse().unwrap())] {
+            let routes = pending_routes(Route { v4, ..v6 }, true);
+            assert_eq!(routes[0].suffix, "ipv4only.arpa");
+            assert!(routes[0].servers.is_empty());
+        }
+    }
+
+    #[test]
+    fn loss_and_return_of_the_same_route_invalidates_pending_discovery() {
+        let home = Route {
+            v4: Some("192.0.2.1".parse().unwrap()),
+            v6: None,
+        };
+        let mut state = Discovery {
+            route: home,
+            ..Default::default()
+        };
+        assert!(!state.observe(home));
+        let original = state.generation;
+        assert!(state.observe(Route::default()));
+        assert!(state.due.is_none());
+        assert!(state.observe(home));
+        assert_ne!(original, state.generation);
+        assert_eq!(state.due, Some(Duration::ZERO));
+        for delay in [1, 2, 5, 30, 30] {
+            state.failed(Duration::from_secs(10));
+            assert_eq!(state.due, Some(Duration::from_secs(10 + delay)));
+        }
+        assert!(state.observe(Route {
+            v6: Some("2001:db8::1".parse().unwrap()),
+            ..home
+        }));
+        state.failed(Duration::ZERO);
+        assert_eq!(state.due, Some(Duration::from_secs(1)));
+    }
+}

@@ -211,7 +211,11 @@ options:
 ./target/release/dnsrivet config init \
   --upstream 'doh3=https://resolver.example/profile'
 ./target/release/dnsrivet config check --config dnsrivet.toml
+./target/release/dnsrivet config explain git.corp.internal --config dnsrivet.toml
 ```
+
+`config explain DOMAIN` shows the matched suffix, destination, transport, cache
+eligibility and fallback policy without sending a query or printing endpoint URLs.
 
 `config init` refuses to replace an existing file unless `--force` is present.
 Generated files use mode `0600`.
@@ -229,6 +233,21 @@ dig @127.0.0.1 -p 5354 +tcp example.com AAAA
 
 1. `./dnsrivet.toml`
 2. `/Library/Application Support/DNSRivet/config.toml`
+
+## Diagnostics
+
+`dnsrivet doctor` reads the installed configuration. Use
+`dnsrivet doctor --config dnsrivet.toml` for a local file. It reports launchd
+and takeover state, IPv4/IPv6 routes, system fallback candidates, listener
+overlap, VPN rule conflicts and NAT64 availability. Run with `sudo` to inspect
+a root-only installed configuration.
+
+The command sends `example.com A` directly to each configured upstream in
+order, including private upstreams, with a five-second maximum per probe.
+A successful probe requires an A record for the queried name or the end of
+its CNAME chain. Hostname bootstrap still applies. It never uses failover or changes macOS
+settings. Unreadable configuration, a failed probe, or a confirmed takeover
+problem yields a nonzero exit. Optional network capabilities are informational.
 
 ## Install as a macOS service
 
@@ -334,15 +353,17 @@ marker have not changed. A new service already using a takeover address is
 skipped with a warning, allowing other services to be repaired without inventing
 its original DNS settings.
 
-A lightweight route-source check runs once per second. After a source change,
-DNSRivet checks the selected interface. During takeover it uses the saved manual
+A route-source check runs once per second for both IPv4 and IPv6. A change or
+loss retires the previous runtime resolver list and cancels outstanding system
+DNS retries. Until fresh discovery succeeds, system queries fail with SERVFAIL.
+Discovery retries after 1, 2, 5 and then every 30 seconds. DNSRivet checks
+the selected interface. During takeover it uses the saved manual
 DNS only for the same location and service. Otherwise it reads the current
 service's manual DNS before trying DHCP. This read-only check excludes loopback
 and never rewrites the restore snapshot. Watchdog checks also refresh from
-non-loopback global resolvers when available. If no resolver is usable, a
-running instance keeps its last list. A managed restart falls back to the list
+non-loopback global resolvers when available. A managed restart falls back to the list
 saved at takeover only in the same network location, for example while a VPN
-owns the default route, and briefly retries discovery. In another location it
+owns the default route, and retries discovery. In another location it
 starts without a system fallback until discovery succeeds. A network change that keeps the same
 source address, DHCPv6-only DNS, or VPN-scoped DNS may not be detected by the DHCP
 refresh; captive portal access is not guaranteed. Use `sudo dnsrivet stop` to
@@ -411,11 +432,39 @@ upstream or select an unambiguous `upstream.N`, then run `config check`
 with the new binary before restarting.
 
 Rules targeting a configured upstream share the main cache; `system` and direct `IP[:PORT]` rules bypass the
-shared cache and leave response TTLs untouched. When `system` has no usable
+shared cache and preserve response TTLs by default. When `system` has no usable
 fallback servers, it returns `SERVFAIL` without triggering normal fallback
 warnings. Note: when on-demand split-tunnel tools are disconnected, `NXDOMAIN`
 replies from `system` may be cached by macOS `mDNSResponder` for their SOA TTL;
 flush with `sudo dscacheutil -flushcache; sudo killall -HUP mDNSResponder`.
+
+Set `vpn_split_dns = true` in `[service]` to discover VPN suffixes in
+`scutil --dns`. DNSRivet accepts explicit domains or scoped search suffixes
+on verified numbered utun, ipsec, ppp, tun, tap and wg interfaces. It ignores
+catch-alls and mDNS. Your explicit split rules always win. Otherwise the longest
+VPN suffix uses only that tunnel's resolvers, without shared caching or public
+fallback. DNSRivet checks for link changes every second and refreshes the
+snapshot every 15 seconds. This option requires a readable DNS snapshot at
+startup. If a refresh fails, known VPN suffixes return SERVFAIL. A suffix
+still advertised without a verifiable interface stays unavailable until the
+tunnel is verified or a valid snapshot withdraws that suffix. If only a
+verified non-tunnel interface such as Wi-Fi still advertises the suffix,
+normal routing resumes. Pin always-private names with an explicit split
+rule to cover disconnected periods and discovery delays.
+
+Set `nat64_discovery = true` in `[service]` to route the exact standard
+`ipv4only.arpa` IN/AAAA discovery query to IPv6 DNS learned on the active
+IPv6-only or CLAT interface. EDNS(0) options such as padding stay on that
+link. Malformed or unsupported discovery requests receive a local error.
+This path bypasses the cache. Explicit split rules win. Unavailable link DNS returns SERVFAIL.
+It does not synthesize DNS64 answers.
+
+Set `split_negative_ttl = 5` under `[service]` to cap NXDOMAIN and NODATA SOA
+TTLs on split routes, including the first answer (0–600 seconds, opt-in).
+Positive answers are unchanged. Route or system resolver changes invalidate
+split entries only. With split routes and active managed takeover, DNSRivet also
+flushes the macOS DNS cache system-wide, coalescing changes within five seconds.
+Foreground mode never flushes the macOS cache.
 
 See [`example.config.toml`](example.config.toml) for the complete annotated
 example. DoH and DoH3 default to port 443; DoT and DoQ default to 853;
@@ -451,14 +500,16 @@ cached (RFC 5452).
   leaves queries on the system's own DNS.
 - VPN and Network Extension scoped resolvers are outside the takeover and are
   never used as fallback servers.
-- DHCP fallback refresh depends on a change in route source address and an
-  interface exposing DHCP DNS; otherwise the prior fallback may remain in use.
-- Without `[split_dns]` rules, local names (including unicast `.local` and `.lan`
+- Switching networks without an observed route loss or source address change
+  can leave the previous system resolvers in use. After a detected change,
+  system fallback stays unavailable until DNSRivet finds eligible resolvers.
+- Without matching manual or automatic rules, local names (including unicast `.local` and `.lan`
   queries) are forwarded to configured upstreams and public resolvers may fail to
   resolve them. Configure `[split_dns]` to route private suffixes to `system`, a
   direct `IP[:PORT]`, or a dedicated upstream.
 - The daemon runs as root for port 53 and system DNS management.
-- Debug logs can contain queried domain names and complete upstream URLs.
+- Configuration errors omit endpoint values and TOML source. Logs redact URLs.
+  Debug output can still contain domains, addresses and custom upstream names.
 - Service commands modify system-wide `launchd` and network DNS state and
   therefore require `sudo`.
 - The source intentionally refuses to compile for non-macOS targets.
@@ -583,7 +634,10 @@ cp example.config.toml dnsrivet.toml
 ./target/release/dnsrivet config init \
   --upstream 'doh3=https://resolver.example/profile'
 ./target/release/dnsrivet config check --config dnsrivet.toml
+./target/release/dnsrivet config explain git.corp.internal --config dnsrivet.toml
 ```
+
+`config explain DOMAIN` 显示匹配后缀、目标、协议、缓存和回退策略，不发送查询，也不打印上游 URL。
 
 如果目标文件已存在，`config init` 默认拒绝覆盖，只有显式加入 `--force` 才会替换；
 生成文件权限为 `0600`。
@@ -636,6 +690,17 @@ sudo dnsrivet uninstall
 brew uninstall dnsrivet
 ```
 
+## 诊断
+
+`dnsrivet doctor` 读取已安装的配置，检查 launchd、接管状态、IPv4/IPv6 路由、
+系统回退候选、监听地址重叠、VPN 规则冲突和 NAT64 可用性。读取仅 root 可读的
+安装配置需要 `sudo`。检查本地文件用 `dnsrivet doctor --config dnsrivet.toml`。
+
+诊断按顺序对每个配置上游（包括内网上游）直接发送 `example.com A`，每个最多
+5 秒。仅当查询域名或其 CNAME 链末端有 A 记录时，探测才算成功。
+主机名仍需引导解析。不会故障转移或更改系统设置。配置不可读、探测失败或
+确认接管异常时返回非零退出码。可选网络能力仅供参考。
+
 ## macOS 服务模式
 
 服务模式要求配置中存在 loopback 的 53 端口监听器。启动服务前，请先替换示例配置中
@@ -657,10 +722,12 @@ DNS。中途失败会回滚已修改的服务。
 如果 macOS 报告了启动后新出现的启用网络服务，看门狗会先记录该服务原有的 DNS，
 再将它指向 DNSRivet；执行 `stop` 时会连同原有服务一起恢复。每次看门狗检查时，
 DNSRivet 还会尝试从非 loopback 全局 resolver 刷新运行时回退列表。另有每秒一次的
-轻量路由源地址检查。地址变化时，接管中的服务仅对同一网络位置、同一服务沿用备份中的
+IPv4/IPv6 路由源地址检查。地址变化或路由消失时，立即停用旧列表并取消在途系统 DNS 重试。
+发现失败则依次间隔 1、2、5 秒重试，之后每 30 秒重试，期间无可用系统 DNS 时返回 SERVFAIL。
+接管中的服务仅对同一网络位置、同一服务沿用备份中的
 手动 DNS；否则先读取当前服务的手动 DNS，再尝试 DHCP。只读探测会过滤回环地址，
-不改写恢复快照。无可用地址时，运行中的服务保留上次列表。托管服务重启时，仅在网络位置
-未变的情况下（例如 VPN 占用默认路由）使用接管时保存的列表，并短暂重试探测；网络位置
+不改写恢复快照。托管服务重启时，仅在网络位置
+未变的情况下（例如 VPN 占用默认路由）使用接管时保存的列表，并重试探测；网络位置
 已变则暂无系统回退，直到探测成功。同源地址换网、仅 DHCPv6
 或 VPN scoped DNS 不保证能刷新，强制门户也不保证可用；必要时执行
 `sudo dnsrivet stop` 恢复网络原解析器。
@@ -755,11 +822,30 @@ IP 目标冲突的名称时才报错。请改名或选用无歧义的 `upstream.
 运行 `config check`。
 
 指向配置上游的规则共用主缓存；
-`system` 与直连 `IP[:PORT]` 规则绕过共享缓存且不改写应答 TTL。当 `system`
+`system` 与直连 `IP[:PORT]` 规则绕过共享缓存，默认不改写应答 TTL。当 `system`
 没有可用回退服务器时直接返回 `SERVFAIL`（不触发常规回退告警）。注意：当按需
 分流工具断开连接时，`system` 返回的 `NXDOMAIN` 可能被 macOS `mDNSResponder`
 按其 SOA TTL 缓存；可执行 `sudo dscacheutil -flushcache; sudo killall -HUP mDNSResponder`
 刷新缓存。
+
+在 `[service]` 中启用 `vpn_split_dns = true` 后，从 `scutil --dns` 读取已核对
+接口编号的 utun、ipsec、ppp、tun、tap、wg 隧道域名或 scoped 搜索后缀，跳过
+全匹配和 mDNS。手写规则优先，否则最长匹配的 VPN 后缀只走对应隧道，不共享缓存，
+失败不转公共上游。启用该选项后，启动时必须能读取 DNS 快照。每秒检查接口变化，
+每 15 秒刷新一次快照。刷新失败时，已知的 VPN 后缀返回 SERVFAIL。若后缀仍在通告
+但无法核实接口，继续暂停转发，直到验证通过或有效快照确认移除该后缀。
+如果仅有已核实的 Wi-Fi 等非隧道接口仍在通告该后缀，则恢复正常路由。
+始终需要保密的域名请设置显式分流，以覆盖断连及发现延迟。
+
+在 `[service]` 中启用 `nat64_discovery = true` 后，IPv6-only 或 CLAT 网络中的
+标准 `ipv4only.arpa` IN/AAAA 探测会绑定当前链路，直查该接口学到的 IPv6 DNS，
+绕过缓存。带填充等 EDNS(0) 选项的请求仍走该链路，格式错误或不支持的探测在本地
+返回错误。显式分流优先。无可用链路 DNS 时返回 SERVFAIL，不在本地合成 DNS64 答案。
+
+可在 `[service]` 中设置 `split_negative_ttl = 5`，限制分流 NXDOMAIN 与 NODATA
+应答中 SOA 的 TTL（含首次应答，0–600 秒），不改正向答案。路由或系统解析器变化时，
+只清除相关分流缓存。启用分流且托管接管生效时还会刷新整个 macOS DNS 缓存，五秒内
+的连续变化会合并处理。前台运行不会刷新系统缓存。
 
 缓存仅处理标准单问题递归查询，并还原每个客户端的问题段大小写。应答超过 4096
 字节不缓存，`cache_size` 最大为 16384。带 EDNS option、非零 EDNS 版本、`RD=0`
@@ -781,12 +867,13 @@ question 一致，才会被返回或写入缓存（RFC 5452）。
   外部清除的接管会让查询走系统自身 DNS。
 - VPN 与 Network Extension 的 scoped resolver 不在接管范围内，也不会被用作
   回退服务器。
-- DHCP 回退刷新依赖路由源地址变化和接口可读的 DHCP DNS；否则可能继续使用旧列表。
-- 未配置 `[split_dns]` 规则时，`.lan` 和以单播送来的 `.local` 等局域网名字仍发往
+- 换网时若没有观察到路由消失或源地址变化，可能沿用旧的系统解析器。检测到变化后，
+  系统回退会暂停，直到发现可用的解析器。
+- 未匹配到手动或自动分流规则时，`.lan` 和以单播送来的 `.local` 等局域网名字仍发往
   配置上游，公共上游可能获知这些名字却无法解析；如需本机或内网解析，可通过
   `[split_dns]` 将对应后缀路由到 `system`、直连 `IP[:PORT]` 或专用上游。
 - 守护进程仍以 root 运行，以绑定 53 端口并管理系统 DNS。
-- debug 日志可能包含查询域名和完整上游 URL。
+- 配置错误不会回显上游端点或 TOML 原文。日志会隐藏 URL。debug 日志仍可能包含域名、IP 和自定义上游名称。
 - 服务命令修改系统级 `launchd` 和网络 DNS，因此需要 `sudo`。
 - 源码会主动拒绝在非 macOS 目标上编译。
 - 依赖公告、输入约束和审计例外见 [`SECURITY.md`](SECURITY.md)。

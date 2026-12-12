@@ -13,9 +13,11 @@ COMMANDS:
     stop         Stop the service and restore system DNS
     restart      Restart the service, optionally installing a new config
     status       Show service and DNS health
+    doctor       Inspect macOS DNS and probe each upstream (installed config or -c PATH)
     uninstall    Remove the service and restore system DNS
     config init  Write a TOML config from command-line options
     config check Validate a TOML config without starting the proxy
+    config explain DOMAIN  Preview DNS routing without sending a query
     version      Print version
 
 OPTIONS:
@@ -69,11 +71,18 @@ pub enum Command {
         quick: QuickArgs,
     },
     Status,
+    Doctor {
+        config: Option<PathBuf>,
+    },
     Uninstall,
     ConfigInit {
         output: PathBuf,
         force: bool,
         quick: QuickArgs,
+    },
+    ConfigExplain {
+        config: Option<PathBuf>,
+        domain: String,
     },
     ConfigCheck {
         config: Option<PathBuf>,
@@ -125,7 +134,9 @@ where
 
     let command = positionals.first().map(String::as_str);
     let action = positionals.get(1).map(String::as_str);
-    if positionals.len() > 2 {
+    if positionals.len() > 2
+        && !(command == Some("config") && action == Some("explain") && positionals.len() == 3)
+    {
         return Err(custom("too many command arguments"));
     }
 
@@ -183,6 +194,19 @@ where
                 quick,
             })
         }
+        (Some("config"), Some("explain")) => {
+            check_options("config explain")?;
+            if !quick.is_empty() {
+                return Err(custom(
+                    "config explain does not accept quick-config options",
+                ));
+            }
+            let domain = positionals
+                .get(2)
+                .cloned()
+                .ok_or_else(|| custom("config explain requires a domain"))?;
+            Ok(Command::ConfigExplain { config, domain })
+        }
         (Some("config"), Some("check")) => {
             check_options("config check")?;
             if !quick.is_empty() {
@@ -190,11 +214,18 @@ where
             }
             Ok(Command::ConfigCheck { config })
         }
+        (Some("doctor"), None) => {
+            check_options("doctor")?;
+            if !quick.is_empty() {
+                return Err(custom("doctor only accepts --config"));
+            }
+            Ok(Command::Doctor { config })
+        }
         (Some("stop"), None) => no_options(Command::Stop),
         (Some("status"), None) => no_options(Command::Status),
         (Some("uninstall"), None) => no_options(Command::Uninstall),
         (Some("version"), None) => no_options(Command::Version),
-        (Some("config"), None) => Err(custom("config requires either init or check")),
+        (Some("config"), None) => Err(custom("config requires init, check or explain")),
         (Some(other), None) => Err(custom(&format!("unknown command: {other}"))),
         (Some(command), Some(action)) => {
             Err(custom(&format!("unknown command: {command} {action}")))

@@ -8,6 +8,8 @@ const HEADER_LEN: usize = 12;
 const TYPE_CNAME: u16 = 5;
 const TYPE_SOA: u16 = 6;
 const TYPE_OPT: u16 = 41;
+// Bound negative caching to ten minutes, even for long-lived zone SOAs.
+pub const MAX_NEGATIVE_TTL: u32 = 600;
 
 #[derive(Clone, Debug, Eq, Hash, PartialEq)]
 pub struct QueryKey {
@@ -177,8 +179,8 @@ pub fn adjust_ttls(message: &mut [u8], elapsed_secs: u64) -> bool {
 
 pub struct CachePolicy {
     pub ttl: u32,
-    // No heap allocation for a normal positive reply. Keep offsets only,
-    // so the caller can normalize the cached copy, never the first answer.
+    // Keep offsets for cache normalization and the optional split TTL cap.
+    // Normal positive responses need no heap allocation here.
     pub negative_soa_ttls: Vec<usize>,
 }
 
@@ -193,6 +195,29 @@ pub fn cache_ttl(message: &[u8], query_type: u16) -> Option<u32> {
 /// NXDOMAIN/NODATA uses RFC 2308's min(SOA TTL, SOA.MINIMUM), capped at
 /// 600 seconds. A zero TTL is never cached, and short TTLs are not extended.
 pub fn cache_policy(message: &[u8], query_type: u16) -> Option<CachePolicy> {
+    let records = response_ttls(message, query_type)?;
+    let ttl = match records.negative {
+        Some(soa) => soa
+            .min(records.answer.unwrap_or(u32::MAX))
+            .min(MAX_NEGATIVE_TTL),
+        None => records.answer?.min(86_400),
+    };
+    (ttl > 0).then_some(CachePolicy {
+        ttl,
+        negative_soa_ttls: records.soa_offsets,
+    })
+}
+
+struct ResponseTtls {
+    // For a negative response the alias chain can shorten cache lifetime
+    // without changing the authority SOA's own TTL on the first reply.
+    answer: Option<u32>,
+    negative: Option<u32>,
+    soa_offsets: Vec<usize>,
+}
+
+/// Validate the complete message before exposing offsets for in-place edits.
+fn response_ttls(message: &[u8], query_type: u16) -> Option<ResponseTtls> {
     if message.len() < HEADER_LEN || message[2] & 0x80 == 0 || message[2] & 0x02 != 0 {
         return None;
     }
@@ -214,6 +239,10 @@ pub fn cache_policy(message: &[u8], query_type: u16) -> Option<CachePolicy> {
     for index in 0..answers + authorities + additionals {
         let rr = parse_rr(message, offset)?;
         if rr.kind == TYPE_OPT && message.get(rr.ttl_offset).copied().unwrap_or(0) != 0 {
+            return None;
+        }
+        // Additional SIG(0) or TSIG authenticates the message, including TTLs.
+        if index >= answers + authorities && matches!(rr.kind, 24 | 250) {
             return None;
         }
         let in_answer = index < answers;
@@ -238,21 +267,36 @@ pub fn cache_policy(message: &[u8], query_type: u16) -> Option<CachePolicy> {
 
     let negative = rcode == 3 || (rcode == 0 && soa_min.is_some() && !has_requested_answer);
     if negative {
-        let mut ttl = soa_min?;
-        if has_cname {
-            ttl = ttl.min(positive_min?);
-        }
-        return (ttl > 0).then_some(CachePolicy {
-            ttl: ttl.min(600),
-            negative_soa_ttls: soa_offsets,
-        });
+        Some(ResponseTtls {
+            answer: if has_cname { positive_min } else { None },
+            negative: Some(soa_min?),
+            soa_offsets,
+        })
+    } else {
+        Some(ResponseTtls {
+            answer: positive_min,
+            negative: None,
+            soa_offsets: Vec::new(),
+        })
     }
+}
 
-    let ttl = positive_min?;
-    (ttl > 0).then_some(CachePolicy {
-        ttl: ttl.min(86_400),
-        negative_soa_ttls: Vec::new(),
-    })
+/// Cap the first split reply as well as future cache hits, preserving SOA.MINIMUM.
+pub fn cap_negative_ttl(message: &mut [u8], cap: u32) {
+    if read_u16(message, 4) != Some(1) || read_u16(message, 8) == Some(0) {
+        return;
+    }
+    let Some(qtype) = skip_name(message, HEADER_LEN).and_then(|end| read_u16(message, end)) else {
+        return;
+    };
+    if let Some(records) = response_ttls(message, qtype)
+        && let Some(soa) = records.negative
+    {
+        let ttl = soa.min(cap).to_be_bytes();
+        for offset in records.soa_offsets {
+            message[offset..offset + 4].copy_from_slice(&ttl);
+        }
+    }
 }
 
 /// Set TC and retain the question and a minimal negotiated OPT (RFC 6891 §7).
@@ -370,6 +414,45 @@ fn questions_match(query: &[u8], response: &[u8]) -> Option<bool> {
     Some(matches && name_len == echoed_len && sent_fields == echoed_fields)
 }
 
+/// Classify RFC 7050 independently of cache eligibility. An unsupported
+/// discovery message gets a local DNS error, never a public lookup.
+pub fn nat64_discovery(query: &[u8]) -> Result<bool, u8> {
+    const FORMERR: u8 = 1;
+    const NOTIMP: u8 = 4;
+    const NAME: &[u8] = b"\x08ipv4only\x04arpa\0";
+    let (name, end) = read_name(query, HEADER_LEN).ok_or(FORMERR)?;
+    if name != NAME || query.get(end..end + 4).ok_or(FORMERR)? != [0, 28, 0, 1] {
+        return Ok(false);
+    }
+    if query[2] & 0xf8 != 0
+        || query[4..10] != [0, 1, 0, 0, 0, 0]
+        || !query[HEADER_LEN..end].eq_ignore_ascii_case(NAME)
+    {
+        return Err(FORMERR);
+    }
+    let offset = end + 4;
+    match read_u16(query, 10).ok_or(FORMERR)? {
+        0 if offset == query.len() => return Ok(true),
+        0 => return Err(FORMERR),
+        1 => {}
+        _ => return Err(NOTIMP),
+    }
+    let opt = parse_rr(query, offset).ok_or(FORMERR)?;
+    if opt.kind != TYPE_OPT || query[opt.ttl_offset + 1] != 0 {
+        return Err(NOTIMP);
+    }
+    if query[offset] != 0 || opt.end != query.len() || query[opt.ttl_offset] != 0 {
+        return Err(FORMERR);
+    }
+    // EDNS(0) options travel intact, including cookies and padding.
+    let mut pos = opt.rdata_offset;
+    while pos < opt.end {
+        let len = read_u16(query, pos + 2).ok_or(FORMERR)?;
+        pos += 4 + usize::from(len);
+    }
+    (pos == opt.end).then_some(true).ok_or(FORMERR)
+}
+
 /// True for a client QUERY carrying more than one question. RFC 9619 requires
 /// such a message to be answered with FORMERR and never forwarded.
 pub fn is_multi_question_query(message: &[u8]) -> bool {
@@ -410,7 +493,11 @@ pub fn match_domain_suffix(query: &[u8], suffixes: &[impl AsRef<str>]) -> Option
         return None;
     }
     name[..len - 1].make_ascii_lowercase();
-    let mut candidate = &name[..len - 1];
+    match_suffix(&name[..len - 1], suffixes)
+}
+
+/// Match a normalized lower-case name using the same ordering as wire lookups.
+pub fn match_suffix(mut candidate: &[u8], suffixes: &[impl AsRef<str>]) -> Option<usize> {
     // Tiny tables fit a short scan and avoid probing once per QNAME label.
     if suffixes.len() <= 8 {
         return suffixes.iter().position(|rule| {
@@ -611,6 +698,56 @@ mod tests {
         message.extend_from_slice(&4u32.to_be_bytes());
         message.extend_from_slice(&minimum.to_be_bytes());
         message
+    }
+
+    #[test]
+    fn split_cap_changes_only_negative_soa_ttl() {
+        for rcode in [0, 3] {
+            for (minimum, cap, expected) in [(3600, 5, 5u32), (3, 5, 3), (60, 0, 0)] {
+                let mut reply = negative_response(3600, minimum);
+                reply[3] = 0x80 | rcode;
+                let mut wanted = reply.clone();
+                let offset = question(1, false).len() + 6;
+                wanted[offset..offset + 4].copy_from_slice(&expected.to_be_bytes());
+                cap_negative_ttl(&mut reply, cap);
+                assert_eq!(reply, wanted);
+            }
+        }
+        let mut signed = negative_response(3600, 3600);
+        signed[11] = 1;
+        signed.extend_from_slice(&[0, 0, 250, 0, 255, 0, 0, 0, 0, 0, 0]);
+        for original in [positive_response(7, 120, true), signed] {
+            let mut reply = original.clone();
+            cap_negative_ttl(&mut reply, 5);
+            assert_eq!(reply, original);
+        }
+    }
+
+    #[test]
+    fn zero_ttl_alias_keeps_negative_answer_uncacheable_but_soa_is_capped() {
+        for rcode in [0, 3] {
+            let mut reply = negative_response(120, 120);
+            reply[3] = 0x80 | rcode;
+            reply[7] = 1;
+            let cname = b"\xc0\x0c\x00\x05\x00\x01\x00\x00\x00\x00\x00\x04\x01x\xc0\x0c";
+            let end = question(1, false).len();
+            reply.splice(end..end, cname.iter().copied());
+            assert_eq!(cache_ttl(&reply, 1), None);
+            let mut expected = reply.clone();
+            let offset = end + cname.len() + 6;
+            expected[offset..offset + 4].copy_from_slice(&5u32.to_be_bytes());
+            for kind in [24, 250] {
+                let mut signed = reply.clone();
+                signed[11] = 1;
+                signed.extend_from_slice(&[0, 0, kind, 0, 255, 0, 0, 0, 0, 0, 0]);
+                let original = signed.clone();
+                cap_negative_ttl(&mut signed, 5);
+                assert_eq!(signed, original);
+            }
+            cap_negative_ttl(&mut reply, 5);
+            assert_eq!(reply, expected);
+            assert_eq!(cache_ttl(&reply, 1), None);
+        }
     }
 
     #[test]
