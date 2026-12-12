@@ -196,7 +196,11 @@ pub fn load_text(text: &str) -> Result<Loaded, String> {
         if !ip.to_canonical().is_loopback() {
             warnings.push(format!("[listener.{key}] {ip} exposes DNS to other hosts; bind a specific trusted interface address and restrict access"));
         }
-        listeners.push(SocketAddr::new(ip, listener.port));
+        let address = SocketAddr::new(ip, listener.port);
+        if listeners.contains(&address) {
+            return Err(format!("[listener.{key}] duplicate listener {address}"));
+        }
+        listeners.push(address);
     }
     if listeners.is_empty() {
         listeners.push("127.0.0.1:53".parse().unwrap());
@@ -205,7 +209,16 @@ pub fn load_text(text: &str) -> Result<Loaded, String> {
     let mut upstreams = Vec::new();
     let mut keys = Vec::new();
     for (key, upstream) in sorted_numeric(raw.upstream) {
-        upstreams.push(parse_upstream(&key, upstream, &mut warnings)?);
+        let parsed = parse_upstream(&key, upstream, &mut warnings)?;
+        if let Some(ip) = parsed.bootstrap_ip {
+            let address = SocketAddr::new(ip, parsed.port);
+            if crate::upstream::is_self_address(address, &listeners) {
+                return Err(format!(
+                    "[upstream.{key}] fixed address {address} points at a local listener"
+                ));
+            }
+        }
+        upstreams.push(parsed);
         keys.push(key);
     }
     if upstreams.is_empty() {

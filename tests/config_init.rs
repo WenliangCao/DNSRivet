@@ -134,3 +134,55 @@ fn config_init_supports_split_dns_and_check_rejects_self_loop() {
         .unwrap();
     assert!(!bad.status.success());
 }
+
+#[test]
+fn config_check_and_quick_init_agree_on_static_listener_conflicts() {
+    let dir = TestDirectory::new();
+    let config = dir.0.join("candidate.toml");
+    let listener = "[listener.0]\nip = '127.0.0.1'\nport = 5354\n";
+    for (extra, args, section) in [
+        (
+            "[listener.1]\nip = '127.0.0.1'\nport = 5354\n[upstream.0]\nendpoint = '192.0.2.1'\n",
+            ["--listen", "127.0.0.1:5354"],
+            "[listener.1]",
+        ),
+        (
+            "[upstream.0]\nendpoint = '192.0.2.1'\n[upstream.1]\nendpoint = '127.0.0.1:5354'\n",
+            ["--upstream", "legacy=127.0.0.1:5354"],
+            "[upstream.1]",
+        ),
+    ] {
+        std::fs::write(&config, format!("{listener}{extra}")).unwrap();
+        let check = Command::new(env!("CARGO_BIN_EXE_dnsrivet"))
+            .args(["config", "check", "--config"])
+            .arg(&config)
+            .output()
+            .unwrap();
+        let init = dir.init(&["--listen", "127.0.0.1:5354", args[0], args[1]]);
+        for output in [check, init] {
+            assert_eq!(output.status.code(), Some(1), "{output:?}");
+            assert!(
+                String::from_utf8_lossy(&output.stderr).contains(section),
+                "{output:?}"
+            );
+        }
+        assert!(!dir.0.join("dnsrivet.toml").exists());
+    }
+    std::fs::write(&config, format!("{listener}[upstream.0]\nendpoint = 'tls://resolver.example:5354'\nbootstrap_ip = '127.0.0.1'\n")).unwrap();
+    let bootstrap = Command::new(env!("CARGO_BIN_EXE_dnsrivet"))
+        .args(["config", "check", "--config"])
+        .arg(config)
+        .output()
+        .unwrap();
+    assert!(
+        String::from_utf8_lossy(&bootstrap.stderr).contains("points at a local listener"),
+        "{bootstrap:?}"
+    );
+    let other_port = dir.init(&[
+        "--listen",
+        "127.0.0.1:5354",
+        "--upstream",
+        "legacy=127.0.0.1:5355",
+    ]);
+    assert!(other_port.status.success(), "{other_port:?}");
+}
