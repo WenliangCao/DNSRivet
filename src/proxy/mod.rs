@@ -1,6 +1,9 @@
 //! UDP + TCP DNS listener loops feeding the cache and upstream manager.
 
 mod cache;
+mod network;
+
+use network::Route;
 
 use crate::config::{Config, SplitRule, SplitTarget};
 use crate::upstream::Manager;
@@ -37,9 +40,9 @@ fn watchdog_address(managed: bool, listeners: &[SocketAddr]) -> Option<IpAddr> {
 
 pub async fn serve(config: Config, managed: bool) -> Result<(), String> {
     // Take one baseline for both startup lookup and subsequent change detection.
-    let route = current_route_source();
+    let route = Route::current();
     let (system_fallback, saved) =
-        match crate::osdns::fallback_servers(&config.listeners, managed, route) {
+        match crate::osdns::fallback_servers(&config.listeners, managed, route.source()) {
             Ok(crate::osdns::Fallback { servers, saved }) => {
                 if servers.is_empty() {
                     log::warn!("no usable system DNS fallback server was found");
@@ -53,12 +56,7 @@ pub async fn serve(config: Config, managed: bool) -> Result<(), String> {
                 (Vec::new(), false)
             }
         };
-    // If startup raced DHCP, retry even if the source stays unchanged.
-    let previous = if managed && (saved || system_fallback.is_empty()) {
-        None
-    } else {
-        route
-    };
+    let retry = saved || system_fallback.is_empty();
     let manager = Arc::new(Manager::new(
         config.upstreams,
         &config.listeners,
@@ -93,64 +91,16 @@ pub async fn serve(config: Config, managed: bool) -> Result<(), String> {
         tokio::spawn(watchdog_loop(takeover_ip, manager.clone()));
     }
 
-    tokio::spawn(fallback_refresh_loop(
+    tokio::spawn(network::refresh_loop(
         config.listeners,
         manager,
-        previous,
+        route,
+        retry,
         managed,
     ));
     wait_for_shutdown().await;
     log::info!("shutting down");
     Ok(())
-}
-
-fn current_route_source() -> Option<IpAddr> {
-    crate::upstream::encrypted::route_source(SocketAddr::from(([1, 1, 1, 1], 53))).or_else(|| {
-        crate::upstream::encrypted::route_source(SocketAddr::from((
-            [0x2606, 0x4700, 0x4700, 0, 0, 0, 0, 0x1111],
-            53,
-        )))
-    })
-}
-
-/// Route checks do not send packets; spawn ipconfig only after a source change.
-async fn fallback_refresh_loop(
-    listeners: Vec<SocketAddr>,
-    manager: Arc<Manager>,
-    mut previous: Option<IpAddr>,
-    managed: bool,
-) {
-    let mut retries = 0u8;
-    let mut interval = tokio::time::interval(Duration::from_secs(1));
-    interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-    loop {
-        interval.tick().await;
-        let source = current_route_source();
-        if let Some(current) = source
-            && source != previous
-        {
-            let listeners = listeners.clone();
-            match tokio::task::spawn_blocking(move || {
-                crate::osdns::route_fallback(current, &listeners, managed)
-            })
-            .await
-            {
-                Ok(Ok(servers)) => {
-                    log::info!("route changed; runtime system DNS fallback refreshed: {servers:?}");
-                    manager.set_system_fallback(servers);
-                }
-                Ok(Err(err)) if retries < 3 => {
-                    log::debug!("runtime route DNS fallback not refreshed: {err}");
-                    retries += 1;
-                    continue;
-                }
-                Ok(Err(err)) => log::debug!("runtime route DNS fallback not refreshed: {err}"),
-                Err(err) => log::warn!("runtime route DNS refresh task failed: {err}"),
-            }
-        }
-        previous = source;
-        retries = 0;
-    }
 }
 
 /// Periodically verify the DNS takeover and repair it when an external event
@@ -180,6 +130,8 @@ async fn watchdog_loop(server: IpAddr, manager: Arc<Manager>) {
         }
         // networksetup/scutil are blocking subprocess calls; keep them off
         // the single-threaded reactor.
+        let before = Route::current();
+        let updates = manager.system_updates();
         let outcome =
             match tokio::task::spawn_blocking(move || crate::osdns::watchdog_tick(server)).await {
                 Ok(outcome) => outcome,
@@ -191,6 +143,10 @@ async fn watchdog_loop(server: IpAddr, manager: Arc<Manager>) {
         if outcome.is_ok() {
             last_stamp = crate::osdns::watchdog_stamp();
         }
+        // A slow takeover check must not republish a previous network's DNS.
+        let current = before.source().is_some()
+            && before == Route::current()
+            && matches!(updates.has_changed(), Ok(false));
         match outcome {
             Ok(crate::osdns::TickOutcome::NotActive) => {
                 log::debug!("takeover watchdog idle: takeover not active");
@@ -199,7 +155,9 @@ async fn watchdog_loop(server: IpAddr, manager: Arc<Manager>) {
                 captured,
                 capture_error,
             }) => {
-                if let Some(captured) = captured {
+                if let Some(captured) = captured
+                    && current
+                {
                     log::info!("runtime system DNS fallback refreshed: {captured:?}");
                     manager.set_system_fallback(captured);
                 } else if let Some(reason) = capture_error {
@@ -226,7 +184,7 @@ async fn watchdog_loop(server: IpAddr, manager: Arc<Manager>) {
                             .as_deref()
                             .unwrap_or("no usable DNS server was reported")
                     );
-                } else {
+                } else if current {
                     log::info!("runtime system DNS fallback refreshed: {captured:?}");
                     manager.set_system_fallback(captured);
                 }
