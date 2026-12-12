@@ -475,6 +475,16 @@ struct Miss {
     meta: Option<wire::QueryMeta>,
 }
 
+fn scoped_index(query: &[u8], routes: &[crate::osdns::ScopedRoute]) -> Result<Option<usize>, u8> {
+    let Some(index) = wire::match_domain_suffix(query, routes) else {
+        return Ok(None);
+    };
+    if routes[index].suffix == crate::osdns::NAT64_NAME && !wire::nat64_discovery(query)? {
+        return Ok(None);
+    }
+    Ok(Some(index))
+}
+
 /// None means the reply is ready in `response`; misses leave it untouched.
 fn lookup(
     manager: &Manager,
@@ -488,17 +498,19 @@ fn lookup(
         *response = formerr(query);
         return None;
     }
-    let target = wire::match_domain_suffix(query, rules)
-        .map(|i| rules[i].target)
-        .or_else(|| {
-            let routes = manager.scoped.as_ref()?.borrow();
-            let index = wire::match_domain_suffix(query, &routes)?;
-            if routes[index].suffix == crate::osdns::NAT64_NAME && !wire::is_nat64_discovery(query)
-            {
+    let target = if let Some(i) = wire::match_domain_suffix(query, rules) {
+        Some(rules[i].target)
+    } else if let Some(active) = &manager.scoped {
+        match scoped_index(query, &active.borrow()) {
+            Ok(index) => index.map(SplitTarget::Scoped),
+            Err(rcode) => {
+                *response = wire::error_response(query, rcode);
                 return None;
             }
-            Some(SplitTarget::Scoped(index))
-        });
+        }
+    } else {
+        None
+    };
     let meta = match target {
         Some(SplitTarget::System | SplitTarget::Direct(_) | SplitTarget::Scoped(_)) => None,
         _ => cache.query_meta(query),
@@ -1409,6 +1421,26 @@ mod tests {
                 3
             );
         }
+        let mut padded = query.clone();
+        padded[11] = 1;
+        padded.extend_from_slice(&[0, 0, 41, 4, 208, 0, 0, 0, 0, 0, 6, 0, 12, 0, 2, 0, 0]);
+        assert!(wire::parse_query_meta(&padded).is_none());
+        assert_eq!(target(&padded, &[]), Some(SplitTarget::Scoped(0)));
+        assert_eq!(
+            resolve_query(&manager, &cache, &[], &padded, false).await[3] & 15,
+            3
+        );
+        let mut unsupported = padded.clone();
+        unsupported[query.len() + 6] = 1; // EDNS version
+        assert_eq!(
+            resolve_query(&manager, &cache, &[], &unsupported, false).await[3] & 15,
+            4
+        );
+        padded[query.len() + 14] = 3; // option overruns RDLEN
+        assert_eq!(
+            resolve_query(&manager, &cache, &[], &padded, false).await[3] & 15,
+            1
+        );
         manager
             .scoped
             .as_ref()
@@ -1418,7 +1450,7 @@ mod tests {
             resolve_query(&manager, &cache, &[], &query, false).await[3] & 15,
             2
         );
-        assert_eq!(hits.load(Ordering::Relaxed), 2);
+        assert_eq!(hits.load(Ordering::Relaxed), 3);
         task.abort();
     }
 

@@ -392,16 +392,43 @@ fn questions_match(query: &[u8], response: &[u8]) -> Option<bool> {
     Some(matches && name_len == echoed_len && sent_fields == echoed_fields)
 }
 
-/// Only the exact IN/AAAA discovery question may use local DNS64 (RFC 7050).
-pub fn is_nat64_discovery(query: &[u8]) -> bool {
-    const QUESTION: &[u8] = b"\x08ipv4only\x04arpa\0\x00\x1c\x00\x01";
-    let end = HEADER_LEN + QUESTION.len();
-    query
-        .get(HEADER_LEN..end)
-        .is_some_and(|q| q.eq_ignore_ascii_case(QUESTION))
-        && query[2] & 0xf8 == 0
-        && query[4..10] == [0, 1, 0, 0, 0, 0]
-        && parse_edns(query, end).is_some_and(|edns| edns.cacheable)
+/// Classify RFC 7050 independently of cache eligibility. An unsupported
+/// discovery message gets a local DNS error, never a public lookup.
+pub fn nat64_discovery(query: &[u8]) -> Result<bool, u8> {
+    const FORMERR: u8 = 1;
+    const NOTIMP: u8 = 4;
+    const NAME: &[u8] = b"\x08ipv4only\x04arpa\0";
+    let (name, end) = read_name(query, HEADER_LEN).ok_or(FORMERR)?;
+    if name != NAME || query.get(end..end + 4).ok_or(FORMERR)? != [0, 28, 0, 1] {
+        return Ok(false);
+    }
+    if query[2] & 0xf8 != 0
+        || query[4..10] != [0, 1, 0, 0, 0, 0]
+        || !query[HEADER_LEN..end].eq_ignore_ascii_case(NAME)
+    {
+        return Err(FORMERR);
+    }
+    let offset = end + 4;
+    match read_u16(query, 10).ok_or(FORMERR)? {
+        0 if offset == query.len() => return Ok(true),
+        0 => return Err(FORMERR),
+        1 => {}
+        _ => return Err(NOTIMP),
+    }
+    let opt = parse_rr(query, offset).ok_or(FORMERR)?;
+    if opt.kind != TYPE_OPT || query[opt.ttl_offset + 1] != 0 {
+        return Err(NOTIMP);
+    }
+    if query[offset] != 0 || opt.end != query.len() || query[opt.ttl_offset] != 0 {
+        return Err(FORMERR);
+    }
+    // EDNS(0) options travel intact, including cookies and padding.
+    let mut pos = opt.rdata_offset;
+    while pos < opt.end {
+        let len = read_u16(query, pos + 2).ok_or(FORMERR)?;
+        pos += 4 + usize::from(len);
+    }
+    (pos == opt.end).then_some(true).ok_or(FORMERR)
 }
 
 /// True for a client QUERY carrying more than one question. RFC 9619 requires
