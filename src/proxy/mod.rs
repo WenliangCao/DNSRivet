@@ -28,7 +28,14 @@ const WATCHDOG_SLOW_INTERVAL: Duration = Duration::from_secs(1800);
 const FLAP_WINDOW_TICKS: u32 = 3;
 const FLAP_STRIKES: u32 = 3;
 
-pub async fn serve(config: Config) -> Result<(), String> {
+fn watchdog_address(managed: bool, listeners: &[SocketAddr]) -> Option<IpAddr> {
+    if !managed {
+        return None;
+    }
+    crate::service::takeover_address(listeners).ok()
+}
+
+pub async fn serve(config: Config, managed: bool) -> Result<(), String> {
     let system_fallback = match crate::osdns::fallback_servers(&config.listeners) {
         Ok(servers) => {
             if servers.is_empty() {
@@ -86,11 +93,8 @@ pub async fn serve(config: Config) -> Result<(), String> {
     // every tick, never once at startup: `start` boots this daemon before it
     // writes the backup, so a one-shot check would disable the watchdog
     // forever.
-    match crate::service::takeover_address(&config.listeners) {
-        Ok(takeover_ip) => {
-            tokio::spawn(watchdog_loop(takeover_ip, manager.clone()));
-        }
-        Err(_) => log::debug!("takeover watchdog not started: no loopback port-53 listener"),
+    if let Some(takeover_ip) = watchdog_address(managed, &config.listeners) {
+        tokio::spawn(watchdog_loop(takeover_ip, manager.clone()));
     }
 
     tokio::spawn(fallback_refresh_loop(config.listeners, manager));
@@ -530,6 +534,17 @@ async fn wait_for_shutdown() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_a_managed_service_can_start_the_takeover_watchdog() {
+        let listeners = ["127.0.0.2:53".parse().unwrap()];
+        assert_eq!(watchdog_address(false, &listeners), None);
+        assert_eq!(watchdog_address(true, &listeners), Some(listeners[0].ip()));
+        assert_eq!(
+            watchdog_address(true, &["127.0.0.2:5354".parse().unwrap()]),
+            None
+        );
+    }
     use crate::config::{IpStack, Proto, Upstream};
 
     async fn forward(

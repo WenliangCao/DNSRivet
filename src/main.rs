@@ -70,11 +70,9 @@ fn service_result(result: Result<String, String>) -> ExitCode {
 }
 
 fn run(config: Option<PathBuf>, verbose: bool, quick: cli::QuickArgs) -> ExitCode {
-    let result = run_inner(config, verbose, quick);
-    if result != ExitCode::SUCCESS
-        && nix::unistd::geteuid().is_root()
-        && std::env::var("DNSRIVET_SERVICE").is_ok_and(|value| value == "1")
-    {
+    let managed = std::env::var("DNSRIVET_SERVICE").is_ok_and(|value| value == "1");
+    let result = run_inner(config, verbose, quick, managed);
+    if managed && result != ExitCode::SUCCESS && nix::unistd::geteuid().is_root() {
         match osdns::release_on_startup_failure() {
             Ok(true) => eprintln!("service startup failed; original system DNS restored"),
             Ok(false) => {}
@@ -86,7 +84,12 @@ fn run(config: Option<PathBuf>, verbose: bool, quick: cli::QuickArgs) -> ExitCod
     result
 }
 
-fn run_inner(config: Option<PathBuf>, verbose: bool, quick: cli::QuickArgs) -> ExitCode {
+fn run_inner(
+    config: Option<PathBuf>,
+    verbose: bool,
+    quick: cli::QuickArgs,
+    managed: bool,
+) -> ExitCode {
     let (loaded, source) = match quick_toml(&quick) {
         Ok(Some(text)) => match config::load_text(&text) {
             Ok(loaded) => (loaded, "command-line quick configuration".into()),
@@ -147,7 +150,7 @@ fn run_inner(config: Option<PathBuf>, verbose: bool, quick: cli::QuickArgs) -> E
         }
     };
 
-    match runtime.block_on(proxy::serve(loaded.config)) {
+    match runtime.block_on(proxy::serve(loaded.config, managed)) {
         Ok(()) => ExitCode::SUCCESS,
         Err(err) => {
             log::error!("{err}");
