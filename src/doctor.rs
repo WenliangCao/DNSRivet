@@ -82,7 +82,7 @@ pub fn run(path: Option<PathBuf>) -> Result<String, String> {
         }
         Err(err) => lines.push(format!("loop check: unavailable ({err})")),
     }
-    match osdns::vpn_routes(&config.listeners) {
+    match osdns::vpn_routes(&config.listeners, &[]) {
         Ok(routes) => lines.push(vpn_report(
             &config.split_dns,
             &routes,

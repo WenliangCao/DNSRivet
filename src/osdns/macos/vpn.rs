@@ -29,14 +29,15 @@ pub fn tunnel_indices() -> Option<Vec<u32>> {
     )
 }
 
-pub fn vpn_routes(listeners: &[SocketAddr]) -> Result<Vec<ScopedRoute>, String> {
+pub fn vpn_routes(listeners: &[SocketAddr], known: &[String]) -> Result<Vec<ScopedRoute>, String> {
     let text = stdout(&run(SCUTIL, &["--dns"])?, "read VPN DNS")?;
-    parse(&text, listeners, |name| if_nametoindex(name).ok())
+    parse(&text, listeners, known, |name| if_nametoindex(name).ok())
 }
 
 fn parse(
     text: &str,
     listeners: &[SocketAddr],
+    known: &[String],
     index_of: impl Fn(&str) -> Option<u32>,
 ) -> Result<Vec<ScopedRoute>, String> {
     // "No DNS configuration available" during a transition is not evidence
@@ -50,12 +51,16 @@ fn parse(
     }
     let denied: Vec<_> = listeners.iter().map(SocketAddr::ip).collect();
     let mut routes = Vec::new();
+    let mut suspended = Vec::new();
     for section in text.split("DNS configuration").skip(1) {
         let scoped = section.starts_with(" (for scoped queries)");
         if !scoped && section.starts_with(" (") {
             continue;
         }
         for block in section.split("resolver #").skip(1) {
+            if !block.contains(':') {
+                return Err("incomplete VPN DNS snapshot".into());
+            }
             let mut domain = None;
             let mut search = Vec::new();
             let mut interface = None;
@@ -87,12 +92,29 @@ fn parse(
                     _ => {}
                 }
             }
-            let (Some(index), Some(port)) = (interface, port) else {
-                continue;
-            };
             if mdns {
                 continue;
             }
+            // Only a scoped tunnel without a domain can use search suffixes.
+            if let Some(domain) = domain {
+                search.clear();
+                search.push(domain);
+            }
+            let (Some(index), Some(port)) = (interface, port) else {
+                // A still-advertised suffix with an unverifiable link is not
+                // a withdrawal. Never adopt a new suffix from this block.
+                for suffix in search {
+                    let suffix = suffix.trim_end_matches('.').to_ascii_lowercase();
+                    if known.contains(&suffix) {
+                        suspended.push(ScopedRoute {
+                            suffix,
+                            interface: None,
+                            servers: Vec::new(),
+                        });
+                    }
+                }
+                continue;
+            };
             let mut servers = filter_fallback_servers(servers, &denied);
             servers.retain_mut(|addr| {
                 addr.set_port(port);
@@ -106,12 +128,6 @@ fn parse(
                 }
                 true
             });
-            // A restricted resolver serves its domain only. A scoped tunnel
-            // with no restriction may instead advertise search suffixes.
-            if let Some(domain) = domain {
-                search.clear();
-                search.push(domain);
-            }
             for suffix in search {
                 let suffix = suffix.trim_end_matches('.').to_ascii_lowercase();
                 if !valid_dns_name(&suffix) || suffix == NAT64_NAME {
@@ -125,6 +141,8 @@ fn parse(
             }
         }
     }
+    // Verified duplicates always take priority over unverified ones.
+    routes.extend(suspended);
     // Stable ordering gives the first supplemental resolver priority over
     // a duplicate in the scoped section, including across different tunnels.
     routes.sort_by(|a, b| suffix_order(a.suffix.as_bytes(), b.suffix.as_bytes()));
@@ -142,11 +160,30 @@ mod tests {
             "",
             "No DNS configuration available\n",
             "DNS configuration\n",
+            "DNS configuration\nresolver #1\n",
         ] {
-            assert!(parse(text, &[], |_| None).is_err());
+            assert!(parse(text, &[], &[], |_| None).is_err());
         }
         let public_only = "DNS configuration\nresolver #1\n nameserver[0] : 192.0.2.1\n";
-        assert!(parse(public_only, &[], |_| None).unwrap().is_empty());
+        assert!(parse(public_only, &[], &[], |_| None).unwrap().is_empty());
+    }
+
+    #[test]
+    fn refresh_suspends_known_suffix_until_the_tunnel_is_verified_or_withdrawn() {
+        let snapshot = "DNS configuration\nresolver #1\n domain : CORP.test.\n nameserver[0] : 192.0.2.53\n if_index : 4 (utun2)\n";
+        let known = ["corp.test".to_owned()];
+        assert!(parse(snapshot, &[], &[], |_| None).unwrap().is_empty());
+        for index in [Some(9), None] {
+            let routes = parse(snapshot, &[], &known, |_| index).unwrap();
+            assert_eq!(routes.len(), 1);
+            assert_eq!(routes[0].suffix, "corp.test");
+            assert!(routes[0].interface.is_none() && routes[0].servers.is_empty());
+        }
+        let restored = parse(snapshot, &[], &known, |_| Some(4)).unwrap();
+        assert_eq!(restored[0].interface, NonZeroU32::new(4));
+        assert_eq!(restored[0].servers.len(), 1);
+        let withdrawn = "DNS configuration\nresolver #1\n nameserver[0] : 192.0.2.1\n";
+        assert!(parse(withdrawn, &[], &known, |_| None).unwrap().is_empty());
     }
 
     #[test]
@@ -195,6 +232,7 @@ resolver #1
         let routes = parse(
             snapshot,
             &["192.0.2.53:53".parse().unwrap()],
+            &[],
             |name| match name {
                 "utun2" => Some(4),
                 "ppp0" => Some(5),
@@ -213,6 +251,6 @@ resolver #1
                 "[fe80::1%4]:5353".parse().unwrap()
             ]
         );
-        assert!(parse(snapshot, &[], |_| None).unwrap().is_empty());
+        assert!(parse(snapshot, &[], &[], |_| None).unwrap().is_empty());
     }
 }

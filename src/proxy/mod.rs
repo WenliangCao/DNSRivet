@@ -44,6 +44,7 @@ pub(crate) fn scoped_routes(config: &Config) -> Result<Vec<crate::osdns::ScopedR
         Route::current(),
         &config.listeners,
         network::Options::from(&config.service),
+        &[],
     )
 }
 
@@ -69,7 +70,7 @@ pub async fn serve(config: Config, managed: bool) -> Result<(), String> {
     let mut manager = Manager::new(config.upstreams, &config.listeners, system_fallback)?;
     let options = network::Options::from(&config.service);
     if options.nat64 || options.vpn {
-        let routes = network::discover(route, &config.listeners, options)?;
+        let routes = network::discover(route, &config.listeners, options, &[])?;
         manager.scoped = Some(tokio::sync::watch::Sender::new(routes));
     }
     let mut cache = Cache::new(config.service.cache_enable, config.service.cache_size);
@@ -1450,6 +1451,52 @@ mod tests {
         let reply = miss.forward(&r.manager, &r.cache, &query, false).await;
         assert_eq!(reply[3] & 15, 0);
         task.abort();
+    }
+
+    #[tokio::test]
+    async fn failed_vpn_refresh_suspends_known_suffixes_until_verified_or_withdrawn() {
+        let public = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
+        let vpn = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
+        let public_addr = public.local_addr().unwrap();
+        let private = ScopedRoute {
+            suffix: "corp.test".into(),
+            interface: std::num::NonZeroU32::new(nix::net::if_::if_nametoindex("lo0").unwrap()),
+            servers: vec![vpn.local_addr().unwrap()],
+        };
+        let mut manager = Manager::new(vec![], &[], vec![public_addr]).unwrap();
+        manager.scoped = Some(tokio::sync::watch::Sender::new(vec![private.clone()]));
+        let r = test_resolver(
+            Arc::new(manager),
+            Cache::new(true, 4),
+            Arc::new(Semaphore::new(1)),
+        );
+        let query = named_a_query(1, &[b"host", b"corp", b"test"]);
+        let ask = || resolve_query(&r.manager, &r.cache, &[], &query, false);
+        let options = network::Options {
+            nat64: false,
+            vpn: true,
+        };
+        let refresh = |scan| network::apply_scan(&r, Route::default(), options, scan);
+        let public_hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let vpn_hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let default = tokio::spawn(counting_responder(public, 3, 60, public_hits.clone()));
+        let local = tokio::spawn(counting_responder(vpn, 0, 60, vpn_hits.clone()));
+        assert_eq!(ask().await[3] & 15, 0);
+        for _ in 0..2 {
+            refresh(Err("snapshot unavailable".into()));
+            assert_eq!(ask().await[3] & 15, 2);
+        }
+        assert_eq!(public_hits.load(Ordering::Relaxed), 0);
+        assert_eq!(vpn_hits.load(Ordering::Relaxed), 1);
+        refresh(Ok(vec![private]));
+        assert_eq!(ask().await[3] & 15, 0);
+        assert_eq!(vpn_hits.load(Ordering::Relaxed), 2);
+        refresh(Err("snapshot unavailable".into()));
+        refresh(Ok(vec![]));
+        assert_eq!(ask().await[3] & 15, 3);
+        assert_eq!(public_hits.load(Ordering::Relaxed), 1);
+        default.abort();
+        local.abort();
     }
 
     #[tokio::test]

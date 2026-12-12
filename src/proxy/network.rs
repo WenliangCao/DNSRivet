@@ -55,6 +55,7 @@ pub(super) fn discover(
     route: Route,
     listeners: &[SocketAddr],
     options: Options,
+    known: &[String],
 ) -> Result<Vec<ScopedRoute>, String> {
     let mut routes = pending_routes(route, options.nat64);
     if let Some(discovery) = routes.first_mut()
@@ -63,7 +64,7 @@ pub(super) fn discover(
         *discovery = crate::osdns::nat64_route(source, listeners);
     }
     if options.vpn {
-        routes.extend(crate::osdns::vpn_routes(listeners)?);
+        routes.extend(crate::osdns::vpn_routes(listeners, known)?);
         sort_routes(&mut routes);
     }
     Ok(routes)
@@ -89,6 +90,21 @@ fn suspend(resolver: &Resolver, route: Route, options: Options) {
     }
     sort_routes(&mut next);
     resolver.update_scoped(next);
+}
+
+pub(super) fn apply_scan(
+    resolver: &Resolver,
+    route: Route,
+    options: Options,
+    scan: Result<Vec<ScopedRoute>, String>,
+) {
+    match scan {
+        Ok(routes) => resolver.update_scoped(routes),
+        Err(error) => {
+            log::warn!("scoped DNS discovery failed: {error}");
+            suspend(resolver, route, options);
+        }
+    }
 }
 
 fn pending_routes(route: Route, nat64: bool) -> Vec<ScopedRoute> {
@@ -156,7 +172,17 @@ pub(super) async fn refresh_loop(
     let mut generation = 0;
     let mut scoped = JoinSet::new();
     let mut scoped_generation = 0;
-    let mut links = options.vpn.then(crate::osdns::tunnel_indices);
+    let tunnel_links = || {
+        if options.vpn {
+            crate::osdns::tunnel_indices()
+        } else {
+            Some(Vec::new())
+        }
+    };
+    let mut links = tunnel_links();
+    if links.is_none() {
+        suspend(&resolver, route, options);
+    }
     let mut link_generation = 0;
     // Recheck local DNS independently of default route changes.
     const SCOPED_REFRESH: Duration = Duration::from_secs(15);
@@ -179,7 +205,7 @@ pub(super) async fn refresh_loop(
             resolver.invalidate_split();
             log::info!("route changed; previous system DNS retired");
         }
-        let current_links = options.vpn.then(crate::osdns::tunnel_indices);
+        let current_links = tunnel_links();
         let now = crate::ttl_now();
         if moved || links != current_links {
             links = current_links;
@@ -190,19 +216,28 @@ pub(super) async fn refresh_loop(
         if let Some(scan) = scan
             && scoped_generation == link_generation
         {
-            match scan {
-                Ok(Ok(routes)) => resolver.update_scoped(routes),
-                failure => {
-                    log::warn!("scoped DNS discovery failed: {failure:?}");
-                    suspend(&resolver, route, options);
-                }
-            }
+            apply_scan(
+                &resolver,
+                route,
+                options,
+                scan.unwrap_or_else(|e| Err(e.to_string())),
+            );
         }
-        if (options.vpn || options.nat64) && scoped.is_empty() && now >= next_scan {
+        if let Some(active) = &resolver.manager.scoped
+            && links.is_some()
+            && scoped.is_empty()
+            && now >= next_scan
+        {
             next_scan = now + SCOPED_REFRESH;
             scoped_generation = link_generation;
             let listeners = listeners.clone();
-            scoped.spawn_blocking(move || discover(route, &listeners, options));
+            let known: Vec<_> = active
+                .borrow()
+                .iter()
+                .filter(|r| r.suffix != crate::osdns::NAT64_NAME)
+                .map(|r| r.suffix.clone())
+                .collect();
+            scoped.spawn_blocking(move || discover(route, &listeners, options, &known));
         }
         if let Some(result) = result
             && generation == discovery.generation
