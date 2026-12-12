@@ -1963,7 +1963,9 @@ mod tests {
         assert_eq!(after_move[3] & 0x0f, 0);
         assert_eq!(hits.load(Ordering::Relaxed), 2);
 
-        // When a system split rule is configured, changing system fallback notifies flush once.
+        // When a system split rule is configured alongside a named upstream rule,
+        // changing system fallback notifies flush once while keeping the named
+        // upstream entry cached.
         let sys_resolver = Resolver {
             flush: tokio::sync::Notify::new(),
             manager: Arc::new(Manager::new(vec![up], &[], vec![]).unwrap()),
@@ -1977,11 +1979,32 @@ mod tests {
             ],
             inflight: Arc::new(Semaphore::new(4)),
         };
+        let warmed = resolve_query(
+            &sys_resolver.manager,
+            &sys_resolver.cache,
+            &sys_resolver.rules,
+            &query,
+            false,
+        )
+        .await;
+        assert_eq!(warmed[3] & 0x0f, 0);
+        assert_eq!(hits.load(Ordering::Relaxed), 3);
+
         let next = vec!["192.0.2.54:53".parse().unwrap()];
         sys_resolver.update_system(next.clone());
         tokio::time::timeout(Duration::from_millis(50), sys_resolver.flush.notified())
             .await
             .unwrap();
+        let still_cached = resolve_query(
+            &sys_resolver.manager,
+            &sys_resolver.cache,
+            &sys_resolver.rules,
+            &query,
+            false,
+        )
+        .await;
+        assert_eq!(still_cached, warmed);
+        assert_eq!(hits.load(Ordering::Relaxed), 3);
         // Publishing an identical fallback list must not spuriously notify again.
         sys_resolver.update_system(next);
         assert!(
