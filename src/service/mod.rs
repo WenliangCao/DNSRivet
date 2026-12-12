@@ -205,7 +205,7 @@ fn takeover_status_line() -> String {
     match osdns::takeover_state() {
         osdns::TakeoverState::NotTakenOver => "takeover: not active".into(),
         osdns::TakeoverState::Indeterminate => {
-            "takeover: indeterminate (backup without marker); run `sudo dnsrivet stop`".into()
+            "takeover: indeterminate (backup without marker); watchdog paused; run `sudo dnsrivet stop`".into()
         }
         osdns::TakeoverState::Corrupted => {
             "takeover: state corrupted (marker without backup); run `sudo dnsrivet stop`".into()
