@@ -179,8 +179,8 @@ pub fn adjust_ttls(message: &mut [u8], elapsed_secs: u64) -> bool {
 
 pub struct CachePolicy {
     pub ttl: u32,
-    // No heap allocation for a normal positive reply. Keep offsets only,
-    // so the caller can normalize the cached copy, never the first answer.
+    // Keep offsets for cache normalization and the optional split TTL cap.
+    // Normal positive responses need no heap allocation here.
     pub negative_soa_ttls: Vec<usize>,
 }
 

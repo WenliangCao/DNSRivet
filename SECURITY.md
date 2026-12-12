@@ -34,8 +34,9 @@ forwarding, `safe_encrypted_query` in `src/upstream/mod.rs` requires exactly one
 rejects answer, authority, additional records, and signatures; an optional EDNS record is allowed.
 TCP and UDP queries remain capped at 4 KiB. Client requests and configured upstream attempts
 each have a 512-permit global budget, with detached encrypted hedge losers deduplicated to at
-most one pioneer probe per `(upstream, generation)`; system fallback and `system` split-DNS
-queries use an independent 64-permit budget so stalled primaries cannot starve fallback.
+most one pioneer probe per `(upstream, generation)`. System fallback, `system` split-DNS,
+VPN and NAT64 discovery queries share an independent 64-permit budget so stalled primaries
+cannot starve fallback.
 Each client TCP connection is additionally capped at 32 concurrent in-flight queries.
 DoT permits up to 512 active requests per connection. Transport-local send queues may impose
 lower limits; a full queue or an HTTP status error fails the request without discarding the
@@ -49,9 +50,24 @@ shared cache, and direct split-DNS targets reject self-listener loops. Legacy UD
 bootstrap queries use cryptographically random IDs, with the client's original ID restored on
 return.
 
-Upstream responses are returned through `DnsResponse::into_buffer()` as their original bytes,
-not re-encoded. Client IDs are restored and responses are validated against the query. Channel
-deadlines, cancellation, and connection backoff remain under DNSRivet's control.
+Opt-in VPN and NAT64 discovery routes bind plaintext UDP and TCP queries to the selected
+interface and bypass the shared cache. If a matched route is unavailable, the query fails
+with SERVFAIL. Manual split rules take priority. After a successful refresh removes a VPN
+suffix, queries for it can reach the default upstreams again. Use an explicit rule pointing
+to a dedicated resolver for names that must stay private even when the VPN disconnects.
+
+DNSRivet uses the wire bytes from `DnsResponse::into_buffer()`, validates responses against
+the query and restores client IDs. The optional `split_negative_ttl` cap can reduce authority
+SOA TTLs in split NXDOMAIN and NODATA responses before delivery. It leaves SOA.MINIMUM
+and positive answers unchanged. Responses with additional TSIG or SIG(0) records bypass
+both the cap and the shared cache.
+
+## Diagnostics
+
+`config explain` reads local routing information without sending DNS queries. `doctor` sends
+an `example.com` A query to each configured upstream, including dedicated private resolvers.
+Diagnostics omit endpoint URLs, TOML source lines and HTTP error bodies. Review domain
+names, custom labels and network addresses before sharing logs or command output.
 
 Run the current checks with:
 

@@ -496,9 +496,10 @@ cached (RFC 5452).
   leaves queries on the system's own DNS.
 - VPN and Network Extension scoped resolvers are outside the takeover and are
   never used as fallback servers.
-- DHCP fallback refresh depends on a change in route source address and an
-  interface exposing DHCP DNS; otherwise the prior fallback may remain in use.
-- Without `[split_dns]` rules, local names (including unicast `.local` and `.lan`
+- Switching networks without an observed route loss or source address change
+  can leave the previous system resolvers in use. After a detected change,
+  system fallback stays unavailable until DNSRivet finds eligible resolvers.
+- Without matching manual or automatic rules, local names (including unicast `.local` and `.lan`
   queries) are forwarded to configured upstreams and public resolvers may fail to
   resolve them. Configure `[split_dns]` to route private suffixes to `system`, a
   direct `IP[:PORT]`, or a dedicated upstream.
@@ -859,8 +860,9 @@ question 一致，才会被返回或写入缓存（RFC 5452）。
   外部清除的接管会让查询走系统自身 DNS。
 - VPN 与 Network Extension 的 scoped resolver 不在接管范围内，也不会被用作
   回退服务器。
-- DHCP 回退刷新依赖路由源地址变化和接口可读的 DHCP DNS；否则可能继续使用旧列表。
-- 未配置 `[split_dns]` 规则时，`.lan` 和以单播送来的 `.local` 等局域网名字仍发往
+- 换网时若没有观察到路由消失或源地址变化，可能沿用旧的系统解析器。检测到变化后，
+  系统回退会暂停，直到发现可用的解析器。
+- 未匹配到手动或自动分流规则时，`.lan` 和以单播送来的 `.local` 等局域网名字仍发往
   配置上游，公共上游可能获知这些名字却无法解析；如需本机或内网解析，可通过
   `[split_dns]` 将对应后缀路由到 `system`、直连 `IP[:PORT]` 或专用上游。
 - 守护进程仍以 root 运行，以绑定 53 端口并管理系统 DNS。
