@@ -39,7 +39,13 @@ fn parse(
     listeners: &[SocketAddr],
     index_of: impl Fn(&str) -> Option<u32>,
 ) -> Result<Vec<ScopedRoute>, String> {
-    if !text.contains("DNS configuration") {
+    // "No DNS configuration available" during a transition is not evidence
+    // that a VPN withdrew its private suffixes.
+    if !text
+        .lines()
+        .any(|line| line.trim_end() == "DNS configuration")
+        || !text.lines().any(|line| line.starts_with("resolver #"))
+    {
         return Err("unavailable VPN DNS snapshot".into());
     }
     let denied: Vec<_> = listeners.iter().map(SocketAddr::ip).collect();
@@ -131,6 +137,19 @@ mod tests {
     use super::*;
 
     #[test]
+    fn distinguish_unavailable_snapshot_from_a_valid_snapshot_without_tunnels() {
+        for text in [
+            "",
+            "No DNS configuration available\n",
+            "DNS configuration\n",
+        ] {
+            assert!(parse(text, &[], |_| None).is_err());
+        }
+        let public_only = "DNS configuration\nresolver #1\n nameserver[0] : 192.0.2.1\n";
+        assert!(parse(public_only, &[], |_| None).unwrap().is_empty());
+    }
+
+    #[test]
     fn restrict_routes_to_live_tunnels_and_preserve_scope_order_and_port() {
         let snapshot = r#"DNS configuration
 resolver #1
@@ -195,6 +214,5 @@ resolver #1
             ]
         );
         assert!(parse(snapshot, &[], |_| None).unwrap().is_empty());
-        assert!(parse("", &[], |_| None).is_err());
     }
 }

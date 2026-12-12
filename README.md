@@ -443,8 +443,10 @@ on verified numbered utun, ipsec, ppp, tun, tap and wg interfaces. It ignores
 catch-alls and mDNS. Your explicit split rules always win. Otherwise the longest
 VPN suffix uses only that tunnel's resolvers, without shared caching or public
 fallback. DNSRivet checks for link changes every second and refreshes the
-snapshot every 15 seconds. After a successful snapshot drops a suffix, normal
-routing resumes. Pin always-private names with an explicit split rule to
+snapshot every 15 seconds. This option requires a readable DNS snapshot at
+startup. If a refresh fails, known VPN suffixes return SERVFAIL until a valid
+snapshot arrives. Normal routing resumes when that snapshot drops a suffix.
+Pin always-private names with an explicit split rule to
 cover disconnected periods and discovery delays.
 
 Set `nat64_discovery = true` in `[service]` to route the exact standard
@@ -823,8 +825,10 @@ IP 目标冲突的名称时才报错。请改名或选用无歧义的 `upstream.
 在 `[service]` 中启用 `vpn_split_dns = true` 后，从 `scutil --dns` 读取已核对
 接口编号的 utun、ipsec、ppp、tun、tap、wg 隧道域名或 scoped 搜索后缀，跳过
 全匹配和 mDNS。手写规则优先，否则最长匹配的 VPN 后缀只走对应隧道，不共享缓存，
-失败不转公共上游。每秒检查接口变化，每 15 秒刷新一次快照。新快照不再包含某个
-后缀时恢复正常路由。始终需要保密的域名请设置显式分流，以覆盖断连及发现延迟。
+失败不转公共上游。启用该选项后，启动时必须能读取 DNS 快照。每秒检查接口变化，
+每 15 秒刷新一次快照。刷新失败时，已知的 VPN 后缀返回 SERVFAIL，直到成功获取
+快照。有效快照中已移除的后缀恢复正常路由。始终需要保密的域名请设置显式分流，
+以覆盖断连及发现延迟。
 
 在 `[service]` 中启用 `nat64_discovery = true` 后，IPv6-only 或 CLAT 网络中的
 标准 `ipv4only.arpa` IN/AAAA 探测会绑定当前链路，直查该接口学到的 IPv6 DNS，
