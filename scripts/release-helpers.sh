@@ -6,3 +6,8 @@ verify_native_version() {
         return 1
     fi
 }
+
+# Xcode 27 can interpret a second architecture as a second input file.
+verify_universal_architectures() {
+    "$1" "$2" -verify_arch arm64 && "$1" "$2" -verify_arch x86_64
+}

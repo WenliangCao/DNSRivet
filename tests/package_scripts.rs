@@ -297,3 +297,35 @@ fn release_version_check_invokes_the_actual_cli_and_rejects_mismatches() {
         assert_eq!(output.status.success(), success, "{output:?}");
     }
 }
+
+#[test]
+fn release_checks_both_slices_with_one_architecture_per_call() {
+    let dir = TempRoot::new("lipo");
+    let lipo = dir.0.join("lipo");
+    std::fs::write(
+        &lipo,
+        r#"#!/bin/sh
+set -eu
+[ "$#" -eq 3 ] && [ "$1" = "test universal" ] && [ "$2" = "-verify_arch" ] || exit 2
+case "$3" in
+    arm64|x86_64) [ "$3" != "$MISSING_ARCH" ] ;;
+    *) exit 2 ;;
+esac
+"#,
+    )
+    .unwrap();
+    std::fs::set_permissions(&lipo, std::fs::Permissions::from_mode(0o755)).unwrap();
+    for missing in ["", "arm64", "x86_64"] {
+        let output = release_helper("verify_universal_architectures")
+            .arg(&lipo)
+            .arg("test universal")
+            .env("MISSING_ARCH", missing)
+            .output()
+            .unwrap();
+        assert_eq!(
+            output.status.success(),
+            missing.is_empty(),
+            "{missing:?} {output:?}"
+        );
+    }
+}

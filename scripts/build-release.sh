@@ -90,7 +90,7 @@ universal="$work_dir/dnsrivet"
     "$work_dir/dnsrivet-aarch64-apple-darwin" \
     "$work_dir/dnsrivet-x86_64-apple-darwin" \
     -output "$universal"
-/usr/bin/lipo "$universal" -verify_arch arm64 x86_64
+verify_universal_architectures /usr/bin/lipo "$universal"
 /bin/chmod 0755 "$universal"
 /usr/bin/codesign --force \
     --identifier io.github.wenliangcao.dnsrivet \
