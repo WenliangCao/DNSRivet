@@ -1,6 +1,7 @@
 //! Refresh runtime resolvers without changing the DNS restoration snapshot.
 
 use super::Resolver;
+use crate::osdns::ScopedRoute;
 use crate::upstream::encrypted::route_source;
 use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
@@ -28,6 +29,32 @@ impl Route {
 
     pub fn source(self) -> Option<IpAddr> {
         self.v4.or(self.v6)
+    }
+}
+
+pub(super) fn discover(route: Route, listeners: &[SocketAddr], nat64: bool) -> Vec<ScopedRoute> {
+    let mut routes = pending_routes(route, nat64);
+    if let Some(discovery) = routes.first_mut()
+        && let Some(source) = route.v6
+    {
+        *discovery = crate::osdns::nat64_route(source, listeners);
+    }
+    routes
+}
+
+fn pending_routes(route: Route, nat64: bool) -> Vec<ScopedRoute> {
+    // A CLAT address in RFC 7335's 192.0.0.0/29 is not native IPv4.
+    let native_v4 = route.v4.is_some_and(
+        |ip| !matches!(ip, IpAddr::V4(v4) if v4.octets()[..3] == [192,0,0] && v4.octets()[3] < 8),
+    );
+    if nat64 && !native_v4 && route.v6.is_some() {
+        vec![ScopedRoute {
+            suffix: crate::osdns::NAT64_NAME.into(),
+            interface: None,
+            servers: Vec::new(),
+        }]
+    } else {
+        Vec::new()
     }
 }
 
@@ -66,6 +93,7 @@ pub(super) async fn refresh_loop(
     route: Route,
     retry: bool,
     managed: bool,
+    nat64: bool,
 ) {
     // A restart with saved servers in the same location is not a transition.
     let mut discovery = Discovery {
@@ -77,9 +105,19 @@ pub(super) async fn refresh_loop(
     interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     let mut probes = JoinSet::new();
     let mut generation = 0;
+    let mut scoped = JoinSet::new();
+    let mut scoped_generation = 0;
+    // Recheck local DNS independently of default route changes.
+    const SCOPED_REFRESH: Duration = Duration::from_secs(15);
+    let mut next_scan = crate::ttl_now() + SCOPED_REFRESH;
     loop {
         // At most one blocking probe. Keep observing while networksetup runs.
+        let mut scan = None;
         let result = tokio::select! {
+            result = scoped.join_next(), if !scoped.is_empty() => {
+                scan = result;
+                None
+            }
             _ = interval.tick() => None,
             result = probes.join_next(), if !probes.is_empty() => result,
         };
@@ -87,9 +125,22 @@ pub(super) async fn refresh_loop(
         if discovery.observe(route) {
             resolver.manager.set_system_fallback(Vec::new());
             resolver.invalidate_split();
+            resolver.update_scoped(pending_routes(route, nat64));
+            next_scan = Duration::ZERO;
             log::info!("route changed; previous system DNS retired");
         }
         let now = crate::ttl_now();
+        if let Some(Ok(routes)) = scan
+            && scoped_generation == discovery.generation
+        {
+            resolver.update_scoped(routes);
+        }
+        if nat64 && scoped.is_empty() && now >= next_scan {
+            next_scan = now + SCOPED_REFRESH;
+            scoped_generation = discovery.generation;
+            let listeners = listeners.clone();
+            scoped.spawn_blocking(move || discover(route, &listeners, nat64));
+        }
         if let Some(result) = result
             && generation == discovery.generation
         {
@@ -141,6 +192,31 @@ pub(super) async fn flush_loop(resolver: Arc<Resolver>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn nat64_requires_opt_in_and_an_ipv6_route_without_native_ipv4() {
+        let v6 = Route {
+            v4: None,
+            v6: Some("2001:db8::1".parse().unwrap()),
+        };
+        assert!(pending_routes(v6, false).is_empty());
+        assert!(pending_routes(Route::default(), true).is_empty());
+        assert!(
+            pending_routes(
+                Route {
+                    v4: Some("192.0.2.1".parse().unwrap()),
+                    ..v6
+                },
+                true
+            )
+            .is_empty()
+        );
+        for v4 in [None, Some("192.0.0.2".parse().unwrap())] {
+            let routes = pending_routes(Route { v4, ..v6 }, true);
+            assert_eq!(routes[0].suffix, "ipv4only.arpa");
+            assert!(routes[0].servers.is_empty());
+        }
+    }
 
     #[test]
     fn loss_and_return_of_the_same_route_invalidates_pending_discovery() {

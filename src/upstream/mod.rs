@@ -33,6 +33,7 @@ pub struct Manager {
     /// Runtime-refreshable: the watchdog swaps in the current network's DNS
     /// when it recovers a lost takeover. Never persisted to the backup.
     system_fallback: watch::Sender<Vec<SocketAddr>>,
+    pub scoped: Option<watch::Sender<Vec<crate::osdns::ScopedRoute>>>,
     fallback_active: AtomicBool,
     fallback_failed: AtomicBool,
 }
@@ -175,6 +176,7 @@ impl Manager {
             attempts: Arc::new(Semaphore::new(MAX_ATTEMPTS)),
             system_attempts: Semaphore::new(MAX_SYSTEM_ATTEMPTS),
             system_fallback: watch::Sender::new(system_fallback),
+            scoped: None,
             fallback_active: AtomicBool::new(false),
             fallback_failed: AtomicBool::new(false),
         })
@@ -250,6 +252,9 @@ impl Manager {
             return None;
         }
         let (bytes, cacheable) = match target {
+            SplitTarget::Scoped(index) => {
+                (self.query_scoped(query, client_tcp, index).await?, false)
+            }
             SplitTarget::System => (
                 self.query_system_servers(query, client_tcp, false).await?,
                 false,
@@ -442,6 +447,30 @@ impl Manager {
             .map(|entry| format!("{}: {}", entry.name, entry.last_failure.lock().unwrap()))
             .collect();
         failures.join("; ")
+    }
+
+    async fn query_scoped(&self, query: &[u8], client_tcp: bool, index: usize) -> Option<Vec<u8>> {
+        let _permit = self.system_attempts.try_acquire().ok()?;
+        let mut updates = self.scoped.as_ref()?.subscribe();
+        let route = updates.borrow_and_update().get(index)?.clone();
+        let interface = route.interface?;
+        for server in route.servers {
+            if is_self_address(server, &self.listeners) {
+                continue;
+            }
+            let attempt = legacy::query_scoped(server, query, client_tcp, interface);
+            let result = tokio::select! {
+                biased;
+                _ = updates.changed() => return None,
+                result = tokio::time::timeout(Duration::from_secs(2), attempt) => result,
+            };
+            if let Ok(Ok(response)) = result
+                && response[3] & 15 != 2
+            {
+                return Some(response);
+            }
+        }
+        None
     }
 
     async fn query_system_servers(

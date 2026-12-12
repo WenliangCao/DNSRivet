@@ -166,6 +166,7 @@ dependencies = [
  "nix",
  "rustls",
  "serde",
+ "socket2",
  "tokio",
  "toml",
  "webpki-roots",

@@ -4,10 +4,13 @@
 //! clients (UDP clients get the TC bit passed through and retry themselves).
 
 use aws_lc_rs::rand::{SecureRandom, SystemRandom};
+use socket2::SockRef;
 use std::net::SocketAddr;
+use std::num::NonZeroU32;
+use std::os::fd::AsFd;
 use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::net::{TcpStream, UdpSocket};
+use tokio::net::{TcpSocket, TcpStream, UdpSocket};
 
 pub async fn query(addr: SocketAddr, query: &[u8], tcp_retry: bool) -> Result<Vec<u8>, String> {
     let response = query_udp(addr, query).await?;
@@ -15,6 +18,43 @@ pub async fn query(addr: SocketAddr, query: &[u8], tcp_retry: bool) -> Result<Ve
         return query_tcp(addr, query).await;
     }
     Ok(response)
+}
+
+/// Keep both UDP and any truncated-answer TCP retry on the selected link.
+/// A missing interface is an error. Never retry on the default route.
+pub async fn query_scoped(
+    addr: SocketAddr,
+    query: &[u8],
+    tcp_retry: bool,
+    interface: NonZeroU32,
+) -> Result<Vec<u8>, String> {
+    let response = exchange_udp(addr, query, true, Some(interface)).await?;
+    if is_truncated(&response) && tcp_retry {
+        let socket = if addr.is_ipv4() {
+            TcpSocket::new_v4()
+        } else {
+            TcpSocket::new_v6()
+        }
+        .map_err(|e| e.to_string())?;
+        bind_interface(&socket, addr, interface)?;
+        let stream = socket.connect(addr).await.map_err(|e| e.to_string())?;
+        return exchange_tcp(stream, query).await;
+    }
+    Ok(response)
+}
+
+fn bind_interface(
+    socket: &impl AsFd,
+    addr: SocketAddr,
+    interface: NonZeroU32,
+) -> Result<(), String> {
+    let socket = SockRef::from(socket);
+    if addr.is_ipv4() {
+        socket.bind_device_by_index_v4(Some(interface))
+    } else {
+        socket.bind_device_by_index_v6(Some(interface))
+    }
+    .map_err(|err| format!("bind DNS to interface {interface}: {err}"))
 }
 
 /// Whether a response has the TC bit set (RFC 1035 §4.1.1).
@@ -41,12 +81,24 @@ pub(super) async fn query_udp_with_retry(
     query: &[u8],
     retry_udp: bool,
 ) -> Result<Vec<u8>, String> {
+    exchange_udp(addr, query, retry_udp, None).await
+}
+
+async fn exchange_udp(
+    addr: SocketAddr,
+    query: &[u8],
+    retry_udp: bool,
+    interface: Option<NonZeroU32>,
+) -> Result<Vec<u8>, String> {
     let bind = if addr.is_ipv4() {
         SocketAddr::from(([0; 4], 0))
     } else {
         SocketAddr::from(([0; 8], 0))
     };
     let sock = UdpSocket::bind(bind).await.map_err(|e| e.to_string())?;
+    if let Some(index) = interface {
+        bind_interface(&sock, addr, index)?;
+    }
     sock.connect(addr).await.map_err(|e| e.to_string())?;
     let mut outbound = query.to_vec();
     randomize_id(&mut outbound)?;
@@ -89,8 +141,12 @@ pub(super) async fn query_udp_with_retry(
 }
 
 pub async fn query_tcp(addr: SocketAddr, query: &[u8]) -> Result<Vec<u8>, String> {
+    let stream = TcpStream::connect(addr).await.map_err(|e| e.to_string())?;
+    exchange_tcp(stream, query).await
+}
+
+async fn exchange_tcp(mut stream: TcpStream, query: &[u8]) -> Result<Vec<u8>, String> {
     let len = u16::try_from(query.len()).map_err(|_| "query too large".to_string())?;
-    let mut stream = TcpStream::connect(addr).await.map_err(|e| e.to_string())?;
     let mut framed = Vec::with_capacity(2 + query.len());
     framed.extend_from_slice(&len.to_be_bytes());
     framed.extend_from_slice(query);
@@ -131,6 +187,49 @@ mod tests {
         message[11] = 1;
         message.extend_from_slice(&[0, 0, 41, 0x04, 0xd0, 0, 0, 0, 0, 0, 6, 0, 12, 0, 2, 0, 0]);
         message
+    }
+
+    #[tokio::test]
+    async fn scoped_queries_bind_udp_and_tcp_and_reject_a_missing_link() {
+        let index = NonZeroU32::new(nix::net::if_::if_nametoindex("lo0").unwrap()).unwrap();
+        for local in ["127.0.0.1:0", "[::1]:0"] {
+            let udp = UdpSocket::bind(local).await.unwrap();
+            let addr = udp.local_addr().unwrap();
+            let tcp = TcpListener::bind(addr).await.unwrap();
+            let query = query_bytes(17);
+            assert!(
+                tokio::time::timeout(
+                    Duration::from_secs(1),
+                    query_scoped(addr, &query, true, NonZeroU32::MAX)
+                )
+                .await
+                .unwrap()
+                .is_err()
+            );
+            assert!(udp.try_recv_from(&mut [0; 512]).is_err());
+            let task = tokio::spawn(async move {
+                let mut buf = [0; 512];
+                let (n, peer) = udp.recv_from(&mut buf).await.unwrap();
+                buf[2] |= 0x82;
+                udp.send_to(&buf[..n], peer).await.unwrap();
+                let (mut stream, _) = tcp.accept().await.unwrap();
+                let n = stream.read_u16().await.unwrap();
+                stream.read_exact(&mut buf[..usize::from(n)]).await.unwrap();
+                buf[2] |= 0x80;
+                stream.write_u16(n).await.unwrap();
+                stream.write_all(&buf[..usize::from(n)]).await.unwrap();
+            });
+            let reply = tokio::time::timeout(
+                Duration::from_secs(2),
+                query_scoped(addr, &query, true, index),
+            )
+            .await
+            .unwrap()
+            .unwrap();
+            assert_eq!(reply[..2], query[..2]);
+            assert!(!is_truncated(&reply));
+            task.await.unwrap();
+        }
     }
 
     #[tokio::test]

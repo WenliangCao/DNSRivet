@@ -392,6 +392,18 @@ fn questions_match(query: &[u8], response: &[u8]) -> Option<bool> {
     Some(matches && name_len == echoed_len && sent_fields == echoed_fields)
 }
 
+/// Only the exact IN/AAAA discovery question may use local DNS64 (RFC 7050).
+pub fn is_nat64_discovery(query: &[u8]) -> bool {
+    const QUESTION: &[u8] = b"\x08ipv4only\x04arpa\0\x00\x1c\x00\x01";
+    let end = HEADER_LEN + QUESTION.len();
+    query
+        .get(HEADER_LEN..end)
+        .is_some_and(|q| q.eq_ignore_ascii_case(QUESTION))
+        && query[2] & 0xf8 == 0
+        && query[4..10] == [0, 1, 0, 0, 0, 0]
+        && parse_edns(query, end).is_some_and(|edns| edns.cacheable)
+}
+
 /// True for a client QUERY carrying more than one question. RFC 9619 requires
 /// such a message to be answered with FORMERR and never forwarded.
 pub fn is_multi_question_query(message: &[u8]) -> bool {

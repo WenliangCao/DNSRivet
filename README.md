@@ -423,6 +423,12 @@ warnings. Note: when on-demand split-tunnel tools are disconnected, `NXDOMAIN`
 replies from `system` may be cached by macOS `mDNSResponder` for their SOA TTL;
 flush with `sudo dscacheutil -flushcache; sudo killall -HUP mDNSResponder`.
 
+Set `nat64_discovery = true` in `[service]` to route the exact standard
+`ipv4only.arpa` IN/AAAA discovery query to IPv6 DNS learned on the active
+IPv6-only or CLAT interface. This opt-in path binds to the link and bypasses
+the cache. Explicit split rules win. Unavailable link DNS returns SERVFAIL.
+It does not synthesize DNS64 answers.
+
 Set `split_negative_ttl = 5` under `[service]` to cap NXDOMAIN and NODATA SOA
 TTLs on split routes, including the first answer (0–600 seconds, opt-in).
 Positive answers are unchanged. Route or system resolver changes invalidate
@@ -779,6 +785,10 @@ IP 目标冲突的名称时才报错。请改名或选用无歧义的 `upstream.
 分流工具断开连接时，`system` 返回的 `NXDOMAIN` 可能被 macOS `mDNSResponder`
 按其 SOA TTL 缓存；可执行 `sudo dscacheutil -flushcache; sudo killall -HUP mDNSResponder`
 刷新缓存。
+
+在 `[service]` 中启用 `nat64_discovery = true` 后，IPv6-only 或 CLAT 网络中的
+标准 `ipv4only.arpa` IN/AAAA 探测会绑定当前链路，直查该接口学到的 IPv6 DNS，
+绕过缓存。显式分流优先。无可用链路 DNS 时返回 SERVFAIL，不在本地合成 DNS64 答案。
 
 可在 `[service]` 中设置 `split_negative_ttl = 5`，限制分流 NXDOMAIN 与 NODATA
 应答中 SOA 的 TTL（含首次应答，0–600 秒），不改正向答案。路由或系统解析器变化时，

@@ -23,6 +23,7 @@ struct RawService {
     cache_enable: bool,
     cache_size: usize,
     split_negative_ttl: Option<u32>,
+    nat64_discovery: bool,
 }
 
 impl Default for RawService {
@@ -33,6 +34,7 @@ impl Default for RawService {
             cache_enable: true,
             cache_size: 4096,
             split_negative_ttl: None,
+            nat64_discovery: false,
         }
     }
 }
@@ -95,6 +97,8 @@ pub enum SplitTarget {
     System,
     Upstream(usize),
     Direct(SocketAddr),
+    /// Index into the current generation of interface-bound resolvers.
+    Scoped(usize),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -116,6 +120,7 @@ pub struct Service {
     pub cache_enable: bool,
     pub cache_size: usize,
     pub split_negative_ttl: Option<u32>,
+    pub nat64_discovery: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -183,11 +188,32 @@ impl Config {
         }
         let rule = crate::wire::match_suffix(name.as_bytes(), &self.split_dns)
             .map(|index| &self.split_dns[index]);
-        let matched = rule.map_or("default", |rule| rule.suffix.as_str());
-        let target = rule.map(|rule| rule.target);
+        let routes = if rule.is_none() && self.service.nat64_discovery {
+            crate::proxy::scoped_routes(self)
+        } else {
+            Vec::new()
+        };
+        let scoped = routes.iter().position(|route| route.suffix == name);
+        let matched = match (rule, scoped) {
+            (Some(rule), _) => rule.suffix.as_str(),
+            (_, Some(index)) => &routes[index].suffix,
+            _ => "default",
+        };
+        let target = rule
+            .map(|rule| rule.target)
+            .or_else(|| scoped.map(SplitTarget::Scoped));
         let (destination, transport) = match target {
             Some(SplitTarget::Direct(addr)) => (addr.to_string(), "UDP/TCP".into()),
             Some(SplitTarget::System) => ("system".into(), "UDP/TCP".into()),
+            Some(SplitTarget::Scoped(index)) => {
+                let route = &routes[index];
+                let destination = if route.servers.is_empty() {
+                    "unavailable".into()
+                } else {
+                    format!("{:?}", route.servers)
+                };
+                (format!("NAT64 (AAAA only) {destination}"), "UDP/TCP".into())
+            }
             Some(SplitTarget::Upstream(index)) => (
                 self.upstream_keys[index].clone(),
                 self.upstreams[index].proto.as_str().to_string(),
@@ -202,13 +228,15 @@ impl Config {
             ),
         };
         let cache = if self.service.cache_enable
-            && !matches!(target, Some(SplitTarget::System | SplitTarget::Direct(_)))
-        {
+            && !matches!(
+                target,
+                Some(SplitTarget::System | SplitTarget::Direct(_) | SplitTarget::Scoped(_))
+            ) {
             "eligible"
         } else {
             "bypass"
         };
-        let fallback = if rule.is_some() {
+        let fallback = if target.is_some() {
             "disabled"
         } else {
             "system if all upstreams fail to answer"
@@ -216,7 +244,7 @@ impl Config {
         let mut output = format!(
             "Domain       {domain}\nMatched      {matched}\nTarget       {destination}\nTransport    {transport}\nCache        {cache}\nFallback     {fallback}"
         );
-        if rule.is_some()
+        if target.is_some()
             && let Some(cap) = self.service.split_negative_ttl
         {
             output.push_str(&format!("\nNegative TTL <= {cap}s"));
@@ -453,7 +481,12 @@ fn scan_unknown(root: &toml::Table, warnings: &mut Vec<String>) {
         for field in service.keys() {
             if !matches!(
                 field.as_str(),
-                "log_level" | "log_path" | "cache_enable" | "cache_size" | "split_negative_ttl"
+                "log_level"
+                    | "log_path"
+                    | "cache_enable"
+                    | "cache_size"
+                    | "split_negative_ttl"
+                    | "nat64_discovery"
             ) {
                 warnings.push(format!(
                     "[service] field {field:?} is not supported and was ignored"
@@ -533,6 +566,7 @@ fn parse_service(raw: RawService, warnings: &mut Vec<String>) -> Result<Service,
         cache_enable,
         cache_size: raw.cache_size.max(1),
         split_negative_ttl: raw.split_negative_ttl,
+        nat64_discovery: raw.nat64_discovery,
     })
 }
 

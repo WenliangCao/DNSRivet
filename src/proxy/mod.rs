@@ -38,6 +38,14 @@ fn watchdog_address(managed: bool, listeners: &[SocketAddr]) -> Option<IpAddr> {
     crate::service::takeover_address(listeners).ok()
 }
 
+pub(crate) fn scoped_routes(config: &Config) -> Vec<crate::osdns::ScopedRoute> {
+    network::discover(
+        Route::current(),
+        &config.listeners,
+        config.service.nat64_discovery,
+    )
+}
+
 pub async fn serve(config: Config, managed: bool) -> Result<(), String> {
     // Take one baseline for both startup lookup and subsequent change detection.
     let route = Route::current();
@@ -57,15 +65,15 @@ pub async fn serve(config: Config, managed: bool) -> Result<(), String> {
             }
         };
     let retry = saved || system_fallback.is_empty();
-    let manager = Arc::new(Manager::new(
-        config.upstreams,
-        &config.listeners,
-        system_fallback,
-    )?);
+    let mut manager = Manager::new(config.upstreams, &config.listeners, system_fallback)?;
+    if config.service.nat64_discovery {
+        let routes = network::discover(route, &config.listeners, config.service.nat64_discovery);
+        manager.scoped = Some(tokio::sync::watch::Sender::new(routes));
+    }
     let mut cache = Cache::new(config.service.cache_enable, config.service.cache_size);
     cache.split_negative_ttl = config.service.split_negative_ttl;
     let resolver = Arc::new(Resolver {
-        manager,
+        manager: Arc::new(manager),
         cache,
         flush: tokio::sync::Notify::new(),
         rules: config.split_dns,
@@ -92,7 +100,7 @@ pub async fn serve(config: Config, managed: bool) -> Result<(), String> {
     // forever.
     if let Some(takeover_ip) = watchdog_address(managed, &config.listeners) {
         tokio::spawn(watchdog_loop(takeover_ip, resolver.clone()));
-        if !resolver.rules.is_empty() {
+        if !resolver.rules.is_empty() || resolver.manager.scoped.is_some() {
             tokio::spawn(network::flush_loop(resolver.clone()));
         }
     }
@@ -103,6 +111,7 @@ pub async fn serve(config: Config, managed: bool) -> Result<(), String> {
         route,
         retry,
         managed,
+        config.service.nat64_discovery,
     ));
     wait_for_shutdown().await;
     log::info!("shutting down");
@@ -250,6 +259,17 @@ struct Resolver {
 }
 
 impl Resolver {
+    fn update_scoped(&self, next: Vec<crate::osdns::ScopedRoute>) {
+        if let Some(active) = &self.manager.scoped
+            && *active.borrow() != next
+        {
+            let previous = active.send_replace(next);
+            self.cache.invalidate(&previous);
+            self.cache.invalidate(&active.borrow());
+            self.flush.notify_one();
+        }
+    }
+
     fn update_system(&self, servers: Vec<SocketAddr>) {
         if self.manager.set_system_fallback(servers) {
             self.invalidate_split();
@@ -292,7 +312,8 @@ async fn udp_loop(sock: Arc<UdpSocket>, resolver: Arc<Resolver>) {
         };
         let query = &buf[..n];
         let Resolver { cache, rules, .. } = &*resolver;
-        let Some(miss) = lookup(cache, rules, query, false, &mut response) else {
+        let Some(miss) = lookup(&resolver.manager, cache, rules, query, false, &mut response)
+        else {
             // Tokio's recv_from still provides cooperative scheduling. Never
             // let one blocked send stall reception or shed the global permit.
             if let Err(e) = sock.try_send_to(&response, peer)
@@ -453,6 +474,7 @@ struct Miss {
 
 /// None means the reply is ready in `response`; misses leave it untouched.
 fn lookup(
+    manager: &Manager,
     cache: &Cache,
     rules: &[SplitRule],
     query: &[u8],
@@ -463,9 +485,18 @@ fn lookup(
         *response = formerr(query);
         return None;
     }
-    let target = wire::match_domain_suffix(query, rules).map(|i| rules[i].target);
+    let target = wire::match_domain_suffix(query, rules)
+        .map(|i| rules[i].target)
+        .or_else(|| {
+            let routes = manager.scoped.as_ref()?.borrow();
+            if wire::is_nat64_discovery(query) && !routes.is_empty() {
+                Some(SplitTarget::Scoped(0))
+            } else {
+                None
+            }
+        });
     let meta = match target {
-        Some(SplitTarget::System | SplitTarget::Direct(_)) => None,
+        Some(SplitTarget::System | SplitTarget::Direct(_) | SplitTarget::Scoped(_)) => None,
         _ => cache.query_meta(query),
     };
     if let Some(parsed) = &meta
@@ -494,7 +525,7 @@ async fn resolve_query(
     client_tcp: bool,
 ) -> Vec<u8> {
     let mut response = Vec::new();
-    match lookup(cache, rules, query, client_tcp, &mut response) {
+    match lookup(manager, cache, rules, query, client_tcp, &mut response) {
         Some(miss) => miss.forward(manager, cache, query, client_tcp).await,
         None => response,
     }
@@ -756,15 +787,15 @@ mod tests {
             resolve_query(&manager, &cache, &[], &query, false).await,
             answer
         );
-        assert!(lookup(&cache, &[], &query, false, &mut Vec::new()).is_some());
+        assert!(lookup(&manager, &cache, &[], &query, false, &mut Vec::new()).is_some());
         responder.await.unwrap();
         cache.insert(&meta, &answer);
         let mut upper = query.clone();
         upper[13] = b'A';
         let mut response = Vec::new();
-        assert!(lookup(&cache, &[], &upper, false, &mut response).is_none());
+        assert!(lookup(&manager, &cache, &[], &upper, false, &mut response).is_none());
         assert_eq!(response[13], b'A');
-        assert!(lookup(&cache, &[], &query, false, &mut response).is_none());
+        assert!(lookup(&manager, &cache, &[], &query, false, &mut response).is_none());
         assert_eq!(response[13], b'a');
     }
     #[tokio::test]
@@ -1272,6 +1303,63 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn nat64_uses_only_exact_aaaa_and_bypasses_cache_without_fallback() {
+        let fake = Arc::new(UdpSocket::bind("[::1]:0").await.unwrap());
+        let addr = fake.local_addr().unwrap();
+        let hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let task = tokio::spawn(counting_responder(fake, 3, 60, hits.clone()));
+        let mut manager = Manager::new(vec![], &[], vec![addr]).unwrap();
+        let route = crate::osdns::ScopedRoute {
+            suffix: "ipv4only.arpa".into(),
+            interface: std::num::NonZeroU32::new(nix::net::if_::if_nametoindex("lo0").unwrap()),
+            servers: vec![addr],
+        };
+        manager.scoped = Some(tokio::sync::watch::Sender::new(vec![route]));
+        let cache = Cache::new(true, 4);
+        let mut query = named_a_query(7, &[b"IPv4only", b"arpa"]);
+        let target = |q: &[u8], rules: &[SplitRule]| {
+            lookup(&manager, &cache, rules, q, false, &mut Vec::new())
+                .unwrap()
+                .target
+        };
+        assert_eq!(target(&query, &[]), None);
+        let n = query.len();
+        query[n - 3] = 28;
+        assert_eq!(target(&query, &[]), Some(SplitTarget::Scoped(0)));
+        assert_eq!(
+            target(
+                &query,
+                &[SplitRule {
+                    suffix: "arpa".into(),
+                    target: SplitTarget::System
+                }]
+            ),
+            Some(SplitTarget::System)
+        );
+        let mut child = named_a_query(8, &[b"sub", b"ipv4only", b"arpa"]);
+        let n = child.len();
+        child[n - 3] = 28;
+        assert_eq!(target(&child, &[]), None);
+        for tcp in [true, false] {
+            assert_eq!(
+                resolve_query(&manager, &cache, &[], &query, tcp).await[3] & 15,
+                3
+            );
+        }
+        manager
+            .scoped
+            .as_ref()
+            .unwrap()
+            .send_modify(|routes| routes[0].servers.clear());
+        assert_eq!(
+            resolve_query(&manager, &cache, &[], &query, false).await[3] & 15,
+            2
+        );
+        assert_eq!(hits.load(Ordering::Relaxed), 2);
+        task.abort();
+    }
+
+    #[tokio::test]
     async fn split_ttl_applies_on_first_reply_and_invalidation_keeps_default_entries() {
         let sock = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
         let addr = sock.local_addr().unwrap();
@@ -1300,8 +1388,8 @@ mod tests {
         }
         assert_eq!(hits.load(Ordering::Relaxed), 3);
         cache.invalidate(&rules);
-        assert!(lookup(&cache, &rules, &public, false, &mut Vec::new()).is_none());
-        let stale = lookup(&cache, &rules, &corp, false, &mut Vec::new()).unwrap();
+        assert!(lookup(&manager, &cache, &rules, &public, false, &mut Vec::new()).is_none());
+        let stale = lookup(&manager, &cache, &rules, &corp, false, &mut Vec::new()).unwrap();
         cache.invalidate(&rules);
         assert_eq!(
             stale.forward(&manager, &cache, &corp, false).await[3] & 15,

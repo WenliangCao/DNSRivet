@@ -811,11 +811,7 @@ pub fn route_fallback(
     resolvers_for_source(source, &denied, backup.as_ref())
 }
 
-fn resolvers_for_source(
-    source: IpAddr,
-    denied: &[IpAddr],
-    backup: Option<&Backup>,
-) -> Result<Vec<SocketAddr>, String> {
+fn device_for_source(source: IpAddr) -> Result<String, String> {
     let interface = nix::ifaddrs::getifaddrs()
         .map_err(|e| e.to_string())?
         .find(|interface| {
@@ -829,7 +825,53 @@ fn resolvers_for_source(
             })
         })
         .ok_or_else(|| format!("no interface found for route source {source}"))?;
-    let device = &interface.interface_name;
+    Ok(interface.interface_name)
+}
+
+/// Interface-bound DNS learned locally. An unresolved link fails closed.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ScopedRoute {
+    pub suffix: String,
+    pub interface: Option<std::num::NonZeroU32>,
+    pub servers: Vec<SocketAddr>,
+}
+
+impl AsRef<str> for ScopedRoute {
+    fn as_ref(&self) -> &str {
+        &self.suffix
+    }
+}
+
+pub const NAT64_NAME: &str = "ipv4only.arpa";
+
+/// RFC 7050 needs the DNS64 server for this link, never a saved resolver.
+/// Keep a temporary empty route while the interface is coming up.
+pub fn nat64_route(source: IpAddr, listeners: &[SocketAddr]) -> ScopedRoute {
+    let mut route = ScopedRoute {
+        suffix: NAT64_NAME.into(),
+        interface: None,
+        servers: Vec::new(),
+    };
+    if let Ok(device) = device_for_source(source)
+        && let Ok(index) = if_nametoindex(device.as_str())
+        && let Some(index) = std::num::NonZeroU32::new(index)
+    {
+        route.interface = Some(index);
+        let denied: Vec<_> = listeners.iter().map(SocketAddr::ip).collect();
+        if let Ok(mut servers) = dhcp_resolvers(&device, &denied) {
+            servers.retain(SocketAddr::is_ipv6);
+            route.servers = servers;
+        }
+    }
+    route
+}
+
+fn resolvers_for_source(
+    source: IpAddr,
+    denied: &[IpAddr],
+    backup: Option<&Backup>,
+) -> Result<Vec<SocketAddr>, String> {
+    let device = &device_for_source(source)?;
     let Some(backup) = backup else {
         return dhcp_resolvers(device, denied);
     };
@@ -922,6 +964,7 @@ fn parse_ipconfig_summary(text: &str) -> Vec<SocketAddr> {
         .filter(|(key, _)| {
             key.trim().starts_with("domain_name_server")
                 || key.trim().starts_with("DNS_SERVERS (23)")
+                || key.trim().starts_with("RDNSS")
         })
         .flat_map(|(_, value)| value.trim_matches([' ', '{', '}']).split([',', ' ', '\t']))
         .filter_map(|token| parse_dns_socket(token).ok())
