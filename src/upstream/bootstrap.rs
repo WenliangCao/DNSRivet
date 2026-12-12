@@ -6,6 +6,7 @@
 //! for [`RETRY_AFTER_FAILURE`].
 
 use crate::config::IpStack;
+use crate::ttl_now;
 use crate::upstream::legacy;
 use hickory_net::proto::op::{Message, MessageType, OpCode, Query, ResponseCode};
 use hickory_net::proto::rr::{Name, RData, RecordType};
@@ -13,7 +14,7 @@ use std::collections::HashMap;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::str::FromStr;
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 const SERVERS: [IpAddr; 4] = [
     IpAddr::V4(Ipv4Addr::new(1, 1, 1, 1)),
@@ -45,22 +46,22 @@ type Key = (String, IpStack);
 
 struct Entry {
     ips: Vec<IpAddr>,
-    expires: Instant,
+    expires: Duration,
 }
 
 impl Entry {
-    fn is_fresh(&self, now: Instant) -> bool {
+    fn is_fresh(&self, now: Duration) -> bool {
         now < self.expires
     }
 
-    fn is_servable(&self, now: Instant) -> bool {
-        now.saturating_duration_since(self.expires) <= MAX_STALE
+    fn is_servable(&self, now: Duration) -> bool {
+        now.saturating_sub(self.expires) <= MAX_STALE
     }
 }
 
 struct Failure {
     err: String,
-    retry_at: Instant,
+    retry_at: Duration,
 }
 
 #[derive(Default)]
@@ -82,7 +83,7 @@ enum Plan {
 }
 
 impl Slot {
-    fn plan(&mut self, now: Instant) -> Plan {
+    fn plan(&mut self, now: Duration) -> Plan {
         if let Some(entry) = &self.entry {
             if entry.is_fresh(now) {
                 return Plan::Answer(Ok(entry.ips.clone()));
@@ -106,7 +107,7 @@ impl Slot {
     fn record(
         &mut self,
         result: Result<(Vec<IpAddr>, u64), String>,
-        now: Instant,
+        now: Duration,
     ) -> Result<Vec<IpAddr>, String> {
         match result {
             Ok((ips, ttl)) => {
@@ -201,7 +202,7 @@ impl Bootstrap {
             let _refreshing = refreshing;
             let result = this.lookup(&host, stack).await;
             let mut slots = this.slots.lock().unwrap();
-            slots.entry(key).or_default().record(result, Instant::now())
+            slots.entry(key).or_default().record(result, ttl_now())
         })
         .await
         .unwrap_or_else(|err| Err(format!("bootstrap refresh aborted: {err}")))
@@ -211,7 +212,7 @@ impl Bootstrap {
     /// The old addresses stay cached as a fallback if re-resolution fails.
     pub fn invalidate(&self, host: &str) {
         let host = host.to_ascii_lowercase();
-        let now = Instant::now();
+        let now = ttl_now();
         for ((name, _), slot) in self.slots.lock().unwrap().iter_mut() {
             if *name == host
                 && let Some(entry) = &mut slot.entry
@@ -233,7 +234,7 @@ impl Bootstrap {
 
     fn plan(&self, key: &Key) -> Plan {
         let mut slots = self.slots.lock().unwrap();
-        slots.entry(key.clone()).or_default().plan(Instant::now())
+        slots.entry(key.clone()).or_default().plan(ttl_now())
     }
 
     /// Queries bootstrap servers in order; under `IpStack::Both`, queries
@@ -403,7 +404,7 @@ mod tests {
                 .or_default()
                 .entry = Some(Entry {
                 ips: ips.to_vec(),
-                expires: Instant::now() + Duration::from_secs(300),
+                expires: ttl_now() + Duration::from_secs(300),
             });
         }
 
@@ -412,7 +413,7 @@ mod tests {
             let slot = slots.entry((host.to_ascii_lowercase(), stack)).or_default();
             slot.failure = Some(Failure {
                 err: "seeded failure".into(),
-                retry_at: Instant::now() + RETRY_AFTER_FAILURE,
+                retry_at: ttl_now() + RETRY_AFTER_FAILURE,
             });
         }
 
@@ -483,7 +484,7 @@ mod tests {
         (addr, queries)
     }
 
-    fn insert_cached(boot: &Bootstrap, ips: &[IpAddr], expires: Instant) {
+    fn insert_cached(boot: &Bootstrap, ips: &[IpAddr], expires: Duration) {
         boot.slots
             .lock()
             .unwrap()
@@ -518,7 +519,7 @@ mod tests {
     #[tokio::test]
     async fn lost_udp_falls_back_to_tcp_with_a_and_aaaa_in_parallel() {
         let boot = Arc::new(Bootstrap::with_servers(vec![udp_blackhole_server().await]));
-        let started = Instant::now();
+        let started = std::time::Instant::now();
         let ips = boot.resolve("dns.example", IpStack::Both).await.unwrap();
         assert_eq!(ips, [IpAddr::V4(V4), IpAddr::V6(V6)]);
         // Sequential A then AAAA would spend two full UDP timeouts.
@@ -533,13 +534,13 @@ mod tests {
     async fn invalidated_entry_survives_as_fallback_when_refresh_fails() {
         let boot = Arc::new(Bootstrap::with_servers(vec![dead_server().await]));
         let cached = [IpAddr::V4(V4)];
-        insert_cached(&boot, &cached, Instant::now() + Duration::from_secs(300));
+        insert_cached(&boot, &cached, ttl_now() + Duration::from_secs(300));
 
         boot.invalidate("DNS.example");
         let key = ("dns.example".to_string(), IpStack::V4);
         let expired = {
             let slots = boot.slots.lock().unwrap();
-            !slots[&key].entry.as_ref().unwrap().is_fresh(Instant::now())
+            !slots[&key].entry.as_ref().unwrap().is_fresh(ttl_now())
         };
         assert!(expired, "invalidate must expire the entry, not delete it");
         let ips = boot.resolve("dns.example", IpStack::V4).await.unwrap();
@@ -558,7 +559,7 @@ mod tests {
         assert!(first.is_err() && second.is_err());
         assert_eq!(queries.load(Ordering::Relaxed), 1);
 
-        let started = Instant::now();
+        let started = std::time::Instant::now();
         let err = boot.resolve("dns.example", IpStack::V4).await.unwrap_err();
         assert!(err.contains("bootstrap failed for dns.example"), "{err}");
         assert!(
@@ -574,12 +575,12 @@ mod tests {
         let (server, queries) = counting_blackhole_server().await;
         let boot = Arc::new(Bootstrap::with_servers(vec![server]));
         let cached = [IpAddr::V4(V4)];
-        insert_cached(&boot, &cached, Instant::now());
+        insert_cached(&boot, &cached, ttl_now());
 
         let (refreshing, waiting) = tokio::join!(boot.resolve("dns.example", IpStack::V4), async {
             // Let the first caller start its refresh.
             tokio::time::sleep(Duration::from_millis(50)).await;
-            let started = Instant::now();
+            let started = std::time::Instant::now();
             let ips = boot.resolve("dns.example", IpStack::V4).await;
             (ips, started.elapsed())
         });
@@ -594,7 +595,7 @@ mod tests {
         let (server, queries) = counting_blackhole_server().await;
         let boot = Arc::new(Bootstrap::with_servers(vec![server]));
         let cached = [IpAddr::V4(V4)];
-        insert_cached(&boot, &cached, Instant::now());
+        insert_cached(&boot, &cached, ttl_now());
 
         // Upstream timeouts can be far shorter than a failed lookup.
         let cancelled = tokio::time::timeout(
@@ -605,7 +606,7 @@ mod tests {
         assert!(cancelled.is_err());
         tokio::time::sleep(UDP_TIMEOUT + Duration::from_millis(300)).await;
 
-        let started = Instant::now();
+        let started = std::time::Instant::now();
         let ips = boot.resolve("dns.example", IpStack::V4).await.unwrap();
         assert_eq!(ips, cached);
         assert!(
@@ -648,7 +649,7 @@ mod tests {
         };
         // Every loopback on this port is denied, including IPv4-mapped IPv6.
         let ips = [self_ip, addr.ip(), "::ffff:127.0.0.1".parse().unwrap()];
-        insert_cached(bootstrap, &ips, Instant::now() + Duration::from_secs(60));
+        insert_cached(bootstrap, &ips, ttl_now() + Duration::from_secs(60));
         let mut query = Message::new(0, MessageType::Query, OpCode::Query);
         query.add_query(Query::query(
             Name::from_ascii("review.invalid.").unwrap(),
@@ -667,8 +668,27 @@ mod tests {
     }
 
     #[test]
+    fn bootstrap_refreshes_after_sleep_but_keeps_bounded_stale_fallback() {
+        let mut slot = Slot::default();
+        slot.record(Ok((vec![IpAddr::V4(V4)], 60)), Duration::ZERO)
+            .unwrap();
+        assert!(matches!(
+            slot.plan(Duration::from_secs(10)),
+            Plan::Answer(Ok(_))
+        ));
+        assert!(matches!(
+            slot.plan(Duration::from_secs(3610)),
+            Plan::Refresh { stale: Some(_), .. }
+        ));
+        assert!(matches!(
+            slot.plan(MAX_STALE + Duration::from_secs(61)),
+            Plan::Refresh { stale: None, .. }
+        ));
+    }
+
+    #[test]
     fn stale_entry_is_servable_for_one_day_after_expiry() {
-        let expires = Instant::now();
+        let expires = ttl_now();
         let entry = Entry {
             ips: vec![IpAddr::V4(V4)],
             expires,
@@ -679,7 +699,7 @@ mod tests {
     }
     #[test]
     fn cold_bootstrap_failure_retries_quickly_and_network_reset_clears_it() {
-        let now = Instant::now();
+        let now = ttl_now();
         let mut slot = Slot::default();
         assert!(slot.record(Err("offline".into()), now).is_err());
         assert!(matches!(
@@ -773,7 +793,7 @@ mod tests {
             .as_ref()
             .unwrap()
             .expires
-            .saturating_duration_since(Instant::now());
+            .saturating_sub(ttl_now());
         assert!(ttl > Duration::from_secs(PARTIAL_TTL_SECS));
     }
 
@@ -798,7 +818,7 @@ mod tests {
             .as_ref()
             .unwrap()
             .expires
-            .saturating_duration_since(Instant::now());
+            .saturating_sub(ttl_now());
         assert!(ttl <= Duration::from_secs(MIN_TTL_SECS), "{ttl:?}");
     }
 
@@ -818,7 +838,7 @@ mod tests {
             .as_ref()
             .unwrap()
             .expires
-            .saturating_duration_since(Instant::now());
+            .saturating_sub(ttl_now());
         assert!(ttl <= Duration::from_secs(PARTIAL_TTL_SECS));
     }
 }

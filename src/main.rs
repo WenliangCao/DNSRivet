@@ -14,6 +14,15 @@ mod service;
 mod upstream;
 mod wire;
 
+/// Darwin CLOCK_MONOTONIC advances during sleep, unlike the uptime clock
+/// used by std::time::Instant. Wall-clock corrections cannot rewind it.
+/// Keep ordinary network deadlines on Instant.
+fn ttl_now() -> std::time::Duration {
+    nix::time::clock_gettime(nix::time::ClockId::CLOCK_MONOTONIC)
+        .expect("CLOCK_MONOTONIC is available on supported macOS versions")
+        .into()
+}
+
 fn main() -> ExitCode {
     let cmd = match cli::parse() {
         Ok(cmd) => cmd,

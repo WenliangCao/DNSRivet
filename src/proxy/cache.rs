@@ -1,13 +1,14 @@
+use crate::ttl_now;
 use crate::wire::{self, QueryKey, QueryMeta};
 use lru::LruCache;
 use std::num::NonZeroUsize;
 use std::sync::Mutex;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 struct Entry {
     response: Box<[u8]>,
     /// TTLs in response and ttl are relative to this whole-second boundary.
-    aged_at: Instant,
+    aged_at: Duration,
     ttl: u32,
 }
 
@@ -31,6 +32,16 @@ impl Cache {
 
     /// Copy a hit into caller-owned storage; a miss leaves it unchanged.
     pub fn get_into(&self, meta: &QueryMeta, request_id: [u8; 2], response: &mut Vec<u8>) -> bool {
+        self.get_into_at(meta, request_id, response, ttl_now)
+    }
+
+    fn get_into_at(
+        &self,
+        meta: &QueryMeta,
+        request_id: [u8; 2],
+        response: &mut Vec<u8>,
+        now: impl FnOnce() -> Duration,
+    ) -> bool {
         let Some(entries) = &self.entries else {
             return false;
         };
@@ -38,7 +49,7 @@ impl Cache {
         let Some(entry) = entries.get_mut(&meta.key) else {
             return false;
         };
-        let elapsed = entry.aged_at.elapsed().as_secs();
+        let elapsed = now().saturating_sub(entry.aged_at).as_secs();
         if elapsed >= u64::from(entry.ttl) {
             entries.pop(&meta.key);
             return false;
@@ -87,7 +98,7 @@ impl Cache {
             meta.key.clone(),
             Entry {
                 response: stored,
-                aged_at: Instant::now(),
+                aged_at: ttl_now(),
                 ttl,
             },
         );
@@ -175,11 +186,37 @@ mod tests {
     }
 
     #[test]
+    fn sleep_advances_the_ttl_even_without_intermediate_queries() {
+        let meta = wire::parse_query_meta(&query(1)).unwrap();
+        let cache = Cache::new(true, 1);
+        cache.insert(&meta, &response(1, 60));
+        let inserted = cache
+            .entries
+            .as_ref()
+            .unwrap()
+            .lock()
+            .unwrap()
+            .peek(&meta.key)
+            .unwrap()
+            .aged_at;
+        let mut output = Vec::new();
+        let awake = inserted + Duration::from_secs(10);
+        assert!(cache.get_into_at(&meta, [0, 1], &mut output, || awake));
+        assert_eq!(wire::cache_ttl(&output, 1), Some(50));
+        assert!(cache.get_into_at(&meta, [0, 1], &mut output, || awake
+            + Duration::from_secs(5)));
+        assert_eq!(wire::cache_ttl(&output, 1), Some(45));
+        assert!(!cache.get_into_at(&meta, [0, 1], &mut output, || awake
+            + Duration::from_secs(3600)));
+        assert!(cache.get(&meta, [0, 2]).is_none());
+    }
+
+    #[test]
     fn repeated_aging_never_extends_the_original_expiry() {
         let meta = wire::parse_query_meta(&query(1)).unwrap();
         let cache = Cache::new(true, 1);
         cache.insert(&meta, &response(1, 2));
-        let initial = Instant::now() - Duration::from_millis(1500);
+        let initial = ttl_now() - Duration::from_millis(1500);
         cache
             .entries
             .as_ref()
@@ -234,7 +271,7 @@ mod tests {
         let mut entries = cache.entries.as_ref().unwrap().lock().unwrap();
         let entry = entries.get_mut(&meta.key).unwrap();
         entry.ttl = 1;
-        entry.aged_at = Instant::now() - Duration::from_secs(2);
+        entry.aged_at = ttl_now() - Duration::from_secs(2);
         drop(entries);
         assert!(cache.get(&meta, [0, 1]).is_none());
         assert!(cache.entries.as_ref().unwrap().lock().unwrap().is_empty());
@@ -326,7 +363,7 @@ mod tests {
                     .unwrap()
                     .get_mut(&meta.key)
                     .unwrap()
-                    .aged_at = Instant::now() - Duration::from_secs(1);
+                    .aged_at = ttl_now() - Duration::from_secs(1);
             }
             assert!(cache.get(&meta, [0, 3]).is_none());
         }
@@ -343,7 +380,7 @@ mod tests {
         cache.insert(&meta, &original);
 
         for (id, ttl) in [([0x12, 0x34], 100), ([0xab, 0xcd], 80)] {
-            let aged_at = Instant::now() - Duration::from_millis(20_500);
+            let aged_at = ttl_now() - Duration::from_millis(20_500);
             cache
                 .entries
                 .as_ref()
@@ -395,8 +432,8 @@ mod tests {
                         .unwrap()
                         .get_mut(&meta.key)
                         .unwrap()
-                        .aged_at = Instant::now() - Duration::from_secs(age);
-                    let start = Instant::now();
+                        .aged_at = ttl_now() - Duration::from_secs(age);
+                    let start = std::time::Instant::now();
                     for _ in 0..ITERATIONS {
                         black_box(
                             cache
