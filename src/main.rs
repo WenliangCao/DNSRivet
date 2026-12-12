@@ -80,6 +80,15 @@ fn service_result(result: Result<String, String>) -> ExitCode {
 
 fn run(config: Option<PathBuf>, verbose: bool, quick: cli::QuickArgs) -> ExitCode {
     let managed = std::env::var("DNSRIVET_SERVICE").is_ok_and(|value| value == "1");
+    if !managed
+        && nix::unistd::geteuid().is_root()
+        && config.as_deref() == Some(std::path::Path::new(service::CONFIG_PATH))
+        && let Some(warning) = service::legacy_daemon_warning()
+    {
+        // Old plists direct stderr to the daemon log. Warn even if the
+        // configuration or configured log file will not open.
+        eprintln!("warning: {warning}");
+    }
     let result = run_inner(config, verbose, quick, managed);
     if managed && result != ExitCode::SUCCESS && nix::unistd::geteuid().is_root() {
         match osdns::release_on_startup_failure() {

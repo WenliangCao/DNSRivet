@@ -88,6 +88,49 @@ pub fn bootout() -> Result<bool, String> {
     Ok(true)
 }
 
+// Re-kickstarting a pre-0.4.2 job does not add the launchd environment
+// marker. This check is diagnostic only; it must never enable DNS writes.
+pub fn migration_warning(daemon_pid: Option<u32>) -> Option<&'static str> {
+    let plist = std::fs::read_to_string(PLIST_PATH).ok()?;
+    migration_warning_for(&plist, daemon_pid, || {
+        let output = Command::new(LAUNCHCTL)
+            .args(["print", &format!("system/{LABEL}")])
+            .output()
+            .ok()?;
+        if !output.status.success() {
+            return None;
+        }
+        let status = String::from_utf8_lossy(&output.stdout);
+        job_pid(&status)
+    })
+}
+
+fn job_pid(status: &str) -> Option<u32> {
+    status
+        .lines()
+        .find_map(|line| line.trim().strip_prefix("pid = ")?.parse().ok())
+}
+
+fn migration_warning_for(
+    plist: &str,
+    daemon_pid: Option<u32>,
+    loaded_pid: impl FnOnce() -> Option<u32>,
+) -> Option<&'static str> {
+    if !plist.contains(LABEL) || plist.contains("<key>DNSRIVET_SERVICE</key>") {
+        return None;
+    }
+    // A foreground run can use the installed binary and config. Only warn
+    // inside the daemon if launchd confirms this process owns the job.
+    if let Some(pid) = daemon_pid
+        && loaded_pid() != Some(pid)
+    {
+        return None;
+    }
+    Some(
+        "legacy launchd plist: the DNS watchdog is disabled; run `sudo dnsrivet stop` then `sudo dnsrivet start` once to refresh the service",
+    )
+}
+
 pub fn restart() -> Result<(), String> {
     checked(
         Command::new(LAUNCHCTL)
@@ -213,6 +256,34 @@ mod tests {
         assert!(plist.contains("<key>KeepAlive</key>"));
         assert!(plist.contains("<key>RunAtLoad</key>"));
         assert!(plist.contains(LABEL));
+    }
+
+    #[test]
+    fn only_restart_and_the_legacy_job_itself_get_migration_instructions() {
+        let current = render_plist(
+            Path::new("/usr/bin/dnsrivet"),
+            Path::new("/tmp/config.toml"),
+        );
+        let old = current.replace("<key>DNSRIVET_SERVICE</key><string>1</string>", "");
+        let status = "system/io.github.wenliangcao.dnsrivet = {\n\tpid = 246\n}\n";
+        let restart =
+            migration_warning_for(&old, None, || panic!("restart already checked the job"))
+                .unwrap();
+        assert!(restart.contains("sudo dnsrivet stop") && restart.contains("sudo dnsrivet start"));
+        assert_eq!(
+            migration_warning_for(&old, Some(246), || job_pid(status)),
+            Some(restart)
+        );
+        assert_eq!(
+            migration_warning_for(&old, Some(123), || job_pid(status)),
+            None
+        );
+        assert_eq!(migration_warning_for(&old, Some(123), || None), None);
+        assert_eq!(migration_warning_for(&current, None, || panic!()), None);
+        assert_eq!(
+            migration_warning_for(&current, Some(246), || panic!()),
+            None
+        );
     }
 
     #[test]

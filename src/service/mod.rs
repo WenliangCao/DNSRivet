@@ -142,6 +142,10 @@ pub fn stop() -> Result<String, String> {
     })
 }
 
+pub fn legacy_daemon_warning() -> Option<&'static str> {
+    launchd::migration_warning(Some(std::process::id()))
+}
+
 pub fn restart(
     config_path: Option<PathBuf>,
     generated_config: Option<String>,
@@ -150,6 +154,9 @@ pub fn restart(
     let _lifecycle = FsLock::acquire(Path::new(LIFECYCLE_LOCK_PATH))?;
     if !launchd::is_loaded()? {
         return Err("service is not loaded; use `dnsrivet start`".into());
+    }
+    if let Some(warning) = launchd::migration_warning(None) {
+        eprintln!("warning: {warning}");
     }
     refresh_installed_binary()?;
     if config_path.is_some() || generated_config.is_some() {
