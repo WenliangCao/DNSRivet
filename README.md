@@ -447,9 +447,10 @@ fallback. DNSRivet checks for link changes every second and refreshes the
 snapshot every 15 seconds. This option requires a readable DNS snapshot at
 startup. If a refresh fails, known VPN suffixes return SERVFAIL. A suffix
 still advertised without a verifiable interface stays unavailable until the
-tunnel is verified or a valid snapshot withdraws that suffix.
-Pin always-private names with an explicit split rule to
-cover disconnected periods and discovery delays.
+tunnel is verified or a valid snapshot withdraws that suffix. If only a
+verified non-tunnel interface such as Wi-Fi still advertises the suffix,
+normal routing resumes. Pin always-private names with an explicit split
+rule to cover disconnected periods and discovery delays.
 
 Set `nat64_discovery = true` in `[service]` to route the exact standard
 `ipv4only.arpa` IN/AAAA discovery query to IPv6 DNS learned on the active
@@ -833,8 +834,8 @@ IP 目标冲突的名称时才报错。请改名或选用无歧义的 `upstream.
 失败不转公共上游。启用该选项后，启动时必须能读取 DNS 快照。每秒检查接口变化，
 每 15 秒刷新一次快照。刷新失败时，已知的 VPN 后缀返回 SERVFAIL。若后缀仍在通告
 但无法核实接口，继续暂停转发，直到验证通过或有效快照确认移除该后缀。
-始终需要保密的域名请设置显式分流，
-以覆盖断连及发现延迟。
+如果仅有已核实的 Wi-Fi 等非隧道接口仍在通告该后缀，则恢复正常路由。
+始终需要保密的域名请设置显式分流，以覆盖断连及发现延迟。
 
 在 `[service]` 中启用 `nat64_discovery = true` 后，IPv6-only 或 CLAT 网络中的
 标准 `ipv4only.arpa` IN/AAAA 探测会绑定当前链路，直查该接口学到的 IPv6 DNS，

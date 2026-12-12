@@ -76,11 +76,10 @@ fn parse(
                     "if_index" => {
                         if let Some((index, name)) = value.split_once(" (")
                             && let Some(name) = name.strip_suffix(')')
-                            && tunnel(name)
                             && let Ok(index) = index.parse::<NonZeroU32>()
                             && index_of(name) == Some(index.get())
                         {
-                            interface = Some(index);
+                            interface = Some((index, name));
                         }
                     }
                     key if key.starts_with("search domain[") && scoped => search.push(value),
@@ -92,7 +91,10 @@ fn parse(
                     _ => {}
                 }
             }
-            if mdns {
+            // Wi-Fi can advertise the same suffix after VPN disconnect.
+            // Skip only this verified non-tunnel block, leaving any other
+            // resolver for the suffix to establish or suspend the route.
+            if mdns || interface.is_some_and(|(_, name)| !tunnel(name)) {
                 continue;
             }
             // Only a scoped tunnel without a domain can use search suffixes.
@@ -100,7 +102,7 @@ fn parse(
                 search.clear();
                 search.push(domain);
             }
-            let (Some(index), Some(port)) = (interface, port) else {
+            let (Some((index, _)), Some(port)) = (interface, port) else {
                 // A still-advertised suffix with an unverifiable link is not
                 // a withdrawal. Never adopt a new suffix from this block.
                 for suffix in search {
@@ -184,6 +186,54 @@ mod tests {
         assert_eq!(restored[0].servers.len(), 1);
         let withdrawn = "DNS configuration\nresolver #1\n nameserver[0] : 192.0.2.1\n";
         assert!(parse(withdrawn, &[], &known, |_| None).unwrap().is_empty());
+    }
+
+    const WIFI: &str = "DNS configuration
+resolver #1
+ nameserver[0] : 192.0.2.1
+DNS configuration (for scoped queries)
+resolver #1
+ search domain[0] : CORP.test.
+ nameserver[0] : 192.0.2.1
+ if_index : 6 (en0)
+";
+
+    #[test]
+    fn verified_wifi_search_suffix_does_not_keep_a_withdrawn_vpn_route() {
+        let known = ["corp.test".to_owned()];
+        let wifi = |name: &str| (name == "en0").then_some(6);
+        let fresh = parse(WIFI, &[], &[], wifi).unwrap();
+        assert!(fresh.is_empty());
+        let refreshed = parse(WIFI, &[], &known, wifi).unwrap();
+        assert_eq!(refreshed, fresh);
+        let next: Vec<_> = refreshed.into_iter().map(|r| r.suffix).collect();
+        assert_eq!(parse(WIFI, &[], &next, wifi).unwrap(), fresh);
+    }
+
+    #[test]
+    fn wifi_cannot_clear_an_unverified_route_for_the_same_suffix() {
+        let known = ["corp.test".to_owned()];
+        let mixed = format!(
+            "{WIFI}resolver #2\n domain : corp.test\n nameserver[0] : 192.0.2.53\n if_index : 4 (utun2)\n"
+        );
+        for (snapshot, wifi_index) in [(WIFI, None), (WIFI, Some(7)), (mixed.as_str(), Some(6))] {
+            let routes = parse(snapshot, &[], &known, |name| {
+                if name == "en0" { wifi_index } else { None }
+            })
+            .unwrap();
+            assert_eq!(routes.len(), 1);
+            assert_eq!(routes[0].suffix, "corp.test");
+            assert!(routes[0].interface.is_none() && routes[0].servers.is_empty());
+        }
+        let active = parse(&mixed, &[], &known, |name| match name {
+            "en0" => Some(6),
+            "utun2" => Some(4),
+            _ => None,
+        })
+        .unwrap();
+        assert_eq!(active.len(), 1);
+        assert_eq!(active[0].interface, NonZeroU32::new(4));
+        assert_eq!(active[0].servers[0].to_string(), "192.0.2.53:53");
     }
 
     #[test]
