@@ -340,8 +340,10 @@ DNS only for the same location and service. Otherwise it reads the current
 service's manual DNS before trying DHCP. This read-only check excludes loopback
 and never rewrites the restore snapshot. Watchdog checks also refresh from
 non-loopback global resolvers when available. If no resolver is usable, a
-running instance keeps its last list; a managed restart retries discovery
-rather than defaulting to another network's saved list. A network change that keeps the same
+running instance keeps its last list. A managed restart falls back to the list
+saved at takeover only in the same network location, for example while a VPN
+owns the default route, and briefly retries discovery. In another location it
+starts without a system fallback until discovery succeeds. A network change that keeps the same
 source address, DHCPv6-only DNS, or VPN-scoped DNS may not be detected by the DHCP
 refresh; captive portal access is not guaranteed. Use `sudo dnsrivet stop` to
 restore the network's resolver when necessary.
@@ -657,8 +659,9 @@ DNS。中途失败会回滚已修改的服务。
 DNSRivet 还会尝试从非 loopback 全局 resolver 刷新运行时回退列表。另有每秒一次的
 轻量路由源地址检查。地址变化时，接管中的服务仅对同一网络位置、同一服务沿用备份中的
 手动 DNS；否则先读取当前服务的手动 DNS，再尝试 DHCP。只读探测会过滤回环地址，
-不改写恢复快照。无可用地址时，运行中的服务保留上次列表，托管服务重启则重试探测，
-不默认使用其他网络的旧列表。同源地址换网、仅 DHCPv6
+不改写恢复快照。无可用地址时，运行中的服务保留上次列表。托管服务重启时，仅在网络位置
+未变的情况下（例如 VPN 占用默认路由）使用接管时保存的列表，并短暂重试探测；网络位置
+已变则暂无系统回退，直到探测成功。同源地址换网、仅 DHCPv6
 或 VPN scoped DNS 不保证能刷新，强制门户也不保证可用；必要时执行
 `sudo dnsrivet stop` 恢复网络原解析器。
 

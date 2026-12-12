@@ -330,20 +330,31 @@ fn dns_may_depend_on_takeover(backup: &Backup, name: &str, servers: &[String]) -
             .any(|value| parse_dns_socket(value).is_ok_and(|address| address.ip().is_loopback()))
 }
 
+#[derive(Debug, Eq, PartialEq)]
+pub struct Fallback {
+    pub servers: Vec<SocketAddr>,
+    /// Saved at takeover because no live resolver could be read. It may be
+    /// out of date, so the caller should keep probing.
+    pub saved: bool,
+}
+
 /// Prefer current network DNS when restarting an active takeover. The
 /// original backup is for restoration, not necessarily today's network.
 pub fn fallback_servers(
     listeners: &[SocketAddr],
     managed: bool,
     route: Option<IpAddr>,
-) -> Result<Vec<SocketAddr>, String> {
+) -> Result<Fallback, String> {
     let denied: Vec<IpAddr> = listeners.iter().map(SocketAddr::ip).collect();
-    let candidates = if backup_exists() {
+    let live = |servers| Fallback {
+        servers: filter_fallback_servers(servers, &denied),
+        saved: false,
+    };
+    if backup_exists() {
         let backup = match read_backup() {
             Ok(backup) => backup,
             Err(_) if !nix::unistd::geteuid().is_root() => {
-                return effective_dns_servers()
-                    .map(|servers| filter_fallback_servers(servers, &denied));
+                return effective_dns_servers().map(live);
             }
             Err(err) => return Err(err),
         };
@@ -352,35 +363,63 @@ pub fn fallback_servers(
         }
         if managed && marker_exists() {
             if let Ok(servers) = effective_dns_servers() {
-                let current = filter_fallback_servers(servers, &denied);
-                if !current.is_empty() {
+                let current = live(servers);
+                if !current.servers.is_empty() {
                     return Ok(current);
                 }
             }
-            // The snapshot may belong to another location. Never turn its
-            // old global resolver list into the default on a failed probe.
-            let source = route.ok_or("no current default route")?;
-            return resolvers_for_source(source, &denied, Some(&backup));
+            let probed = route
+                .ok_or_else(|| "no current default route".to_string())
+                .and_then(|source| resolvers_for_source(source, &denied, Some(&backup)));
+            return probed_or_saved(&backup, probed, current_location, &denied);
         }
-        let mut candidates: Vec<SocketAddr> = backup
-            .fallback_servers
-            .iter()
-            .filter_map(|value| parse_dns_socket(value).ok())
-            .collect();
-        if candidates.is_empty() {
-            candidates.extend(
-                backup
-                    .services
-                    .iter()
-                    .flat_map(|service| &service.servers)
-                    .filter_map(|value| parse_dns_socket(value).ok()),
-            );
-        }
-        candidates
+        Ok(saved_fallback(&backup, &denied))
     } else {
-        effective_dns_servers()?
+        effective_dns_servers().map(live)
+    }
+}
+
+/// A tunnel that owns the default route has no DHCP lease to read. Within the
+/// takeover's own location its saved list is still the best last resort; in
+/// another location, or an unknown one, it would be the wrong network's DNS.
+fn probed_or_saved(
+    backup: &Backup,
+    probed: Result<Vec<SocketAddr>, String>,
+    location: impl FnOnce() -> Result<String, String>,
+    denied: &[IpAddr],
+) -> Result<Fallback, String> {
+    let err = match probed {
+        Ok(servers) => {
+            return Ok(Fallback {
+                servers,
+                saved: false,
+            });
+        }
+        Err(err) => err,
     };
-    Ok(filter_fallback_servers(candidates, &denied))
+    location()
+        .and_then(|current| verify_location(backup, &current))
+        .map_err(|reason| format!("{err}; saved DNS not used: {reason}"))?;
+    log::debug!("using DNS saved at takeover: {err}");
+    Ok(saved_fallback(backup, denied))
+}
+
+fn saved_fallback(backup: &Backup, denied: &[IpAddr]) -> Fallback {
+    let parse = |value: &String| parse_dns_socket(value).ok();
+    let mut servers: Vec<SocketAddr> = backup.fallback_servers.iter().filter_map(parse).collect();
+    if servers.is_empty() {
+        servers.extend(
+            backup
+                .services
+                .iter()
+                .flat_map(|service| &service.servers)
+                .filter_map(parse),
+        );
+    }
+    Fallback {
+        servers: filter_fallback_servers(servers, denied),
+        saved: true,
+    }
 }
 
 pub enum TickOutcome {
@@ -1178,6 +1217,42 @@ resolver #1
         assert_eq!(backup.fallback_servers, ["192.0.2.10"]);
         assert_eq!(backup.services[0].servers, ["192.0.2.53"]);
         assert!(backup.services[1].servers.is_empty());
+    }
+
+    #[test]
+    fn failed_probe_uses_saved_dns_only_in_the_takeover_location() {
+        let mut backup = restore_backup();
+        backup.location = Some("Home".into());
+        backup.fallback_servers = vec!["127.0.0.1".into(), "192.0.2.10".into()];
+        let original = toml::to_string(&backup).unwrap();
+        let home = || Ok("Home".to_string());
+        let live: SocketAddr = "192.0.2.20:53".parse().unwrap();
+        let fallback = |servers: &[&str], saved| Fallback {
+            servers: servers.iter().map(|s| s.parse().unwrap()).collect(),
+            saved,
+        };
+
+        assert_eq!(
+            probed_or_saved(&backup, Ok(vec![live]), || panic!("live DNS wins"), &[]).unwrap(),
+            fallback(&["192.0.2.20:53"], false)
+        );
+        let no_lease = || Err("no lease on utun4".to_string());
+        assert_eq!(
+            probed_or_saved(&backup, no_lease(), home, &[]).unwrap(),
+            fallback(&["192.0.2.10:53"], true)
+        );
+        for location in [Ok("Office".to_string()), Err("unreadable".to_string())] {
+            let err = probed_or_saved(&backup, no_lease(), || location, &[]).unwrap_err();
+            assert!(err.contains("no lease on utun4"), "{err}");
+        }
+        assert_eq!(toml::to_string(&backup).unwrap(), original);
+
+        // Without a global list, fall back to the saved per-service settings.
+        backup.fallback_servers.clear();
+        assert_eq!(
+            probed_or_saved(&backup, no_lease(), home, &[]).unwrap(),
+            fallback(&["192.0.2.53:53"], true)
+        );
     }
 
     #[test]

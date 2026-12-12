@@ -38,22 +38,23 @@ fn watchdog_address(managed: bool, listeners: &[SocketAddr]) -> Option<IpAddr> {
 pub async fn serve(config: Config, managed: bool) -> Result<(), String> {
     // Take one baseline for both startup lookup and subsequent change detection.
     let route = current_route_source();
-    let system_fallback = match crate::osdns::fallback_servers(&config.listeners, managed, route) {
-        Ok(servers) => {
-            if servers.is_empty() {
-                log::warn!("no usable system DNS fallback server was found");
-            } else {
-                log::info!("system DNS fallback ready: {servers:?}");
+    let (system_fallback, saved) =
+        match crate::osdns::fallback_servers(&config.listeners, managed, route) {
+            Ok(crate::osdns::Fallback { servers, saved }) => {
+                if servers.is_empty() {
+                    log::warn!("no usable system DNS fallback server was found");
+                } else {
+                    log::info!("system DNS fallback ready: {servers:?}");
+                }
+                (servers, saved)
             }
-            servers
-        }
-        Err(err) => {
-            log::warn!("system DNS fallback unavailable: {err}");
-            Vec::new()
-        }
-    };
+            Err(err) => {
+                log::warn!("system DNS fallback unavailable: {err}");
+                (Vec::new(), false)
+            }
+        };
     // If startup raced DHCP, retry even if the source stays unchanged.
-    let previous = if managed && system_fallback.is_empty() {
+    let previous = if managed && (saved || system_fallback.is_empty()) {
         None
     } else {
         route
