@@ -59,13 +59,13 @@ struct RawUpstream {
     kind: String,
     endpoint: String,
     bootstrap_ip: String,
-    /// None (omitted) = DEFAULT_TIMEOUT_MS; explicit 0 = no timeout at all.
+    /// None (omitted) = DEFAULT_TIMEOUT_MS; explicit 0 = no overall query deadline.
     timeout: Option<u64>,
     ip_stack: String,
 }
 
 /// Applied when an upstream omits `timeout`. An omitted field must never mean
-/// "wait forever": a black-holed first upstream would then hang every query
+/// "wait forever": a silent single-address legacy server could hang every query
 /// and exhaust the in-flight budget. Only an explicit `timeout = 0` opts into
 /// that behavior.
 const DEFAULT_TIMEOUT_MS: u64 = 5000;
@@ -162,7 +162,7 @@ pub struct Upstream {
     /// Pre-resolved address; filled from `bootstrap_ip` or an IP-literal host.
     pub bootstrap_ip: Option<IpAddr>,
     /// Milliseconds before this upstream is abandoned for the next one.
-    /// 0 = no timeout (explicit opt-in only; omitted fields become 5000).
+    /// 0 = no overall query deadline (explicit opt-in only; omitted fields become 5000).
     pub timeout_ms: u64,
     pub ip_stack: IpStack,
 }

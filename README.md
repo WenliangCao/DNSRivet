@@ -370,12 +370,15 @@ address instead of `0.0.0.0` or `::`; wildcard UDP listeners may reply from a
 different source address on machines with multiple interfaces. Configuration
 validation warns about non-loopback listeners.
 
-An explicit `timeout = 0` disables the timeout and is a dangerous advanced
-option: when the first upstream black-holes traffic (drops packets without
-refusing), that query never reaches later upstreams or the system fallback,
-and sustained load hangs queries one by one until the in-flight budget of 512
-is exhausted and further UDP queries are dropped. Use it only when the first
-upstream's reachability is fully trusted.
+An explicit `timeout = 0` removes the overall query deadline for that upstream
+and disables hedging with it. It **does not disable failover**: bootstrap DNS
+has its own timeouts, an encrypted connection attempt still has a five-second
+cap, and multi-address legacy DNS still gives each candidate a finite budget
+(five seconds divided by the remaining address count). Connection failures,
+transport errors and `SERVFAIL` can still move a query to the next upstream.
+A silent single-address legacy server or an established encrypted connection
+may leave requests waiting indefinitely and exhaust the 512 in-flight slots.
+Prefer the 5000 ms default.
 
 Failover is hedged: when an upstream has not answered within 300 ms, the next
 upstream is queried in parallel and the first valid non-SERVFAIL answer wins.
@@ -712,10 +715,12 @@ loopback 和自身监听地址会被过滤，避免形成递归自环。如果�
 前台模式若需向其他主机提供 DNS，应绑定具体接口地址，避免 `0.0.0.0` 或 `::`
 通配监听在多接口环境中用错误的源地址应答。配置校验会对非 loopback 监听发出警告。
 
-`timeout` 省略时默认 5000 毫秒。显式写 `timeout = 0` 表示完全禁用超时，属于
-危险的高级选项：第一上游黑洞（丢包不拒绝）时，该查询不会进入后续上游或系统
-回退，持续请求会逐个挂起并最终耗尽 512 项并发额度，导致后续 UDP 查询被丢弃。
-仅在完全信任首上游可达性时使用。
+`timeout` 默认 5000 毫秒。显式写 `timeout = 0` 只取消该上游每次查询的总截止时间，
+并关闭涉及它的对冲，**不会禁止故障转移**。引导解析仍有独立超时，加密连接单次
+建连最多等待 5 秒；传统 DNS 若解析出多个地址，每个候选仍有等待上限（5 秒除以
+剩余地址数）。建连失败、传输错误或 `SERVFAIL` 仍可能触发切换。单地址传统 DNS
+或已建立的加密连接如果一直不应答，查询可能无限挂起并耗尽 512 项并发额度。
+建议保留默认值。
 
 故障转移带对冲：某个上游 300 毫秒内未应答时，会并发查询下一个上游，取先到的
 合法且非 `SERVFAIL` 的应答。落败的 legacy 请求会取消；落败的加密对冲按

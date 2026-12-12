@@ -1670,6 +1670,17 @@ mod tests {
         assert_eq!(state.connect_failures, 0);
     }
 
+    #[test]
+    fn zero_query_timeout_still_bounds_dials_and_legacy_candidates() {
+        for remaining in [1, 2, 4] {
+            let start = Instant::now();
+            let deadline = dial_deadline(None, remaining);
+            let budget = Duration::from_secs(5) / remaining as u32;
+            assert!(deadline >= start + budget);
+            assert!(deadline <= Instant::now() + budget);
+        }
+    }
+
     #[tokio::test]
     async fn candidate_dial_leaves_time_for_the_next_address() {
         let deadline = Instant::now() + Duration::from_millis(100);
