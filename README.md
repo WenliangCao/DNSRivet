@@ -393,7 +393,9 @@ connections after 30 seconds. QUIC keep-alive and 0-RTT are not enabled.
 `[split_dns]` (and `--split-dns`) routes queries by longest label-boundary
 domain suffix match to `"system"` (the captured pre-takeover system DNS servers),
 a configured upstream name or `"upstream.N"`, or a direct `IP[:PORT]` (default
-port 53; self-listener addresses are rejected). Rules targeting a configured
+port 53; self-listener addresses are rejected). Names must be unique and cannot
+reuse another upstream's table key, `system` (case-insensitive), or an IP
+address with or without a port. Rules targeting a configured
 upstream share the main cache; `system` and direct `IP[:PORT]` rules bypass the
 shared cache and leave response TTLs untouched. When `system` has no usable
 fallback servers, it returns `SERVFAIL` without triggering normal fallback
@@ -727,7 +729,8 @@ loopback 和自身监听地址会被过滤，避免形成递归自环。如果�
 
 `[split_dns]`（及 `--split-dns`）按最长标签边界匹配域名后缀，可路由到 `system`
 （接管前捕获的系统 DNS）、已配置上游名称或 `upstream.N`，或直连 `IP[:PORT]`
-（默认 53 端口，拒绝自环/自身监听地址）。指向配置上游的规则共用主缓存；
+（默认 53 端口，拒绝自环/自身监听地址）。上游名称必须唯一，不得占用其他上游的表键、
+`system`（不区分大小写）或 IP 地址（含带端口的地址）。指向配置上游的规则共用主缓存；
 `system` 与直连 `IP[:PORT]` 规则绕过共享缓存且不改写应答 TTL。当 `system`
 没有可用回退服务器时直接返回 `SERVFAIL`（不触发常规回退告警）。注意：当按需
 分流工具断开连接时，`system` 返回的 `NXDOMAIN` 可能被 macOS `mDNSResponder`
