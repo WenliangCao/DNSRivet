@@ -418,11 +418,7 @@ fn parse_service(raw: RawService, warnings: &mut Vec<String>) -> Result<Service,
     }
     Ok(Service {
         log_level,
-        log_path: if raw.log_path.is_empty() {
-            None
-        } else {
-            Some(raw.log_path)
-        },
+        log_path: (!raw.log_path.is_empty()).then_some(raw.log_path),
         cache_enable,
         cache_size: raw.cache_size.max(1),
     })
@@ -453,7 +449,10 @@ fn parse_upstream(
         }
     };
 
-    let (scheme, rest) = split_scheme(&raw.endpoint);
+    let (scheme, rest) = match raw.endpoint.split_once("://") {
+        Some((scheme, rest)) => (Some(scheme), rest),
+        None => (None, raw.endpoint.as_str()),
+    };
     let inferred = match scheme {
         Some("https") => Some(Proto::Doh),
         Some("h3") => Some(Proto::Doh3),
@@ -463,43 +462,33 @@ fn parse_upstream(
         None => None,
     };
 
+    // https:// carries both DoH and DoH3. A bare IP defaults to legacy DNS.
     let proto = match (explicit, inferred) {
-        (Some(t), None) => t,
-        (None, Some(i)) => i,
-        (Some(t), Some(i)) => {
-            // https:// carries both doh and doh3; other mismatches are config errors.
-            let compatible = i == t || (i == Proto::Doh && t == Proto::Doh3);
-            if !compatible {
-                return Err(format!(
-                    "{ctx} endpoint scheme {}:// conflicts with type {:?}",
-                    scheme.unwrap(),
-                    raw.kind
-                ));
-            }
-            t
+        (Some(t), Some(i)) if i != t && !(i == Proto::Doh && t == Proto::Doh3) => {
+            return Err(format!(
+                "{ctx} endpoint scheme {}:// conflicts with type {:?}",
+                scheme.unwrap(),
+                raw.kind
+            ));
+        }
+        (Some(t), _) | (None, Some(t)) => t,
+        (None, None)
+            if split_host_port(rest, 53)
+                .is_some_and(|(host, _)| host.parse::<IpAddr>().is_ok()) =>
+        {
+            Proto::Legacy
         }
         (None, None) => {
-            if rest.parse::<IpAddr>().is_ok()
-                || split_host_port(rest, 53)
-                    .map(|(h, _)| h.parse::<IpAddr>().is_ok())
-                    .unwrap_or(false)
-            {
-                Proto::Legacy
-            } else {
-                return Err(format!(
-                    "{ctx} type is required for endpoint {:?}",
-                    raw.endpoint
-                ));
-            }
+            return Err(format!(
+                "{ctx} type is required for endpoint {:?}",
+                raw.endpoint
+            ));
         }
     };
 
     // Split host[:port] and, for DoH/DoH3, the URL path.
     let (hostport, path) = if matches!(proto, Proto::Doh | Proto::Doh3) {
-        let (hostport, path) = match rest.find('/') {
-            Some(idx) => (&rest[..idx], &rest[idx..]),
-            None => (rest, ""),
-        };
+        let (hostport, path) = rest.split_at(rest.find('/').unwrap_or(rest.len()));
         let path = if path.is_empty() || path == "/" {
             if scheme.is_none() {
                 warnings.push(format!(
@@ -531,10 +520,8 @@ fn parse_upstream(
 
     let ip_literal = host.parse::<IpAddr>().ok();
     if ip_literal.is_none() {
-        if host.ends_with('.') {
-            host.pop();
-        }
-        if !valid_dns_name(&host)
+        host = host.strip_suffix('.').unwrap_or(host);
+        if !valid_dns_name(host)
             || host
                 .rsplit('.')
                 .next()
@@ -550,8 +537,8 @@ fn parse_upstream(
         ));
     }
 
-    let mut bootstrap_ip = if raw.bootstrap_ip.is_empty() {
-        None
+    let bootstrap_ip = if raw.bootstrap_ip.is_empty() {
+        ip_literal
     } else {
         Some(
             raw.bootstrap_ip
@@ -559,10 +546,6 @@ fn parse_upstream(
                 .map_err(|_| format!("{ctx} invalid bootstrap_ip: {:?}", raw.bootstrap_ip))?,
         )
     };
-    // IP-literal hosts are already resolved.
-    if bootstrap_ip.is_none() {
-        bootstrap_ip = ip_literal;
-    }
 
     let ip_stack = match raw.ip_stack.to_ascii_lowercase().as_str() {
         "" | "both" => IpStack::Both,
@@ -578,7 +561,7 @@ fn parse_upstream(
             raw.name
         },
         proto,
-        host,
+        host: host.into(),
         port,
         path,
         bootstrap_ip,
@@ -599,33 +582,20 @@ fn valid_dns_name(name: &str) -> bool {
         })
 }
 
-fn split_scheme(endpoint: &str) -> (Option<&str>, &str) {
-    match endpoint.split_once("://") {
-        Some((scheme, rest)) => (Some(scheme), rest),
-        None => (None, endpoint),
-    }
-}
-
 /// `host`, `host:port`, `[v6]`, `[v6]:port`, bare `v6` (no port).
-fn split_host_port(s: &str, default_port: u16) -> Option<(String, u16)> {
-    if s.is_empty() {
-        return None;
-    }
+fn split_host_port(s: &str, default_port: u16) -> Option<(&str, u16)> {
     if let Some(rest) = s.strip_prefix('[') {
         let (host, tail) = rest.split_once(']')?;
         return match tail.strip_prefix(':') {
-            Some(port) => Some((host.to_string(), port.parse().ok()?)),
-            None if tail.is_empty() => Some((host.to_string(), default_port)),
+            Some(port) => Some((host, port.parse().ok()?)),
+            None if tail.is_empty() => Some((host, default_port)),
             None => None,
         };
     }
-    if s.matches(':').count() > 1 {
-        // Bare IPv6 literal without brackets.
-        return Some((s.to_string(), default_port));
-    }
     match s.split_once(':') {
-        Some((host, port)) => Some((host.to_string(), port.parse().ok()?)),
-        None => Some((s.to_string(), default_port)),
+        Some((host, port)) if !port.contains(':') => Some((host, port.parse().ok()?)),
+        _ if !s.is_empty() => Some((s, default_port)), // bare hostname or IPv6
+        _ => None,
     }
 }
 
@@ -637,15 +607,12 @@ mod tests {
     fn parses_ipv4_hostname_and_ipv6_endpoints() {
         assert_eq!(
             split_host_port("dns.example:853", 53),
-            Some(("dns.example".into(), 853))
+            Some(("dns.example", 853))
         );
-        assert_eq!(
-            split_host_port("[::1]:5354", 53),
-            Some(("::1".into(), 5354))
-        );
+        assert_eq!(split_host_port("[::1]:5354", 53), Some(("::1", 5354)));
         assert_eq!(
             split_host_port("2606:4700::1111", 53),
-            Some(("2606:4700::1111".into(), 53))
+            Some(("2606:4700::1111", 53))
         );
     }
 
