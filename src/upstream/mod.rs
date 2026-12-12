@@ -313,7 +313,7 @@ impl Manager {
                     entry.name,
                     entry.timeout_ms
                 );
-                // A `timeout = 0` upstream is waited on forever by contract:
+                // A `timeout = 0` upstream has no overall query deadline:
                 // it is never raced, and never started as a race either,
                 // since a detached attempt without a deadline would leak.
                 let racer = self.entries.get(next);
@@ -777,7 +777,7 @@ mod tests {
     ];
 
     /// Documented hazard, locked in as a regression test: with an explicit
-    /// `timeout = 0`, a black-holed first upstream hangs the query forever and
+    /// `timeout = 0`, a silent single-IP legacy server can hang the query and
     /// the healthy second upstream is never consulted.
     #[tokio::test]
     async fn zero_timeout_never_fails_over_past_a_blackhole() {

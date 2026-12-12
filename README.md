@@ -335,10 +335,15 @@ skipped with a warning, allowing other services to be repaired without inventing
 its original DNS settings.
 
 A lightweight route-source check runs once per second. After a source change,
-DNSRivet reads DHCP DNS from the selected interface with `ipconfig`, even while
-`scutil` exposes only the takeover resolver. Watchdog checks also refresh from
-non-loopback global resolvers when available. If neither source exposes usable
-servers, the previous list is retained. A network change that keeps the same
+DNSRivet checks the selected interface. During takeover it uses the saved manual
+DNS only for the same location and service. Otherwise it reads the current
+service's manual DNS before trying DHCP. This read-only check excludes loopback
+and never rewrites the restore snapshot. Watchdog checks also refresh from
+non-loopback global resolvers when available. If no resolver is usable, a
+running instance keeps its last list. A managed restart falls back to the list
+saved at takeover only in the same network location, for example while a VPN
+owns the default route, and briefly retries discovery. In another location it
+starts without a system fallback until discovery succeeds. A network change that keeps the same
 source address, DHCPv6-only DNS, or VPN-scoped DNS may not be detected by the DHCP
 refresh; captive portal access is not guaranteed. Use `sudo dnsrivet stop` to
 restore the network's resolver when necessary.
@@ -370,12 +375,15 @@ address instead of `0.0.0.0` or `::`; wildcard UDP listeners may reply from a
 different source address on machines with multiple interfaces. Configuration
 validation warns about non-loopback listeners.
 
-An explicit `timeout = 0` disables the timeout and is a dangerous advanced
-option: when the first upstream black-holes traffic (drops packets without
-refusing), that query never reaches later upstreams or the system fallback,
-and sustained load hangs queries one by one until the in-flight budget of 512
-is exhausted and further UDP queries are dropped. Use it only when the first
-upstream's reachability is fully trusted.
+An explicit `timeout = 0` removes the overall query deadline for that upstream
+and disables hedging with it. It **does not disable failover**: bootstrap DNS
+has its own timeouts, an encrypted connection attempt still has a five-second
+cap, and multi-address legacy DNS still gives each candidate a finite budget
+(five seconds divided by the remaining address count). Connection failures,
+transport errors and `SERVFAIL` can still move a query to the next upstream.
+A silent single-address legacy server or an established encrypted connection
+may leave requests waiting indefinitely and exhaust the 512 in-flight slots.
+Prefer the 5000 ms default.
 
 Failover is hedged: when an upstream has not answered within 300 ms, the next
 upstream is queried in parallel and the first valid non-SERVFAIL answer wins.
@@ -393,8 +401,16 @@ connections after 30 seconds. QUIC keep-alive and 0-RTT are not enabled.
 `[split_dns]` (and `--split-dns`) routes queries by longest label-boundary
 domain suffix match to `"system"` (the captured pre-takeover system DNS servers),
 a configured upstream name or `"upstream.N"`, or a direct `IP[:PORT]` (default
-port 53; self-listener addresses are rejected). Rules targeting a configured
-upstream share the main cache; `system` and direct `IP[:PORT]` rules bypass the
+port 53; self-listener addresses are rejected). **Upgrading:** duplicate
+display names, IP-like names and `System` are still allowed without split
+rules or when no rule uses the conflicting label. Older versions could silently
+pick one interpretation. Now only a rule referencing a duplicate name, a name
+shadowing another upstream's key, or a name colliding with `system`
+(case-insensitive) or an IP target fails validation. Rename the conflicting
+upstream or select an unambiguous `upstream.N`, then run `config check`
+with the new binary before restarting.
+
+Rules targeting a configured upstream share the main cache; `system` and direct `IP[:PORT]` rules bypass the
 shared cache and leave response TTLs untouched. When `system` has no usable
 fallback servers, it returns `SERVFAIL` without triggering normal fallback
 warnings. Note: when on-demand split-tunnel tools are disconnected, `NXDOMAIN`
@@ -641,8 +657,11 @@ DNS。中途失败会回滚已修改的服务。
 如果 macOS 报告了启动后新出现的启用网络服务，看门狗会先记录该服务原有的 DNS，
 再将它指向 DNSRivet；执行 `stop` 时会连同原有服务一起恢复。每次看门狗检查时，
 DNSRivet 还会尝试从非 loopback 全局 resolver 刷新运行时回退列表。另有每秒一次的
-轻量路由源地址检查；地址变化时，通过 `ipconfig` 读取对应接口的 DHCP DNS，因此
-接管仍完好时也能刷新。读取不到可用地址则保留旧列表。同源地址换网、仅 DHCPv6
+轻量路由源地址检查。地址变化时，接管中的服务仅对同一网络位置、同一服务沿用备份中的
+手动 DNS；否则先读取当前服务的手动 DNS，再尝试 DHCP。只读探测会过滤回环地址，
+不改写恢复快照。无可用地址时，运行中的服务保留上次列表。托管服务重启时，仅在网络位置
+未变的情况下（例如 VPN 占用默认路由）使用接管时保存的列表，并短暂重试探测；网络位置
+已变则暂无系统回退，直到探测成功。同源地址换网、仅 DHCPv6
 或 VPN scoped DNS 不保证能刷新，强制门户也不保证可用；必要时执行
 `sudo dnsrivet stop` 恢复网络原解析器。
 
@@ -710,10 +729,12 @@ loopback 和自身监听地址会被过滤，避免形成递归自环。如果�
 前台模式若需向其他主机提供 DNS，应绑定具体接口地址，避免 `0.0.0.0` 或 `::`
 通配监听在多接口环境中用错误的源地址应答。配置校验会对非 loopback 监听发出警告。
 
-`timeout` 省略时默认 5000 毫秒。显式写 `timeout = 0` 表示完全禁用超时，属于
-危险的高级选项：第一上游黑洞（丢包不拒绝）时，该查询不会进入后续上游或系统
-回退，持续请求会逐个挂起并最终耗尽 512 项并发额度，导致后续 UDP 查询被丢弃。
-仅在完全信任首上游可达性时使用。
+`timeout` 默认 5000 毫秒。显式写 `timeout = 0` 只取消该上游每次查询的总截止时间，
+并关闭涉及它的对冲，**不会禁止故障转移**。引导解析仍有独立超时，加密连接单次
+建连最多等待 5 秒；传统 DNS 若解析出多个地址，每个候选仍有等待上限（5 秒除以
+剩余地址数）。建连失败、传输错误或 `SERVFAIL` 仍可能触发切换。单地址传统 DNS
+或已建立的加密连接如果一直不应答，查询可能无限挂起并耗尽 512 项并发额度。
+建议保留默认值。
 
 故障转移带对冲：某个上游 300 毫秒内未应答时，会并发查询下一个上游，取先到的
 合法且非 `SERVFAIL` 的应答。落败的 legacy 请求会取消；落败的加密对冲按
@@ -727,7 +748,13 @@ loopback 和自身监听地址会被过滤，避免形成递归自环。如果�
 
 `[split_dns]`（及 `--split-dns`）按最长标签边界匹配域名后缀，可路由到 `system`
 （接管前捕获的系统 DNS）、已配置上游名称或 `upstream.N`，或直连 `IP[:PORT]`
-（默认 53 端口，拒绝自环/自身监听地址）。指向配置上游的规则共用主缓存；
+（默认 53 端口，拒绝自环/自身监听地址）。**升级注意：** 未配置分流，或规则没有引用
+冲突名称时，重名、IP 形式的名称及 `System` 仍可用。旧版可能静默选择其中一个目标；
+新版只在规则实际引用重名、遮蔽其他上游表键的名称，或与 `system`（不区分大小写）、
+IP 目标冲突的名称时才报错。请改名或选用无歧义的 `upstream.N`，重启前用新版程序
+运行 `config check`。
+
+指向配置上游的规则共用主缓存；
 `system` 与直连 `IP[:PORT]` 规则绕过共享缓存且不改写应答 TTL。当 `system`
 没有可用回退服务器时直接返回 `SERVFAIL`（不触发常规回退告警）。注意：当按需
 分流工具断开连接时，`system` 返回的 `NXDOMAIN` 可能被 macOS `mDNSResponder`

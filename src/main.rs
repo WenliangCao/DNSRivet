@@ -14,6 +14,15 @@ mod service;
 mod upstream;
 mod wire;
 
+/// Darwin CLOCK_MONOTONIC advances during sleep, unlike the uptime clock
+/// used by std::time::Instant. Wall-clock corrections cannot rewind it.
+/// Keep ordinary network deadlines on Instant.
+fn ttl_now() -> std::time::Duration {
+    nix::time::clock_gettime(nix::time::ClockId::CLOCK_MONOTONIC)
+        .expect("CLOCK_MONOTONIC is available on supported macOS versions")
+        .into()
+}
+
 fn main() -> ExitCode {
     let cmd = match cli::parse() {
         Ok(cmd) => cmd,
@@ -70,11 +79,18 @@ fn service_result(result: Result<String, String>) -> ExitCode {
 }
 
 fn run(config: Option<PathBuf>, verbose: bool, quick: cli::QuickArgs) -> ExitCode {
-    let result = run_inner(config, verbose, quick);
-    if result != ExitCode::SUCCESS
+    let managed = std::env::var("DNSRIVET_SERVICE").is_ok_and(|value| value == "1");
+    if !managed
         && nix::unistd::geteuid().is_root()
-        && std::env::var("DNSRIVET_SERVICE").is_ok_and(|value| value == "1")
+        && config.as_deref() == Some(std::path::Path::new(service::CONFIG_PATH))
+        && let Some(warning) = service::legacy_daemon_warning()
     {
+        // Old plists direct stderr to the daemon log. Warn even if the
+        // configuration or configured log file will not open.
+        eprintln!("warning: {warning}");
+    }
+    let result = run_inner(config, verbose, quick, managed);
+    if managed && result != ExitCode::SUCCESS && nix::unistd::geteuid().is_root() {
         match osdns::release_on_startup_failure() {
             Ok(true) => eprintln!("service startup failed; original system DNS restored"),
             Ok(false) => {}
@@ -86,7 +102,12 @@ fn run(config: Option<PathBuf>, verbose: bool, quick: cli::QuickArgs) -> ExitCod
     result
 }
 
-fn run_inner(config: Option<PathBuf>, verbose: bool, quick: cli::QuickArgs) -> ExitCode {
+fn run_inner(
+    config: Option<PathBuf>,
+    verbose: bool,
+    quick: cli::QuickArgs,
+    managed: bool,
+) -> ExitCode {
     let (loaded, source) = match quick_toml(&quick) {
         Ok(Some(text)) => match config::load_text(&text) {
             Ok(loaded) => (loaded, "command-line quick configuration".into()),
@@ -147,7 +168,7 @@ fn run_inner(config: Option<PathBuf>, verbose: bool, quick: cli::QuickArgs) -> E
         }
     };
 
-    match runtime.block_on(proxy::serve(loaded.config)) {
+    match runtime.block_on(proxy::serve(loaded.config, managed)) {
         Ok(()) => ExitCode::SUCCESS,
         Err(err) => {
             log::error!("{err}");

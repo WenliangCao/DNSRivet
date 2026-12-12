@@ -2,6 +2,7 @@
 set -eu
 
 project_root=$(CDPATH='' cd -- "$(dirname -- "$0")/.." && pwd)
+. "$project_root/scripts/release-helpers.sh"
 dist_dir="$project_root/dist"
 work_dir=$(mktemp -d "${TMPDIR:-/tmp}/dnsrivet-release.XXXXXX")
 trap 'rm -rf "$work_dir"' EXIT HUP INT TERM
@@ -23,6 +24,10 @@ if [ "$(uname -s)" != "Darwin" ]; then
 fi
 if ! command -v "$cargo" >/dev/null 2>&1; then
     echo "cargo not found: $cargo" >&2
+    exit 1
+fi
+if ! command -v python3 >/dev/null 2>&1; then
+    echo "python3 is required to read Cargo artifact metadata" >&2
     exit 1
 fi
 if [ ! -x "$rustup" ]; then
@@ -58,12 +63,20 @@ fi
 "$rustup" target add --toolchain stable aarch64-apple-darwin x86_64-apple-darwin
 
 cd "$project_root"
+case "$(uname -m)" in
+    arm64) native=aarch64-apple-darwin ;;
+    x86_64) native=x86_64-apple-darwin ;;
+    *) echo "unsupported release host architecture" >&2; exit 1 ;;
+esac
 "$cargo" +stable test --all-targets --all-features --locked
 for target in aarch64-apple-darwin x86_64-apple-darwin; do
-    "$cargo" +stable build --release --locked --target "$target"
-    # Work on copies: the build directory may be shared with other checkouts.
+    artifact=$(release_executable "$cargo" "$target" "$work_dir/$target.json")
     slice="$work_dir/dnsrivet-$target"
-    /bin/cp "$project_root/target/$target/release/dnsrivet" "$slice"
+    /bin/cp "$artifact" "$slice"
+    # Check before stripping invalidates the native linker's ad-hoc signature.
+    if [ "$target" = "$native" ]; then
+        verify_native_version "$slice" "$version"
+    fi
     /usr/bin/strip "$slice"
     /usr/bin/nm -U "$slice" > "$work_dir/symbols"
     symbols=$(/usr/bin/awk 'NF { n++ } END { print n+0 }' "$work_dir/symbols")
@@ -78,6 +91,7 @@ universal="$work_dir/dnsrivet"
     "$work_dir/dnsrivet-aarch64-apple-darwin" \
     "$work_dir/dnsrivet-x86_64-apple-darwin" \
     -output "$universal"
+verify_universal_architectures /usr/bin/lipo "$universal"
 /bin/chmod 0755 "$universal"
 /usr/bin/codesign --force \
     --identifier io.github.wenliangcao.dnsrivet \

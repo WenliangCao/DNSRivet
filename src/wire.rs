@@ -65,7 +65,7 @@ pub fn parse_query_meta(message: &[u8]) -> Option<QueryMeta> {
             qname,
             qtype,
             qclass,
-            do_bit: edns.do_bit,
+            do_bit: edns.control & 0x8000 != 0,
             edns: edns.present,
             dnssec_header_bits: message[3] & 0x30,
         },
@@ -75,7 +75,7 @@ pub fn parse_query_meta(message: &[u8]) -> Option<QueryMeta> {
 
 struct EdnsMeta {
     udp_size: usize,
-    do_bit: bool,
+    control: u32,
     present: bool,
     cacheable: bool,
 }
@@ -83,7 +83,7 @@ struct EdnsMeta {
 fn parse_edns(message: &[u8], mut offset: usize) -> Option<EdnsMeta> {
     let mut meta = EdnsMeta {
         udp_size: 512,
-        do_bit: false,
+        control: 0,
         present: false,
         cacheable: true,
     };
@@ -99,7 +99,7 @@ fn parse_edns(message: &[u8], mut offset: usize) -> Option<EdnsMeta> {
         }
         meta.present = true;
         meta.udp_size = usize::from(rr.class).clamp(512, 4096);
-        meta.do_bit = read_u32(message, rr.ttl_offset)? & 0x8000 != 0;
+        meta.control = read_u32(message, rr.ttl_offset)?;
         meta.cacheable &= rr.rdlen == 0 && message.get(rr.ttl_offset + 1).copied()? == 0;
     }
     (offset == message.len()).then_some(meta)
@@ -134,22 +134,17 @@ pub fn servfail_response(query: &[u8]) -> Vec<u8> {
 /// Extract the client's advertised UDP payload size even when the query must
 /// bypass the cache (for example because it carries EDNS COOKIE or padding).
 pub fn udp_payload_size(message: &[u8]) -> usize {
-    let Some(mut offset) = questions_end(message) else {
-        return 512;
-    };
-    let Some(answer_count) = read_u16(message, 6) else {
-        return 512;
-    };
-    let Some(authority_count) = read_u16(message, 8) else {
-        return 512;
-    };
-    for _ in 0..usize::from(answer_count) + usize::from(authority_count) {
-        let Some(rr) = parse_rr(message, offset) else {
-            return 512;
-        };
-        offset = rr.end;
+    message_edns(message).map_or(512, |edns| edns.udp_size)
+}
+
+fn message_edns(message: &[u8]) -> Option<EdnsMeta> {
+    let mut offset = questions_end(message)?;
+    let answers = usize::from(read_u16(message, 6)?);
+    let authorities = usize::from(read_u16(message, 8)?);
+    for _ in 0..answers + authorities {
+        offset = parse_rr(message, offset)?.end;
     }
-    parse_edns(message, offset).map_or(512, |edns| edns.udp_size)
+    parse_edns(message, offset)
 }
 
 /// Decrease every resource-record TTL by the number of whole seconds elapsed.
@@ -180,12 +175,24 @@ pub fn adjust_ttls(message: &mut [u8], elapsed_secs: u64) -> bool {
     offset == message.len()
 }
 
+pub struct CachePolicy {
+    pub ttl: u32,
+    // No heap allocation for a normal positive reply. Keep offsets only,
+    // so the caller can normalize the cached copy, never the first answer.
+    pub negative_soa_ttls: Vec<usize>,
+}
+
+#[cfg(test)]
+pub fn cache_ttl(message: &[u8], query_type: u16) -> Option<u32> {
+    cache_policy(message, query_type).map(|policy| policy.ttl)
+}
+
 /// Determine how long a successful response is safe to cache.
 ///
 /// Positive answers use the minimum answer TTL, capped at one day.
 /// NXDOMAIN/NODATA uses RFC 2308's min(SOA TTL, SOA.MINIMUM), capped at
 /// 600 seconds. A zero TTL is never cached, and short TTLs are not extended.
-pub fn cache_ttl(message: &[u8], query_type: u16) -> Option<u32> {
+pub fn cache_policy(message: &[u8], query_type: u16) -> Option<CachePolicy> {
     if message.len() < HEADER_LEN || message[2] & 0x80 == 0 || message[2] & 0x02 != 0 {
         return None;
     }
@@ -200,6 +207,7 @@ pub fn cache_ttl(message: &[u8], query_type: u16) -> Option<u32> {
     let mut offset = questions_end(message)?;
     let mut positive_min: Option<u32> = None;
     let mut soa_min: Option<u32> = None;
+    let mut soa_offsets = Vec::new();
     let mut has_requested_answer = false;
     let mut has_cname = false;
 
@@ -218,6 +226,7 @@ pub fn cache_ttl(message: &[u8], query_type: u16) -> Option<u32> {
         }
         if in_authority && rr.kind == TYPE_SOA {
             let minimum = soa_minimum(message, &rr)?;
+            soa_offsets.push(rr.ttl_offset);
             let negative = rr.ttl.min(minimum);
             soa_min = Some(soa_min.map_or(negative, |ttl| ttl.min(negative)));
         }
@@ -233,28 +242,55 @@ pub fn cache_ttl(message: &[u8], query_type: u16) -> Option<u32> {
         if has_cname {
             ttl = ttl.min(positive_min?);
         }
-        return (ttl > 0).then_some(ttl.min(600));
+        return (ttl > 0).then_some(CachePolicy {
+            ttl: ttl.min(600),
+            negative_soa_ttls: soa_offsets,
+        });
     }
 
     let ttl = positive_min?;
-    (ttl > 0).then_some(ttl.min(86_400))
+    (ttl > 0).then_some(CachePolicy {
+        ttl: ttl.min(86_400),
+        negative_soa_ttls: Vec::new(),
+    })
 }
 
-/// Truncate an oversized UDP response to its header and question section and
-/// set TC so a conforming client retries over TCP.
-pub fn truncate_to(message: &mut Vec<u8>, limit: usize) {
+/// Set TC and retain the question and a minimal negotiated OPT (RFC 6891 §7).
+/// A clipped upstream datagram may lack its OPT; never echo client options.
+pub fn truncate_to(message: &mut Vec<u8>, limit: usize, query: &[u8]) {
     if message.len() <= limit || message.len() < HEADER_LEN {
         return;
     }
+    let control = message_edns(query)
+        .filter(|client| client.present)
+        .map(|client| {
+            message_edns(message)
+                .filter(|server| server.present)
+                .map_or(client.control & 0x8000, |server| server.control)
+        });
+    let reserve = if control.is_some() && limit >= HEADER_LEN + 11 {
+        11
+    } else {
+        0
+    };
     message[2] |= 0x02;
     message[6..12].fill(0);
-
     match questions_end(message) {
-        Some(end) if end <= limit => message.truncate(end),
+        Some(end) if end <= limit - reserve => message.truncate(end),
         _ => {
             message[4..6].fill(0);
             message.truncate(HEADER_LEN);
         }
+    }
+    if let Some(control) = control
+        && reserve != 0
+    {
+        message[11] = 1;
+        // Root owner, OPT type, local 4096-byte receive capacity, extended
+        // response code/version and flags, empty options.
+        message.extend_from_slice(&[0, 0, TYPE_OPT as u8, 0x10, 0]);
+        message.extend_from_slice(&control.to_be_bytes());
+        message.extend_from_slice(&[0, 0]);
     }
 }
 
@@ -601,11 +637,33 @@ mod tests {
     }
 
     #[test]
+    fn truncated_opt_preserves_extended_rcode_and_flags_only_for_edns_clients() {
+        let mut original = positive_response(1, 120, true);
+        let control = original.len() - 6;
+        original[control] = 1;
+        let end = question(1, false).len();
+        for edns in [true, false] {
+            let client = question(1, edns);
+            let mut answer = original.clone();
+            truncate_to(&mut answer, end + 11, &client);
+            assert_ne!(answer[2] & 2, 0);
+            assert_eq!(answer[11], u8::from(edns));
+            assert_eq!(answer.len(), if edns { end + 11 } else { end });
+            if edns {
+                assert_eq!(message_edns(&answer).unwrap().control, 0x0100_8000);
+            }
+        }
+        let mut clipped = positive_response(1, 120, false);
+        truncate_to(&mut clipped, end + 11, &question(1, true));
+        assert_eq!(message_edns(&clipped).unwrap().control, 0x8000);
+    }
+
+    #[test]
     fn chooses_positive_ttl_and_truncates_at_question() {
         let mut response = positive_response(1, 120, false);
         assert_eq!(cache_ttl(&response, 1), Some(120));
         let question_end = questions_end(&response).unwrap();
-        truncate_to(&mut response, question_end);
+        truncate_to(&mut response, question_end, &question(1, false));
         assert_eq!(response.len(), question_end);
         assert_ne!(response[2] & 0x02, 0);
         assert_eq!(&response[6..12], &[0; 6]);

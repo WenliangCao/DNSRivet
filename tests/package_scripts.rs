@@ -213,6 +213,7 @@ fn shell_scripts_pass_posix_syntax_check() {
         "packaging/macos/scripts/preinstall",
         "packaging/macos/scripts/postinstall",
         "scripts/build-release.sh",
+        "scripts/release-helpers.sh",
         "scripts/notarize-release.sh",
     ] {
         let output = Command::new("/bin/sh")
@@ -226,4 +227,152 @@ fn shell_scripts_pass_posix_syntax_check() {
             String::from_utf8_lossy(&output.stderr)
         );
     }
+}
+
+#[test]
+fn homebrew_version_check_and_render_require_three_numeric_components() {
+    let dir = TempRoot::new("formula");
+    let script = Path::new(env!("CARGO_MANIFEST_DIR")).join("scripts/render-homebrew-formula.sh");
+    let output = dir.0.join("dnsrivet.rb");
+    for version in [
+        "",
+        ".",
+        "...",
+        ".1.2",
+        "1..2",
+        "1.2.",
+        "1",
+        "1.2",
+        "1.2.3.4",
+        "v1.2.3",
+        "1.2.3-rc1",
+        "1.2.3\n",
+        "0.4.3",
+        "12.34.56",
+    ] {
+        let valid = matches!(version, "0.4.3" | "12.34.56");
+        let check = Command::new(&script)
+            .args(["--check-version", version])
+            .output()
+            .unwrap();
+        let render = Command::new(&script)
+            .arg(version)
+            .arg("a".repeat(64))
+            .arg(&output)
+            .output()
+            .unwrap();
+        for result in [check, render] {
+            assert_eq!(result.status.success(), valid, "{version:?} {result:?}");
+        }
+        assert_eq!(output.exists(), valid);
+        if valid {
+            assert!(
+                std::fs::read_to_string(&output)
+                    .unwrap()
+                    .contains(&format!("v{version}"))
+            );
+            std::fs::remove_file(&output).unwrap();
+        }
+    }
+}
+
+fn release_helper(command: &str) -> Command {
+    let mut shell = Command::new("/bin/sh");
+    shell
+        .arg("-c")
+        .arg(format!(r#"set -eu; . "$1"; shift; {command} "$@""#))
+        .arg("release-test")
+        .arg(Path::new(env!("CARGO_MANIFEST_DIR")).join("scripts/release-helpers.sh"));
+    shell
+}
+
+#[test]
+fn release_version_check_invokes_the_actual_cli_and_rejects_mismatches() {
+    for (expected, success) in [(env!("CARGO_PKG_VERSION"), true), ("wrong-version", false)] {
+        let output = release_helper("verify_native_version")
+            .arg(env!("CARGO_BIN_EXE_dnsrivet"))
+            .arg(expected)
+            .output()
+            .unwrap();
+        assert_eq!(output.status.success(), success, "{output:?}");
+    }
+}
+
+#[test]
+fn release_checks_both_slices_with_one_architecture_per_call() {
+    let dir = TempRoot::new("lipo");
+    let lipo = dir.0.join("lipo");
+    std::fs::write(
+        &lipo,
+        r#"#!/bin/sh
+set -eu
+[ "$#" -eq 3 ] && [ "$1" = "test universal" ] && [ "$2" = "-verify_arch" ] || exit 2
+case "$3" in
+    arm64|x86_64) [ "$3" != "$MISSING_ARCH" ] ;;
+    *) exit 2 ;;
+esac
+"#,
+    )
+    .unwrap();
+    std::fs::set_permissions(&lipo, std::fs::Permissions::from_mode(0o755)).unwrap();
+    for missing in ["", "arm64", "x86_64"] {
+        let output = release_helper("verify_universal_architectures")
+            .arg(&lipo)
+            .arg("test universal")
+            .env("MISSING_ARCH", missing)
+            .output()
+            .unwrap();
+        assert_eq!(
+            output.status.success(),
+            missing.is_empty(),
+            "{missing:?} {output:?}"
+        );
+    }
+}
+
+#[test]
+fn release_selects_one_cargo_binary_and_propagates_build_failures() {
+    let dir = TempRoot::new("cargo");
+    let cargo = dir.0.join("fake cargo");
+    std::fs::write(
+        &cargo,
+        r#"#!/bin/sh
+set -eu
+case " $* " in
+    *" --target aarch64-apple-darwin --bin dnsrivet --message-format=json "*) ;;
+    *) exit 9 ;;
+esac
+printf '%s\n' "$MESSAGES"
+exit "$BUILD_STATUS"
+"#,
+    )
+    .unwrap();
+    std::fs::set_permissions(&cargo, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let ignored = r#"{"reason":"compiler-artifact","target":{"name":"other","kind":["bin"]},"executable":"/other"}
+{"reason":"compiler-artifact","target":{"name":"dnsrivet","kind":["lib"]},"executable":"/lib"}
+{"reason":"compiler-artifact","target":{"name":"dnsrivet","kind":["bin"]},"executable":null}
+{"reason":"build-finished","success":true}"#;
+    let binary = r#"{"reason":"compiler-artifact","target":{"name":"dnsrivet","kind":["bin"]},"executable":"/custom output/dnsrivet","fresh":true}"#;
+    let run = |messages: &str, code: &str| {
+        release_helper("release_executable")
+            .arg(&cargo)
+            .arg("aarch64-apple-darwin")
+            .arg(dir.0.join("messages.json"))
+            .env("MESSAGES", messages)
+            .env("BUILD_STATUS", code)
+            .output()
+            .unwrap()
+    };
+    let valid = run(&format!("{ignored}\n{binary}"), "0");
+    assert!(valid.status.success(), "{valid:?}");
+    assert_eq!(valid.stdout, b"/custom output/dnsrivet\n");
+    for messages in [ignored.to_string(), format!("{binary}\n{binary}")] {
+        let rejected = run(&messages, "0");
+        assert!(!rejected.status.success());
+        assert!(String::from_utf8_lossy(&rejected.stderr).contains("expected exactly one"));
+        assert!(rejected.stdout.is_empty());
+    }
+    let failure = run(binary, "17");
+    assert_eq!(failure.status.code(), Some(17));
+    assert!(failure.stdout.is_empty());
 }

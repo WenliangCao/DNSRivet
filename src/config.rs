@@ -59,13 +59,13 @@ struct RawUpstream {
     kind: String,
     endpoint: String,
     bootstrap_ip: String,
-    /// None (omitted) = DEFAULT_TIMEOUT_MS; explicit 0 = no timeout at all.
+    /// None (omitted) = DEFAULT_TIMEOUT_MS; explicit 0 = no overall query deadline.
     timeout: Option<u64>,
     ip_stack: String,
 }
 
 /// Applied when an upstream omits `timeout`. An omitted field must never mean
-/// "wait forever": a black-holed first upstream would then hang every query
+/// "wait forever": a silent single-address legacy server could hang every query
 /// and exhaust the in-flight budget. Only an explicit `timeout = 0` opts into
 /// that behavior.
 const DEFAULT_TIMEOUT_MS: u64 = 5000;
@@ -162,7 +162,7 @@ pub struct Upstream {
     /// Pre-resolved address; filled from `bootstrap_ip` or an IP-literal host.
     pub bootstrap_ip: Option<IpAddr>,
     /// Milliseconds before this upstream is abandoned for the next one.
-    /// 0 = no timeout (explicit opt-in only; omitted fields become 5000).
+    /// 0 = no overall query deadline (explicit opt-in only; omitted fields become 5000).
     pub timeout_ms: u64,
     pub ip_stack: IpStack,
 }
@@ -196,7 +196,11 @@ pub fn load_text(text: &str) -> Result<Loaded, String> {
         if !ip.to_canonical().is_loopback() {
             warnings.push(format!("[listener.{key}] {ip} exposes DNS to other hosts; bind a specific trusted interface address and restrict access"));
         }
-        listeners.push(SocketAddr::new(ip, listener.port));
+        let address = SocketAddr::new(ip, listener.port);
+        if listeners.contains(&address) {
+            return Err(format!("[listener.{key}] duplicate listener {address}"));
+        }
+        listeners.push(address);
     }
     if listeners.is_empty() {
         listeners.push("127.0.0.1:53".parse().unwrap());
@@ -205,11 +209,32 @@ pub fn load_text(text: &str) -> Result<Loaded, String> {
     let mut upstreams = Vec::new();
     let mut keys = Vec::new();
     for (key, upstream) in sorted_numeric(raw.upstream) {
-        upstreams.push(parse_upstream(&key, upstream, &mut warnings)?);
-        keys.push(key);
+        let parsed = parse_upstream(&key, upstream, &mut warnings)?;
+        if let Some(ip) = parsed.bootstrap_ip {
+            let address = SocketAddr::new(ip, parsed.port);
+            if crate::upstream::is_self_address(address, &listeners) {
+                return Err(format!(
+                    "[upstream.{key}] fixed address {address} points at a local listener"
+                ));
+            }
+        }
+        upstreams.push(parsed);
+        keys.push(format!("upstream.{key}"));
     }
     if upstreams.is_empty() {
         return Err("at least one [upstream.N] section is required".into());
+    }
+    // Names also serve as display labels. Only a rule that uses a name
+    // needs to resolve it unambiguously; a default alias equals its own key.
+    let mut targets: BTreeMap<&str, Vec<usize>> = BTreeMap::new();
+    if !raw.split_dns.is_empty() {
+        for (index, key) in keys.iter().enumerate() {
+            targets.entry(key).or_default().push(index);
+            let name = split_target_key(&upstreams[index].name);
+            if name != key {
+                targets.entry(name).or_default().push(index);
+            }
+        }
     }
     let mut split_dns = Vec::with_capacity(raw.split_dns.len());
     for (raw_suffix, raw_target) in raw.split_dns {
@@ -217,19 +242,30 @@ pub fn load_text(text: &str) -> Result<Loaded, String> {
         if !valid_dns_name(&suffix) {
             return Err(format!("[split_dns] invalid suffix {raw_suffix:?}"));
         }
-        let target = if raw_target.eq_ignore_ascii_case("system") {
+        let key = split_target_key(&raw_target);
+        let matches = targets.get(key).map(Vec::as_slice).unwrap_or_default();
+        let direct = split_host_port(&raw_target, 53)
+            .and_then(|(host, port)| Some(SocketAddr::new(host.parse().ok()?, port)));
+        if matches.len() > 1 || (!matches.is_empty() && (key == "system" || direct.is_some())) {
+            let entries = matches
+                .iter()
+                .map(|&i| format!("[{}]", keys[i]))
+                .collect::<Vec<_>>()
+                .join(", ");
+            let reason = if key == "system" || direct.is_some() {
+                " conflicts with a reserved system or IP target"
+            } else {
+                ""
+            };
+            return Err(format!(
+                "[split_dns] {raw_suffix:?}: ambiguous target {raw_target:?}: {entries}{reason}"
+            ));
+        }
+        let target = if key == "system" {
             SplitTarget::System
-        } else if let Some(index) = upstreams
-            .iter()
-            .position(|upstream| upstream.name == raw_target)
-            .or_else(|| {
-                keys.iter()
-                    .position(|key| raw_target.strip_prefix("upstream.") == Some(key.as_str()))
-            })
-        {
-            SplitTarget::Upstream(index)
-        } else if let Some(addr) = split_host_port(&raw_target, 53)
-            .and_then(|(host, port)| Some(SocketAddr::new(host.parse().ok()?, port)))
+        } else if let [index] = matches {
+            SplitTarget::Upstream(*index)
+        } else if let Some(addr) = direct
             .filter(|addr| addr.port() != 0 && !crate::upstream::is_self_address(*addr, &listeners))
         {
             SplitTarget::Direct(addr)
@@ -588,6 +624,14 @@ fn parse_upstream(
     })
 }
 
+fn split_target_key(name: &str) -> &str {
+    if name.eq_ignore_ascii_case("system") {
+        "system"
+    } else {
+        name
+    }
+}
+
 fn valid_dns_name(name: &str) -> bool {
     (1..=253).contains(&name.len())
         && name.split('.').all(|label| {
@@ -815,6 +859,35 @@ mod tests {
         let loaded = load_text(&query_eq).unwrap();
         assert_eq!(loaded.config.upstreams[0].proto, Proto::Doh);
         assert_eq!(loaded.config.upstreams[0].path, "/dns-query?a=1");
+    }
+
+    #[test]
+    fn split_dns_reports_only_ambiguity_used_by_a_rule() {
+        let config = |alias: &str, target: &str| {
+            format!(
+                "[upstream.0]\nname = {alias:?}\nendpoint = '192.0.2.1'\n\
+             [upstream.1]\nname = 'office'\nendpoint = '192.0.2.2'\n\
+             [split_dns]\n'corp.test' = {target:?}\n"
+            )
+        };
+        for alias in ["office", "upstream.1"] {
+            let error = load_text(&config(alias, alias)).unwrap_err();
+            assert!(
+                error.contains("[upstream.0]") && error.contains("[upstream.1]"),
+                "{error}"
+            );
+        }
+        for alias in ["System", "192.0.2.4", "[2001:db8::1]:5353", "2001:db8::1"] {
+            let error = load_text(&config(alias, &alias.to_ascii_lowercase())).unwrap_err();
+            assert!(
+                error.contains("[upstream.0]") && error.contains("reserved"),
+                "{error}"
+            );
+        }
+        for alias in ["upstream.0", "office", "upstream.1", "System", "1.1.1.1"] {
+            let loaded = load_text(&config(alias, "upstream.0")).unwrap();
+            assert_eq!(loaded.config.split_dns[0].target, SplitTarget::Upstream(0));
+        }
     }
 
     #[test]

@@ -80,7 +80,7 @@ pub(super) async fn query_udp_with_retry(
         {
             buf.truncate(n);
             if n > MAX_UDP_RESPONSE {
-                crate::wire::truncate_to(&mut buf, MAX_UDP_RESPONSE);
+                crate::wire::truncate_to(&mut buf, MAX_UDP_RESPONSE, query);
                 // A compressed question can refer into bytes truncation removes
                 // or rewrites. Keep the post-mutation guarantee at this boundary.
                 crate::wire::validate_response(query, &buf)

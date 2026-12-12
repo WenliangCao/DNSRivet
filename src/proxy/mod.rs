@@ -28,20 +28,36 @@ const WATCHDOG_SLOW_INTERVAL: Duration = Duration::from_secs(1800);
 const FLAP_WINDOW_TICKS: u32 = 3;
 const FLAP_STRIKES: u32 = 3;
 
-pub async fn serve(config: Config) -> Result<(), String> {
-    let system_fallback = match crate::osdns::fallback_servers(&config.listeners) {
-        Ok(servers) => {
-            if servers.is_empty() {
-                log::warn!("no usable system DNS fallback server was found");
-            } else {
-                log::info!("system DNS fallback ready: {servers:?}");
+fn watchdog_address(managed: bool, listeners: &[SocketAddr]) -> Option<IpAddr> {
+    if !managed {
+        return None;
+    }
+    crate::service::takeover_address(listeners).ok()
+}
+
+pub async fn serve(config: Config, managed: bool) -> Result<(), String> {
+    // Take one baseline for both startup lookup and subsequent change detection.
+    let route = current_route_source();
+    let (system_fallback, saved) =
+        match crate::osdns::fallback_servers(&config.listeners, managed, route) {
+            Ok(crate::osdns::Fallback { servers, saved }) => {
+                if servers.is_empty() {
+                    log::warn!("no usable system DNS fallback server was found");
+                } else {
+                    log::info!("system DNS fallback ready: {servers:?}");
+                }
+                (servers, saved)
             }
-            servers
-        }
-        Err(err) => {
-            log::warn!("system DNS fallback unavailable: {err}");
-            Vec::new()
-        }
+            Err(err) => {
+                log::warn!("system DNS fallback unavailable: {err}");
+                (Vec::new(), false)
+            }
+        };
+    // If startup raced DHCP, retry even if the source stays unchanged.
+    let previous = if managed && (saved || system_fallback.is_empty()) {
+        None
+    } else {
+        route
     };
     let manager = Arc::new(Manager::new(
         config.upstreams,
@@ -86,14 +102,16 @@ pub async fn serve(config: Config) -> Result<(), String> {
     // every tick, never once at startup: `start` boots this daemon before it
     // writes the backup, so a one-shot check would disable the watchdog
     // forever.
-    match crate::service::takeover_address(&config.listeners) {
-        Ok(takeover_ip) => {
-            tokio::spawn(watchdog_loop(takeover_ip, manager.clone()));
-        }
-        Err(_) => log::debug!("takeover watchdog not started: no loopback port-53 listener"),
+    if let Some(takeover_ip) = watchdog_address(managed, &config.listeners) {
+        tokio::spawn(watchdog_loop(takeover_ip, manager.clone()));
     }
 
-    tokio::spawn(fallback_refresh_loop(config.listeners, manager));
+    tokio::spawn(fallback_refresh_loop(
+        config.listeners,
+        manager,
+        previous,
+        managed,
+    ));
     wait_for_shutdown().await;
     log::info!("shutting down");
     Ok(())
@@ -109,8 +127,12 @@ fn current_route_source() -> Option<IpAddr> {
 }
 
 /// Route checks do not send packets; spawn ipconfig only after a source change.
-async fn fallback_refresh_loop(listeners: Vec<SocketAddr>, manager: Arc<Manager>) {
-    let mut previous = current_route_source();
+async fn fallback_refresh_loop(
+    listeners: Vec<SocketAddr>,
+    manager: Arc<Manager>,
+    mut previous: Option<IpAddr>,
+    managed: bool,
+) {
     let mut retries = 0u8;
     let mut interval = tokio::time::interval(Duration::from_secs(1));
     interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
@@ -122,7 +144,7 @@ async fn fallback_refresh_loop(listeners: Vec<SocketAddr>, manager: Arc<Manager>
         {
             let listeners = listeners.clone();
             match tokio::task::spawn_blocking(move || {
-                crate::osdns::dhcp_fallback(current, &listeners)
+                crate::osdns::route_fallback(current, &listeners, managed)
             })
             .await
             {
@@ -131,12 +153,12 @@ async fn fallback_refresh_loop(listeners: Vec<SocketAddr>, manager: Arc<Manager>
                     manager.set_system_fallback(servers);
                 }
                 Ok(Err(err)) if retries < 3 => {
-                    log::debug!("runtime DHCP DNS fallback not refreshed: {err}");
+                    log::debug!("runtime route DNS fallback not refreshed: {err}");
                     retries += 1;
                     continue;
                 }
-                Ok(Err(err)) => log::debug!("runtime DHCP DNS fallback not refreshed: {err}"),
-                Err(err) => log::warn!("runtime DHCP DNS refresh task failed: {err}"),
+                Ok(Err(err)) => log::debug!("runtime route DNS fallback not refreshed: {err}"),
+                Err(err) => log::warn!("runtime route DNS refresh task failed: {err}"),
             }
         }
         previous = source;
@@ -502,7 +524,7 @@ async fn resolve_query(
         let max_payload = meta
             .as_ref()
             .map_or_else(|| wire::udp_payload_size(query), |meta| meta.udp_size);
-        wire::truncate_to(&mut response, max_payload);
+        wire::truncate_to(&mut response, max_payload, query);
     }
     response
 }
@@ -530,6 +552,17 @@ async fn wait_for_shutdown() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_a_managed_service_can_start_the_takeover_watchdog() {
+        let listeners = ["127.0.0.2:53".parse().unwrap()];
+        assert_eq!(watchdog_address(false, &listeners), None);
+        assert_eq!(watchdog_address(true, &listeners), Some(listeners[0].ip()));
+        assert_eq!(
+            watchdog_address(true, &["127.0.0.2:5354".parse().unwrap()]),
+            None
+        );
+    }
     use crate::config::{IpStack, Proto, Upstream};
 
     async fn forward(
@@ -1200,6 +1233,51 @@ mod tests {
             }
             let _ = sock.send_to(&resp, peer).await;
         }
+    }
+
+    #[tokio::test]
+    async fn truncated_edns_cache_hits_keep_opt_and_tcp_retries_get_full_data() {
+        let server = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let config = crate::config::load_text(&format!(
+            "[upstream.0]\nendpoint = '{}'\ntimeout = 500\n",
+            server.local_addr().unwrap()
+        ))
+        .unwrap()
+        .config;
+        let manager = Manager::new(config.upstreams, &[], Vec::new()).unwrap();
+        let cache = Cache::new(true, 1);
+        let mut query = named_a_query(1, &[b"big", b"test"]);
+        let end = query.len();
+        query[11] = 1;
+        query.extend_from_slice(&[0, 0, 41, 2, 0, 0, 0, 0, 0, 0, 0]);
+        let task = tokio::spawn(async move {
+            let mut buf = [0; 512];
+            let (_, peer) = server.recv_from(&mut buf).await.unwrap();
+            let mut response = buf[..end].to_vec();
+            response[2] = 0x81;
+            response[3] = 0x80;
+            response[7] = 32;
+            for _ in 0..32 {
+                response
+                    .extend_from_slice(&[0xc0, 12, 0, 1, 0, 1, 0, 0, 0, 60, 0, 4, 192, 0, 2, 1]);
+            }
+            response.extend_from_slice(&[0, 0, 41, 16, 0, 0, 0, 0, 0, 0, 0]);
+            server.send_to(&response, peer).await.unwrap();
+        });
+        for id in [1, 2] {
+            query[1] = id;
+            let response = resolve_query(&manager, &cache, &[], &query, false).await;
+            assert_eq!(response[1], id);
+            assert_ne!(response[2] & 2, 0);
+            assert_eq!(&response[6..12], &[0, 0, 0, 0, 0, 1]);
+            assert_eq!(&response[end..], &[0, 0, 41, 16, 0, 0, 0, 0, 0, 0, 0]);
+            assert!(response.len() <= 512);
+        }
+        task.await.unwrap();
+        let full = resolve_query(&manager, &cache, &[], &query, true).await;
+        assert_eq!(full[2] & 2, 0);
+        assert_eq!(full[7], 32);
+        assert_eq!(full.len(), end + 32 * 16 + 11);
     }
 
     #[tokio::test]
