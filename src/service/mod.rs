@@ -16,7 +16,7 @@ pub const COMMAND_PATH: &str = "/usr/local/bin/dnsrivet";
 
 pub fn start(
     config_path: Option<PathBuf>,
-    generated_config: Option<String>,
+    generated_config: Option<(String, config::Loaded)>,
 ) -> Result<String, String> {
     require_root()?;
     let _lifecycle = FsLock::acquire(Path::new(LIFECYCLE_LOCK_PATH))?;
@@ -149,7 +149,7 @@ pub fn legacy_daemon_warning() -> Option<&'static str> {
 
 pub fn restart(
     config_path: Option<PathBuf>,
-    generated_config: Option<String>,
+    generated_config: Option<(String, config::Loaded)>,
 ) -> Result<String, String> {
     require_root()?;
     let _lifecycle = FsLock::acquire(Path::new(LIFECYCLE_LOCK_PATH))?;
@@ -159,12 +159,35 @@ pub fn restart(
     if let Some(warning) = launchd::migration_warning(None) {
         eprintln!("warning: {warning}");
     }
-    refresh_installed_binary()?;
     if config_path.is_some() || generated_config.is_some() {
-        let (replacement, _) = config_candidate(config_path, generated_config)?
-            .expect("replacement requested when a config source is present");
-        return restart_with_config(&replacement);
+        let destination = Path::new(CONFIG_PATH);
+        return restart_with_replacement(
+            config_candidate(config_path, generated_config),
+            || {
+                std::fs::read(destination)
+                    .map_err(|e| format!("read installed config {}: {e}", destination.display()))
+            },
+            osdns::takeover_state(),
+            refresh_installed_binary,
+            |bytes| write_config(destination, bytes),
+            || {
+                launchd::restart()?;
+                wait_for_dns(installed_probe_address()?, Duration::from_secs(15))
+            },
+            |verify_takeover| {
+                if verify_takeover
+                    && !wait_for_reassertion(
+                        installed_probe_address()?.ip(),
+                        Duration::from_secs(15),
+                    )
+                {
+                    return Err("DNS probe passed but system DNS takeover was not verified".into());
+                }
+                Ok(())
+            },
+        );
     }
+    refresh_installed_binary()?;
     launchd::restart()?;
     let addr = installed_probe_address()?;
     wait_for_dns(addr, Duration::from_secs(15))?;
@@ -355,7 +378,7 @@ fn start_config_transaction(
 
 fn config_candidate(
     explicit: Option<PathBuf>,
-    generated: Option<String>,
+    generated: Option<(String, config::Loaded)>,
 ) -> Result<Option<(Vec<u8>, config::Loaded)>, String> {
     match (explicit, generated) {
         (Some(_), Some(_)) => Err("config path and generated config cannot be combined".into()),
@@ -370,40 +393,50 @@ fn config_candidate(
             let loaded = config::load_text(text).map_err(|e| format!("{}: {e}", path.display()))?;
             Ok(Some((bytes, loaded)))
         }
-        (None, Some(text)) => {
-            let loaded = config::load_text(&text)?;
-            Ok(Some((text.into_bytes(), loaded)))
-        }
+        (None, Some((text, loaded))) => Ok(Some((text.into_bytes(), loaded))),
         (None, None) => Ok(None),
     }
 }
 
-fn restart_with_config(replacement: &[u8]) -> Result<String, String> {
-    let destination = Path::new(CONFIG_PATH);
-    let previous = std::fs::read(destination)
-        .map_err(|e| format!("read installed config {}: {e}", destination.display()))?;
-    let verify_takeover = match osdns::takeover_state() {
+fn prepare_config_restart(
+    candidate: Result<Option<(Vec<u8>, config::Loaded)>, String>,
+    read_previous: impl FnOnce() -> Result<Vec<u8>, String>,
+    takeover_state: osdns::TakeoverState,
+) -> Result<(Vec<u8>, Vec<u8>, bool), String> {
+    let (replacement, loaded) =
+        candidate?.expect("replacement requested when a config source is present");
+    takeover_address(&loaded.config.listeners)?;
+    let verify_takeover = match takeover_state {
         osdns::TakeoverState::Active => true,
         osdns::TakeoverState::NotTakenOver => false,
-        _ => return Err("takeover state is inconsistent; restore it with `dnsrivet stop` before replacing the configuration".into()),
+        osdns::TakeoverState::Indeterminate | osdns::TakeoverState::Corrupted => {
+            return Err(
+                "takeover state is inconsistent; restore it with `dnsrivet stop` before replacing the configuration"
+                    .into(),
+            );
+        }
     };
-    restart_config_transaction(
-        &previous,
-        replacement,
-        |bytes| write_config(destination, bytes),
-        || {
-            launchd::restart()?;
-            wait_for_dns(installed_probe_address()?, Duration::from_secs(15))
-        },
-        || {
-            if verify_takeover
-                && !wait_for_reassertion(installed_probe_address()?.ip(), Duration::from_secs(15))
-            {
-                return Err("DNS probe passed but system DNS takeover was not verified".into());
-            }
-            Ok(())
-        },
-    )
+    let previous = read_previous()?;
+    Ok((previous, replacement, verify_takeover))
+}
+
+/// Complete all read-only candidate, listener, takeover-state, and backup
+/// checks before modifying the installed binary or configuration.
+fn restart_with_replacement(
+    candidate: Result<Option<(Vec<u8>, config::Loaded)>, String>,
+    read_previous: impl FnOnce() -> Result<Vec<u8>, String>,
+    takeover_state: osdns::TakeoverState,
+    refresh_binary: impl FnOnce() -> Result<(), String>,
+    install: impl FnMut(&[u8]) -> Result<(), String>,
+    reload: impl FnMut() -> Result<(), String>,
+    mut verify: impl FnMut(bool) -> Result<(), String>,
+) -> Result<String, String> {
+    let (previous, replacement, verify_takeover) =
+        prepare_config_restart(candidate, read_previous, takeover_state)?;
+    refresh_binary()?;
+    restart_config_transaction(&previous, &replacement, install, reload, || {
+        verify(verify_takeover)
+    })
 }
 
 fn restart_config_transaction(
@@ -418,7 +451,11 @@ fn restart_config_transaction(
     match result {
         Ok(()) => Ok("configuration installed; service restarted and DNS checks passed".into()),
         Err(err) => {
-            install(previous)?;
+            if let Err(restore_err) = install(previous) {
+                return Err(format!(
+                    "new configuration failed: {err}; could not restore previous configuration: {restore_err}"
+                ));
+            }
             let rollback = reload().and_then(|()| verify());
             match rollback {
                 Ok(()) => Err(format!(
@@ -460,10 +497,18 @@ fn refresh_installed_binary() -> Result<(), String> {
     let current = std::env::current_exe()
         .and_then(std::fs::canonicalize)
         .map_err(|e| format!("resolve current executable: {e}"))?;
+    refresh_installed_binary_at(&current, Path::new(BINARY_PATH))
+}
+
+fn refresh_installed_binary_at(current: &Path, destination: &Path) -> Result<(), String> {
     let installed =
-        std::fs::canonicalize(BINARY_PATH).unwrap_or_else(|_| PathBuf::from(BINARY_PATH));
+        std::fs::canonicalize(destination).unwrap_or_else(|_| destination.to_path_buf());
     if current != installed {
-        install_binary(&current)?;
+        if let Some(parent) = destination.parent() {
+            std::fs::create_dir_all(parent)
+                .map_err(|e| format!("create support directory {}: {e}", parent.display()))?;
+        }
+        install_binary_at(current, destination)?;
     }
     Ok(())
 }
@@ -1003,6 +1048,258 @@ mod tests {
         remove_command_at(&command, &binary).unwrap();
         assert_eq!(std::fs::read(&command).unwrap(), b"unrelated");
         std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn restart_rejects_invalid_replacement_before_touching_binary_config_or_service() {
+        use std::cell::Cell;
+
+        let root = std::env::temp_dir().join(format!(
+            "dnsrivet-restart-preflight-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&root).unwrap();
+        let pkg_bin = root.join("cellar-dnsrivet");
+        let installed_bin = root.join("installed-dnsrivet");
+        let bad_toml = root.join("bad.toml");
+        let fg_toml = root.join("foreground.toml");
+        let good_toml = root.join("good.toml");
+        std::fs::write(&pkg_bin, b"new-binary").unwrap();
+        std::fs::write(&installed_bin, b"old-binary").unwrap();
+        std::fs::write(&bad_toml, b"[upstream.0]\nendpoint = [\n").unwrap();
+        std::fs::write(
+            &fg_toml,
+            b"[listener.0]\nip = '127.0.0.1'\nport = 5353\n[upstream.0]\nendpoint = 'https://dns.example/dns-query'\n",
+        )
+        .unwrap();
+        std::fs::write(
+            &good_toml,
+            b"[listener.0]\nip = '127.0.0.1'\nport = 53\n[upstream.0]\nendpoint = 'https://dns.example/dns-query'\n",
+        )
+        .unwrap();
+
+        let fg_quick = config::quick_toml(
+            &["127.0.0.1:5353".into()],
+            &["https://dns.example/dns-query".into()],
+            &[],
+            None,
+            None,
+            false,
+        )
+        .unwrap();
+
+        let cases = [
+            (
+                "missing file",
+                config_candidate(Some(root.join("missing.toml")), None),
+                Ok(b"old".to_vec()),
+                osdns::TakeoverState::Active,
+                "config file not found",
+            ),
+            (
+                "invalid toml file",
+                config_candidate(Some(bad_toml), None),
+                Ok(b"old".to_vec()),
+                osdns::TakeoverState::Active,
+                "TOML parse error",
+            ),
+            (
+                "foreground-only listener file",
+                config_candidate(Some(fg_toml), None),
+                Ok(b"old".to_vec()),
+                osdns::TakeoverState::Active,
+                "loopback listener on port 53",
+            ),
+            (
+                "foreground-only quick config",
+                config_candidate(None, Some(fg_quick)),
+                Ok(b"old".to_vec()),
+                osdns::TakeoverState::Active,
+                "loopback listener on port 53",
+            ),
+            (
+                "indeterminate takeover state",
+                config_candidate(Some(good_toml.clone()), None),
+                Ok(b"old".to_vec()),
+                osdns::TakeoverState::Indeterminate,
+                "takeover state is inconsistent",
+            ),
+            (
+                "corrupted takeover state",
+                config_candidate(Some(good_toml.clone()), None),
+                Ok(b"old".to_vec()),
+                osdns::TakeoverState::Corrupted,
+                "takeover state is inconsistent",
+            ),
+            (
+                "unreadable previous config",
+                config_candidate(Some(good_toml), None),
+                Err("read installed config: permission denied".into()),
+                osdns::TakeoverState::Active,
+                "permission denied",
+            ),
+        ];
+
+        for (label, candidate, previous, state, expected_err) in cases {
+            let refreshes = Cell::new(0usize);
+            let writes = Cell::new(0usize);
+            let reloads = Cell::new(0usize);
+            let verifies = Cell::new(0usize);
+            let err = restart_with_replacement(
+                candidate,
+                || previous,
+                state,
+                || {
+                    refreshes.set(refreshes.get() + 1);
+                    refresh_installed_binary_at(&pkg_bin, &installed_bin)
+                },
+                |_| {
+                    writes.set(writes.get() + 1);
+                    Ok(())
+                },
+                || {
+                    reloads.set(reloads.get() + 1);
+                    Ok(())
+                },
+                |_| {
+                    verifies.set(verifies.get() + 1);
+                    Ok(())
+                },
+            )
+            .unwrap_err();
+            assert!(
+                err.contains(expected_err),
+                "{label}: expected {expected_err:?} in {err:?}"
+            );
+            assert_eq!(refreshes.get(), 0, "{label}: binary refresh ran");
+            assert_eq!(writes.get(), 0, "{label}: config write ran");
+            assert_eq!(reloads.get(), 0, "{label}: reload ran");
+            assert_eq!(verifies.get(), 0, "{label}: verify ran");
+            assert_eq!(
+                std::fs::read(&installed_bin).unwrap(),
+                b"old-binary",
+                "{label}: installed binary modified"
+            );
+        }
+
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn restart_accepts_ipv4_and_ipv6_loopback_53_and_handles_binary_refresh_and_rollback() {
+        use std::cell::{Cell, RefCell};
+
+        let root = std::env::temp_dir().join(format!(
+            "dnsrivet-restart-valid-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&root).unwrap();
+        let pkg_bin = root.join("cellar-dnsrivet");
+        let installed_bin = root.join("installed-dnsrivet");
+        std::fs::write(&pkg_bin, b"v2-binary").unwrap();
+        std::fs::write(&installed_bin, b"v1-binary").unwrap();
+
+        for (listener, state, expected_verify, same_path) in [
+            ("127.0.0.1:53", osdns::TakeoverState::Active, true, true),
+            ("[::1]:53", osdns::TakeoverState::NotTakenOver, false, false),
+        ] {
+            let (text, loaded) = config::quick_toml(
+                &[listener.into()],
+                &["https://dns.example/dns-query".into()],
+                &[],
+                None,
+                None,
+                false,
+            )
+            .unwrap();
+            let source = if same_path { &installed_bin } else { &pkg_bin };
+            let installed_cfg = RefCell::new(Vec::new());
+            let verified_with = Cell::new(None);
+            let reloads = Cell::new(0usize);
+            restart_with_replacement(
+                config_candidate(None, Some((text.clone(), loaded))),
+                || Ok(b"old-config".to_vec()),
+                state,
+                || refresh_installed_binary_at(source, &installed_bin),
+                |bytes| {
+                    *installed_cfg.borrow_mut() = bytes.to_vec();
+                    Ok(())
+                },
+                || {
+                    reloads.set(reloads.get() + 1);
+                    Ok(())
+                },
+                |verify_takeover| {
+                    verified_with.set(Some(verify_takeover));
+                    Ok(())
+                },
+            )
+            .unwrap();
+            assert_eq!(*installed_cfg.borrow(), text.as_bytes());
+            assert_eq!(reloads.get(), 1);
+            assert_eq!(verified_with.get(), Some(expected_verify));
+            assert_eq!(
+                std::fs::read(&installed_bin).unwrap(),
+                if same_path {
+                    b"v1-binary".as_slice()
+                } else {
+                    b"v2-binary".as_slice()
+                }
+            );
+        }
+
+        // Rollback write failure must preserve both the original failure and the restore error.
+        let mut writes = 0usize;
+        let err = restart_config_transaction(
+            b"old",
+            b"new",
+            |_| {
+                writes += 1;
+                if writes == 1 {
+                    Ok(())
+                } else {
+                    Err("disk full".into())
+                }
+            },
+            || Err("DNS probe timed out".into()),
+            || Ok(()),
+        )
+        .unwrap_err();
+        assert!(err.contains("DNS probe timed out"));
+        assert!(err.contains("disk full"));
+
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn config_candidate_reuses_validated_quick_config_and_rejects_combined_sources() {
+        let (text, loaded) = config::quick_toml(
+            &["127.0.0.1:53".into()],
+            &["https://dns.example/dns-query".into()],
+            &[],
+            None,
+            None,
+            false,
+        )
+        .unwrap();
+        let expected_listeners = loaded.config.listeners.clone();
+        let (bytes, reused) = config_candidate(None, Some((text.clone(), loaded)))
+            .unwrap()
+            .unwrap();
+        assert_eq!(bytes, text.as_bytes());
+        assert_eq!(reused.config.listeners, expected_listeners);
+
+        let err =
+            config_candidate(Some(PathBuf::from("other.toml")), Some((text, reused))).unwrap_err();
+        assert!(err.contains("cannot be combined"));
     }
 
     #[test]

@@ -130,12 +130,10 @@ package="$dist_dir/DNSRivet-v${version}.pkg"
     "$package"
 
 /usr/sbin/pkgutil --check-signature "$package"
-(
-    cd "$dist_dir"
-    /usr/bin/shasum -a 256 "$(basename "$archive")" "$(basename "$package")" > SHA256SUMS
-)
 
-printf '\nRelease artifacts:\n'
-/bin/ls -lh "$archive" "$package" "$dist_dir/SHA256SUMS"
+# SHA256SUMS is written only after scripts/notarize-release.sh staples the PKG
+# and completes Gatekeeper verification, because stapling changes the PKG bytes.
+printf '\nSigned release candidates (not yet notarized):\n'
+/bin/ls -lh "$archive" "$package"
 printf '\nNext: DNSRIVET_NOTARY_PROFILE=<profile> scripts/notarize-release.sh %s %s\n' \
     "$package" "$archive"

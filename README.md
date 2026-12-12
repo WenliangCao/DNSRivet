@@ -461,10 +461,15 @@ It does not synthesize DNS64 answers.
 
 Set `split_negative_ttl = 5` under `[service]` to cap NXDOMAIN and NODATA SOA
 TTLs on split routes, including the first answer (0–600 seconds, opt-in).
-Positive answers are unchanged. Route or system resolver changes invalidate
-split entries only. With split routes and active managed takeover, DNSRivet also
-flushes the macOS DNS cache system-wide, coalescing changes within five seconds.
-Foreground mode never flushes the macOS cache.
+Positive answers are unchanged. Route and dynamic scoped-route changes invalidate
+affected split entries only; with split routes and active managed takeover,
+DNSRivet also flushes the macOS DNS cache system-wide, coalescing changes within
+five seconds. A same-route refresh of the system fallback resolver list keeps
+explicit upstream split entries cached and triggers a macOS cache flush only when
+a `system` split rule is configured; ordinary default-path fallback answers
+bypass DNSRivet's cache and are not flushed on a same-route refresh (macOS may
+retain them until their TTLs expire). Foreground mode never flushes the macOS
+cache.
 
 See [`example.config.toml`](example.config.toml) for the complete annotated
 example. DoH and DoH3 default to port 443; DoT and DoQ default to 853;
@@ -843,9 +848,12 @@ IP 目标冲突的名称时才报错。请改名或选用无歧义的 `upstream.
 返回错误。显式分流优先。无可用链路 DNS 时返回 SERVFAIL，不在本地合成 DNS64 答案。
 
 可在 `[service]` 中设置 `split_negative_ttl = 5`，限制分流 NXDOMAIN 与 NODATA
-应答中 SOA 的 TTL（含首次应答，0–600 秒），不改正向答案。路由或系统解析器变化时，
-只清除相关分流缓存。启用分流且托管接管生效时还会刷新整个 macOS DNS 缓存，五秒内
-的连续变化会合并处理。前台运行不会刷新系统缓存。
+应答中 SOA 的 TTL（含首次应答，0–600 秒），不改正向答案。路由或动态作用域路由变化时，
+只清除相关分流缓存；启用分流且托管接管生效时还会刷新整个 macOS DNS 缓存，五秒内
+的连续变化会合并处理。同一路由下仅刷新系统回退解析器列表时，显式命名上游的分流缓存
+会保留，仅当配置了 `system` 分流规则时才会刷新 macOS 缓存；默认路径回退到系统 DNS
+的应答本身不进 DNSRivet 缓存，同路由刷新也不会主动清空 macOS 对这类应答的缓存
+（会保留至其 TTL 过期）。前台运行不会刷新系统缓存。
 
 缓存仅处理标准单问题递归查询，并还原每个客户端的问题段大小写。应答超过 4096
 字节不缓存，`cache_size` 最大为 16384。带 EDNS option、非零 EDNS 版本、`RD=0`
