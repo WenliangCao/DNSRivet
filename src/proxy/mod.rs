@@ -38,11 +38,11 @@ fn watchdog_address(managed: bool, listeners: &[SocketAddr]) -> Option<IpAddr> {
     crate::service::takeover_address(listeners).ok()
 }
 
-pub(crate) fn scoped_routes(config: &Config) -> Vec<crate::osdns::ScopedRoute> {
+pub(crate) fn scoped_routes(config: &Config) -> Result<Vec<crate::osdns::ScopedRoute>, String> {
     network::discover(
         Route::current(),
         &config.listeners,
-        config.service.nat64_discovery,
+        network::Options::from(&config.service),
     )
 }
 
@@ -66,8 +66,9 @@ pub async fn serve(config: Config, managed: bool) -> Result<(), String> {
         };
     let retry = saved || system_fallback.is_empty();
     let mut manager = Manager::new(config.upstreams, &config.listeners, system_fallback)?;
-    if config.service.nat64_discovery {
-        let routes = network::discover(route, &config.listeners, config.service.nat64_discovery);
+    let options = network::Options::from(&config.service);
+    if options.nat64 || options.vpn {
+        let routes = network::discover(route, &config.listeners, options)?;
         manager.scoped = Some(tokio::sync::watch::Sender::new(routes));
     }
     let mut cache = Cache::new(config.service.cache_enable, config.service.cache_size);
@@ -111,7 +112,7 @@ pub async fn serve(config: Config, managed: bool) -> Result<(), String> {
         route,
         retry,
         managed,
-        config.service.nat64_discovery,
+        options,
     ));
     wait_for_shutdown().await;
     log::info!("shutting down");
@@ -260,14 +261,16 @@ struct Resolver {
 
 impl Resolver {
     fn update_scoped(&self, next: Vec<crate::osdns::ScopedRoute>) {
-        if let Some(active) = &self.manager.scoped
-            && *active.borrow() != next
-        {
-            let previous = active.send_replace(next);
-            self.cache.invalidate(&previous);
-            self.cache.invalidate(&active.borrow());
-            self.flush.notify_one();
+        let Some(active) = &self.manager.scoped else {
+            return;
+        };
+        if *active.borrow() == next {
+            return;
         }
+        let previous = active.send_replace(next);
+        self.cache.invalidate(&previous);
+        self.cache.invalidate(&active.borrow());
+        self.flush.notify_one();
     }
 
     fn update_system(&self, servers: Vec<SocketAddr>) {
@@ -489,11 +492,12 @@ fn lookup(
         .map(|i| rules[i].target)
         .or_else(|| {
             let routes = manager.scoped.as_ref()?.borrow();
-            if wire::is_nat64_discovery(query) && !routes.is_empty() {
-                Some(SplitTarget::Scoped(0))
-            } else {
-                None
+            let index = wire::match_domain_suffix(query, &routes)?;
+            if routes[index].suffix == crate::osdns::NAT64_NAME && !wire::is_nat64_discovery(query)
+            {
+                return None;
             }
+            Some(SplitTarget::Scoped(index))
         });
     let meta = match target {
         Some(SplitTarget::System | SplitTarget::Direct(_) | SplitTarget::Scoped(_)) => None,
@@ -549,7 +553,9 @@ impl Miss {
         let Some(mut answer) = answer else {
             return wire::servfail_response(query);
         };
-        if self.generation != cache.generation() && self.target.is_some() {
+        if self.generation != cache.generation()
+            && (self.target.is_some() || manager.scoped.is_some())
+        {
             return wire::servfail_response(query);
         }
         if self.target.is_some()
@@ -1300,6 +1306,63 @@ mod tests {
         assert_eq!(full[2] & 2, 0);
         assert_eq!(full[7], 32);
         assert_eq!(full.len(), end + 32 * 16 + 11);
+    }
+
+    #[tokio::test]
+    async fn vpn_discovery_replaces_cached_answers_and_never_uses_default_on_failure() {
+        let public = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
+        let vpn = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
+        let vpn_addr = vpn.local_addr().unwrap();
+        let public_addr = public.local_addr().unwrap();
+        let hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let task = tokio::spawn(counting_responder(public, 3, 60, hits.clone()));
+        let local = tokio::spawn(counting_responder(vpn, 0, 60, Arc::default()));
+        let config = crate::config::load_text(&format!(
+            "[service]\nvpn_split_dns=true\n[upstream.0]\nendpoint='{public_addr}'"
+        ))
+        .unwrap();
+        assert!(config.warnings.is_empty());
+        assert!(config.config.service.vpn_split_dns);
+        let mut manager = Manager::new(config.config.upstreams, &[], vec![public_addr]).unwrap();
+        manager.scoped = Some(tokio::sync::watch::Sender::new(Vec::new()));
+        let r = test_resolver(
+            Arc::new(manager),
+            Cache::new(true, 4),
+            Arc::new(Semaphore::new(1)),
+        );
+        let query = named_a_query(1, &[b"host", b"corp", b"test"]);
+        let ask = || resolve_query(&r.manager, &r.cache, &[], &query, false);
+        assert_eq!(ask().await[3] & 15, 3);
+        let mut vpn_route = crate::osdns::ScopedRoute {
+            suffix: "corp.test".into(),
+            interface: std::num::NonZeroU32::new(nix::net::if_::if_nametoindex("lo0").unwrap()),
+            servers: vec![vpn_addr],
+        };
+        r.update_scoped(vec![vpn_route.clone()]);
+        assert_eq!(ask().await[3] & 15, 0);
+        let manual = [SplitRule {
+            suffix: "test".into(),
+            target: SplitTarget::System,
+        }];
+        let forced = lookup(
+            &r.manager,
+            &r.cache,
+            &manual,
+            &query,
+            false,
+            &mut Vec::new(),
+        )
+        .unwrap();
+        assert_eq!(forced.target, Some(SplitTarget::System));
+        vpn_route.servers.clear();
+        r.update_scoped(vec![vpn_route]);
+        assert_eq!(ask().await[3] & 15, 2);
+        assert_eq!(hits.load(Ordering::Relaxed), 1);
+        r.update_scoped(vec![]);
+        assert_eq!(ask().await[3] & 15, 3);
+        assert_eq!(hits.load(Ordering::Relaxed), 2);
+        task.abort();
+        local.abort();
     }
 
     #[tokio::test]

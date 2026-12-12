@@ -11,6 +11,8 @@ cache_size = 4096 # Maximum 16384 entries; responses larger than 4096 bytes are 
 # split_negative_ttl = 5
 # Use current-link IPv6 DNS for NAT64 discovery on IPv6-only networks.
 # nat64_discovery = true
+# Follow domain-specific macOS VPN DNS. Manual split rules take priority.
+# vpn_split_dns = true
 
 [listener.0]
 ip = "127.0.0.1"

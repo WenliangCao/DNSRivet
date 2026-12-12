@@ -1,5 +1,8 @@
 //! Transactional macOS DNS configuration through `networksetup`.
 
+mod vpn;
+pub use vpn::{tunnel_indices, vpn_routes};
+
 use super::lock::FsLock;
 use crate::atomic_file;
 use nix::net::if_::if_nametoindex;

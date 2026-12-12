@@ -24,6 +24,7 @@ struct RawService {
     cache_size: usize,
     split_negative_ttl: Option<u32>,
     nat64_discovery: bool,
+    vpn_split_dns: bool,
 }
 
 impl Default for RawService {
@@ -35,6 +36,7 @@ impl Default for RawService {
             cache_size: 4096,
             split_negative_ttl: None,
             nat64_discovery: false,
+            vpn_split_dns: false,
         }
     }
 }
@@ -121,6 +123,7 @@ pub struct Service {
     pub cache_size: usize,
     pub split_negative_ttl: Option<u32>,
     pub nat64_discovery: bool,
+    pub vpn_split_dns: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -188,12 +191,15 @@ impl Config {
         }
         let rule = crate::wire::match_suffix(name.as_bytes(), &self.split_dns)
             .map(|index| &self.split_dns[index]);
-        let routes = if rule.is_none() && self.service.nat64_discovery {
-            crate::proxy::scoped_routes(self)
-        } else {
-            Vec::new()
-        };
-        let scoped = routes.iter().position(|route| route.suffix == name);
+        let routes =
+            if rule.is_none() && (self.service.nat64_discovery || self.service.vpn_split_dns) {
+                crate::proxy::scoped_routes(self)?
+            } else {
+                Vec::new()
+            };
+        let scoped = crate::wire::match_suffix(name.as_bytes(), &routes).filter(|&i| {
+            routes[i].suffix != crate::osdns::NAT64_NAME || name == crate::osdns::NAT64_NAME
+        });
         let matched = match (rule, scoped) {
             (Some(rule), _) => rule.suffix.as_str(),
             (_, Some(index)) => &routes[index].suffix,
@@ -212,7 +218,12 @@ impl Config {
                 } else {
                     format!("{:?}", route.servers)
                 };
-                (format!("NAT64 (AAAA only) {destination}"), "UDP/TCP".into())
+                let kind = if route.suffix == crate::osdns::NAT64_NAME {
+                    "NAT64 (AAAA only)"
+                } else {
+                    "VPN"
+                };
+                (format!("{kind} {destination}"), "UDP/TCP".into())
             }
             Some(SplitTarget::Upstream(index)) => (
                 self.upstream_keys[index].clone(),
@@ -487,6 +498,7 @@ fn scan_unknown(root: &toml::Table, warnings: &mut Vec<String>) {
                     | "cache_size"
                     | "split_negative_ttl"
                     | "nat64_discovery"
+                    | "vpn_split_dns"
             ) {
                 warnings.push(format!(
                     "[service] field {field:?} is not supported and was ignored"
@@ -567,6 +579,7 @@ fn parse_service(raw: RawService, warnings: &mut Vec<String>) -> Result<Service,
         cache_size: raw.cache_size.max(1),
         split_negative_ttl: raw.split_negative_ttl,
         nat64_discovery: raw.nat64_discovery,
+        vpn_split_dns: raw.vpn_split_dns,
     })
 }
 
@@ -720,7 +733,7 @@ fn split_target_key(name: &str) -> &str {
     }
 }
 
-fn valid_dns_name(name: &str) -> bool {
+pub(crate) fn valid_dns_name(name: &str) -> bool {
     (1..=253).contains(&name.len())
         && name.split('.').all(|label| {
             (1..=63).contains(&label.len())

@@ -32,14 +32,63 @@ impl Route {
     }
 }
 
-pub(super) fn discover(route: Route, listeners: &[SocketAddr], nat64: bool) -> Vec<ScopedRoute> {
-    let mut routes = pending_routes(route, nat64);
+#[derive(Clone, Copy, Debug)]
+pub(super) struct Options {
+    pub nat64: bool,
+    pub vpn: bool,
+}
+
+impl From<&crate::config::Service> for Options {
+    fn from(service: &crate::config::Service) -> Self {
+        Self {
+            nat64: service.nat64_discovery,
+            vpn: service.vpn_split_dns,
+        }
+    }
+}
+
+fn sort_routes(routes: &mut [ScopedRoute]) {
+    routes.sort_by(|a, b| crate::wire::suffix_order(a.suffix.as_bytes(), b.suffix.as_bytes()));
+}
+
+pub(super) fn discover(
+    route: Route,
+    listeners: &[SocketAddr],
+    options: Options,
+) -> Result<Vec<ScopedRoute>, String> {
+    let mut routes = pending_routes(route, options.nat64);
     if let Some(discovery) = routes.first_mut()
         && let Some(source) = route.v6
     {
         *discovery = crate::osdns::nat64_route(source, listeners);
     }
-    routes
+    if options.vpn {
+        routes.extend(crate::osdns::vpn_routes(listeners)?);
+        sort_routes(&mut routes);
+    }
+    Ok(routes)
+}
+
+/// Continue matching previously private suffixes during rediscovery, but
+/// never send to an address from the old tunnel.
+fn suspend(resolver: &Resolver, route: Route, options: Options) {
+    let Some(active) = &resolver.manager.scoped else {
+        return;
+    };
+    let mut next = pending_routes(route, options.nat64);
+    for known in active
+        .borrow()
+        .iter()
+        .filter(|r| r.suffix != crate::osdns::NAT64_NAME)
+    {
+        next.push(ScopedRoute {
+            suffix: known.suffix.clone(),
+            interface: None,
+            servers: Vec::new(),
+        });
+    }
+    sort_routes(&mut next);
+    resolver.update_scoped(next);
 }
 
 fn pending_routes(route: Route, nat64: bool) -> Vec<ScopedRoute> {
@@ -93,7 +142,7 @@ pub(super) async fn refresh_loop(
     route: Route,
     retry: bool,
     managed: bool,
-    nat64: bool,
+    options: Options,
 ) {
     // A restart with saved servers in the same location is not a transition.
     let mut discovery = Discovery {
@@ -107,6 +156,8 @@ pub(super) async fn refresh_loop(
     let mut generation = 0;
     let mut scoped = JoinSet::new();
     let mut scoped_generation = 0;
+    let mut links = options.vpn.then(crate::osdns::tunnel_indices);
+    let mut link_generation = 0;
     // Recheck local DNS independently of default route changes.
     const SCOPED_REFRESH: Duration = Duration::from_secs(15);
     let mut next_scan = crate::ttl_now() + SCOPED_REFRESH;
@@ -122,24 +173,36 @@ pub(super) async fn refresh_loop(
             result = probes.join_next(), if !probes.is_empty() => result,
         };
         let route = Route::current();
-        if discovery.observe(route) {
+        let moved = discovery.observe(route);
+        if moved {
             resolver.manager.set_system_fallback(Vec::new());
             resolver.invalidate_split();
-            resolver.update_scoped(pending_routes(route, nat64));
-            next_scan = Duration::ZERO;
             log::info!("route changed; previous system DNS retired");
         }
+        let current_links = options.vpn.then(crate::osdns::tunnel_indices);
         let now = crate::ttl_now();
-        if let Some(Ok(routes)) = scan
-            && scoped_generation == discovery.generation
-        {
-            resolver.update_scoped(routes);
+        if moved || links != current_links {
+            links = current_links;
+            link_generation += 1;
+            suspend(&resolver, route, options);
+            next_scan = Duration::ZERO;
         }
-        if nat64 && scoped.is_empty() && now >= next_scan {
+        if let Some(scan) = scan
+            && scoped_generation == link_generation
+        {
+            match scan {
+                Ok(Ok(routes)) => resolver.update_scoped(routes),
+                failure => {
+                    log::warn!("scoped DNS discovery failed: {failure:?}");
+                    suspend(&resolver, route, options);
+                }
+            }
+        }
+        if (options.vpn || options.nat64) && scoped.is_empty() && now >= next_scan {
             next_scan = now + SCOPED_REFRESH;
-            scoped_generation = discovery.generation;
+            scoped_generation = link_generation;
             let listeners = listeners.clone();
-            scoped.spawn_blocking(move || discover(route, &listeners, nat64));
+            scoped.spawn_blocking(move || discover(route, &listeners, options));
         }
         if let Some(result) = result
             && generation == discovery.generation

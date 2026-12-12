@@ -8,7 +8,7 @@ pub use macos::{
     BACKUP_PATH, Fallback, NAT64_NAME, ScopedRoute, TakeoverState, TickOutcome, backup_exists,
     current_loopback_dns, fallback_servers, flush_caches, nat64_route, release,
     release_on_startup_failure, route_fallback, take_over, takeover_intact, takeover_state,
-    watchdog_stamp, watchdog_tick,
+    tunnel_indices, vpn_routes, watchdog_stamp, watchdog_tick,
 };
 
 #[cfg(not(target_os = "macos"))]
