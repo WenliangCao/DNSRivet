@@ -298,12 +298,10 @@ pub fn validate_response(query: &[u8], response: &[u8]) -> Result<(), Validation
     if (query[2] ^ response[2]) & 0x78 != 0 {
         return Err(ValidationError::OpcodeMismatch);
     }
-    let qd_query = read_u16(query, 4).ok_or(ValidationError::TooShort)?;
-    let qd_response = read_u16(response, 4).ok_or(ValidationError::TooShort)?;
-    if qd_response != qd_query {
+    if response[4..6] != query[4..6] {
         return Err(ValidationError::QdCountMismatch);
     }
-    if qd_query != 1 {
+    if query[4..6] != [0, 1] {
         return Ok(());
     }
     match questions_match(query, response) {
@@ -375,8 +373,8 @@ pub fn match_domain_suffix(query: &[u8], suffixes: &[impl AsRef<str>]) -> Option
     if embedded_dot || len == 0 {
         return None;
     }
-    let mut candidate = &mut name[..len - 1];
-    candidate.make_ascii_lowercase();
+    name[..len - 1].make_ascii_lowercase();
+    let mut candidate = &name[..len - 1];
     loop {
         match suffixes.binary_search_by(|rule| suffix_order(rule.as_ref().as_bytes(), candidate)) {
             Ok(index) => return Some(index),
@@ -384,7 +382,7 @@ pub fn match_domain_suffix(query: &[u8], suffixes: &[impl AsRef<str>]) -> Option
             Err(_) => {}
         }
         let dot = candidate.iter().position(|&b| b == b'.')?;
-        candidate = &mut candidate[dot + 1..];
+        candidate = &candidate[dot + 1..];
     }
 }
 
@@ -513,19 +511,11 @@ fn walk_name(message: &[u8], start: usize, mut visit: impl FnMut(&[u8])) -> Opti
 }
 
 fn read_u16(message: &[u8], offset: usize) -> Option<u16> {
-    Some(u16::from_be_bytes([
-        *message.get(offset)?,
-        *message.get(offset + 1)?,
-    ]))
+    Some(u16::from_be_bytes(*message.get(offset..)?.first_chunk()?))
 }
 
 fn read_u32(message: &[u8], offset: usize) -> Option<u32> {
-    Some(u32::from_be_bytes([
-        *message.get(offset)?,
-        *message.get(offset + 1)?,
-        *message.get(offset + 2)?,
-        *message.get(offset + 3)?,
-    ]))
+    Some(u32::from_be_bytes(*message.get(offset..)?.first_chunk()?))
 }
 
 #[cfg(test)]

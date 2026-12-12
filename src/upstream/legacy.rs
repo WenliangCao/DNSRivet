@@ -22,15 +22,13 @@ pub fn is_truncated(response: &[u8]) -> bool {
     response.len() >= 12 && response[2] & 0x02 != 0
 }
 
-fn randomized_query(query: &[u8]) -> Result<Vec<u8>, String> {
+fn randomize_id(query: &mut [u8]) -> Result<(), String> {
     if query.len() < 12 {
         return Err("query shorter than DNS header".into());
     }
-    let mut outbound = query.to_vec();
     SystemRandom::new()
-        .fill(&mut outbound[..2])
-        .map_err(|_| "DNS ID randomization failed")?;
-    Ok(outbound)
+        .fill(&mut query[..2])
+        .map_err(|_| "DNS ID randomization failed".into())
 }
 
 pub async fn query_udp(addr: SocketAddr, query: &[u8]) -> Result<Vec<u8>, String> {
@@ -43,17 +41,15 @@ pub(super) async fn query_udp_with_retry(
     query: &[u8],
     retry_udp: bool,
 ) -> Result<Vec<u8>, String> {
-    let bind = SocketAddr::new(
-        if addr.is_ipv4() {
-            std::net::IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED)
-        } else {
-            std::net::IpAddr::V6(std::net::Ipv6Addr::UNSPECIFIED)
-        },
-        0,
-    );
+    let bind = if addr.is_ipv4() {
+        SocketAddr::from(([0; 4], 0))
+    } else {
+        SocketAddr::from(([0; 8], 0))
+    };
     let sock = UdpSocket::bind(bind).await.map_err(|e| e.to_string())?;
     sock.connect(addr).await.map_err(|e| e.to_string())?;
-    let outbound = randomized_query(query)?;
+    let mut outbound = query.to_vec();
+    randomize_id(&mut outbound)?;
     sock.send(&outbound).await.map_err(|e| e.to_string())?;
     let retry = tokio::time::sleep(Duration::from_secs(1));
     tokio::pin!(retry);
@@ -97,23 +93,19 @@ pub async fn query_tcp(addr: SocketAddr, query: &[u8]) -> Result<Vec<u8>, String
     let mut stream = TcpStream::connect(addr).await.map_err(|e| e.to_string())?;
     let mut framed = Vec::with_capacity(2 + query.len());
     framed.extend_from_slice(&len.to_be_bytes());
-    let outbound = randomized_query(query)?;
-    framed.extend_from_slice(&outbound);
+    framed.extend_from_slice(query);
+    randomize_id(&mut framed[2..])?;
     stream.write_all(&framed).await.map_err(|e| e.to_string())?;
 
-    let mut lenbuf = [0u8; 2];
-    stream
-        .read_exact(&mut lenbuf)
-        .await
-        .map_err(|e| e.to_string())?;
-    let mut response = vec![0u8; u16::from_be_bytes(lenbuf) as usize];
+    let size = stream.read_u16().await.map_err(|e| e.to_string())?;
+    let mut response = vec![0u8; usize::from(size)];
     stream
         .read_exact(&mut response)
         .await
         .map_err(|e| e.to_string())?;
     // TCP has no stray-datagram problem, but the ID must still round-trip
     // and, as over UDP, the response must answer our question (RFC 5452).
-    if response.len() < 12 || response[..2] != outbound[..2] {
+    if response.len() < 12 || response[..2] != framed[2..4] {
         return Err("tcp response ID mismatch".into());
     }
     crate::wire::validate_response(query, &response)
