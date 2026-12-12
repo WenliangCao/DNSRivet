@@ -48,11 +48,11 @@ fn main() -> ExitCode {
             quick,
         } => run(config, verbose, quick),
         cli::Command::Start { config, quick } => service_result(
-            quick_toml(&quick).and_then(|generated| service::start(config, generated)),
+            generated_text(&quick).and_then(|generated| service::start(config, generated)),
         ),
         cli::Command::Stop => service_result(service::stop()),
         cli::Command::Restart { config, quick } => service_result(
-            quick_toml(&quick).and_then(|generated| service::restart(config, generated)),
+            generated_text(&quick).and_then(|generated| service::restart(config, generated)),
         ),
         cli::Command::Status => service_result(service::status()),
         cli::Command::Uninstall => service_result(service::uninstall()),
@@ -109,29 +109,14 @@ fn run_inner(
     managed: bool,
 ) -> ExitCode {
     let (loaded, source) = match quick_toml(&quick) {
-        Ok(Some(text)) => match config::load_text(&text) {
-            Ok(loaded) => (loaded, "command-line quick configuration".into()),
+        Ok(Some((_, loaded))) => (loaded, "command-line quick configuration".into()),
+        Ok(None) => match load_config_file(config) {
+            Ok(loaded) => loaded,
             Err(err) => {
                 eprintln!("error: {err}");
                 return ExitCode::FAILURE;
             }
         },
-        Ok(None) => {
-            let path = match resolve_config_path(config) {
-                Ok(path) => path,
-                Err(err) => {
-                    eprintln!("error: {err}");
-                    return ExitCode::FAILURE;
-                }
-            };
-            match config::load(&path) {
-                Ok(loaded) => (loaded, path.display().to_string()),
-                Err(err) => {
-                    eprintln!("error: {}: {err}", path.display());
-                    return ExitCode::FAILURE;
-                }
-            }
-        }
         Err(err) => {
             eprintln!("error: {err}");
             return ExitCode::FAILURE;
@@ -177,7 +162,11 @@ fn run_inner(
     }
 }
 
-fn quick_toml(quick: &cli::QuickArgs) -> Result<Option<String>, String> {
+fn generated_text(quick: &cli::QuickArgs) -> Result<Option<String>, String> {
+    Ok(quick_toml(quick)?.map(|(text, _)| text))
+}
+
+fn quick_toml(quick: &cli::QuickArgs) -> Result<Option<(String, config::Loaded)>, String> {
     if quick.is_empty() {
         return Ok(None);
     }
@@ -193,17 +182,21 @@ fn quick_toml(quick: &cli::QuickArgs) -> Result<Option<String>, String> {
 }
 
 fn config_init(path: PathBuf, force: bool, quick: &cli::QuickArgs) -> Result<String, String> {
-    let text = quick_toml(quick)?.expect("config init requires quick options");
+    let text = generated_text(quick)?.expect("config init requires quick options");
     write_local_config(&path, text.as_bytes(), force)?;
     Ok(format!("configuration written to {}", path.display()))
 }
 
-fn config_check(explicit: Option<PathBuf>) -> Result<String, String> {
+fn load_config_file(explicit: Option<PathBuf>) -> Result<(config::Loaded, String), String> {
     let path = resolve_config_path(explicit)?;
     let loaded = config::load(&path).map_err(|e| format!("{}: {e}", path.display()))?;
+    Ok((loaded, path.display().to_string()))
+}
+
+fn config_check(explicit: Option<PathBuf>) -> Result<String, String> {
+    let (loaded, source) = load_config_file(explicit)?;
     let mut message = format!(
-        "configuration valid: {} ({} listener(s), {} upstream(s))",
-        path.display(),
+        "configuration valid: {source} ({} listener(s), {} upstream(s))",
         loaded.config.listeners.len(),
         loaded.config.upstreams.len()
     );

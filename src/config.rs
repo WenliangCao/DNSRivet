@@ -274,8 +274,8 @@ pub fn load_text(text: &str) -> Result<Loaded, String> {
         };
         split_dns.push(SplitRule { suffix, target });
     }
-    split_dns.sort_by(|left, right| {
-        (right.suffix.len(), &left.suffix).cmp(&(left.suffix.len(), &right.suffix))
+    split_dns.sort_unstable_by(|a, b| {
+        crate::wire::suffix_order(a.suffix.as_bytes(), b.suffix.as_bytes())
     });
     if split_dns
         .windows(2)
@@ -304,7 +304,7 @@ pub fn quick_toml(
     timeout_ms: Option<u64>,
     cache_size: Option<usize>,
     no_cache: bool,
-) -> Result<String, String> {
+) -> Result<(String, Loaded), String> {
     if upstreams.is_empty() {
         return Err("quick configuration requires at least one upstream".into());
     }
@@ -313,11 +313,9 @@ pub fn quick_toml(
     raw.service.cache_enable = !no_cache;
     raw.service.cache_size = cache_size.unwrap_or(4096);
 
-    let listeners: Vec<String> = if listeners.is_empty() {
-        vec!["127.0.0.1:53".into()]
-    } else {
-        listeners.to_vec()
-    };
+    if listeners.is_empty() {
+        raw.listener.insert("0".into(), RawListener::default());
+    }
     for (index, value) in listeners.iter().enumerate() {
         let addr: SocketAddr = value
             .parse()
@@ -372,8 +370,8 @@ pub fn quick_toml(
 
     let text =
         toml::to_string_pretty(&raw).map_err(|e| format!("serialize quick configuration: {e}"))?;
-    load_text(&text)?;
-    Ok(text)
+    let loaded = load_text(&text)?;
+    Ok((text, loaded))
 }
 
 /// Unknown or intentionally unsupported config sections/fields: warn instead
@@ -433,7 +431,8 @@ fn scan_unknown(root: &toml::Table, warnings: &mut Vec<String>) {
 /// "0", "1", "10" should order numerically, not lexically.
 fn sorted_numeric<T>(map: BTreeMap<String, T>) -> Vec<(String, T)> {
     let mut entries: Vec<_> = map.into_iter().collect();
-    entries.sort_by_key(|(k, _)| (k.parse::<u64>().unwrap_or(u64::MAX), k.clone()));
+    // Stable sort preserves BTreeMap's lexical tie-break without cloning keys.
+    entries.sort_by_key(|(k, _)| k.parse::<u64>().unwrap_or(u64::MAX));
     entries
 }
 
@@ -455,11 +454,7 @@ fn parse_service(raw: RawService, warnings: &mut Vec<String>) -> Result<Service,
     }
     Ok(Service {
         log_level,
-        log_path: if raw.log_path.is_empty() {
-            None
-        } else {
-            Some(raw.log_path)
-        },
+        log_path: (!raw.log_path.is_empty()).then_some(raw.log_path),
         cache_enable,
         cache_size: raw.cache_size.max(1),
     })
@@ -490,7 +485,10 @@ fn parse_upstream(
         }
     };
 
-    let (scheme, rest) = split_scheme(&raw.endpoint);
+    let (scheme, rest) = match raw.endpoint.split_once("://") {
+        Some((scheme, rest)) => (Some(scheme), rest),
+        None => (None, raw.endpoint.as_str()),
+    };
     let inferred = match scheme {
         Some("https") => Some(Proto::Doh),
         Some("h3") => Some(Proto::Doh3),
@@ -500,43 +498,33 @@ fn parse_upstream(
         None => None,
     };
 
+    // https:// carries both DoH and DoH3. A bare IP defaults to legacy DNS.
     let proto = match (explicit, inferred) {
-        (Some(t), None) => t,
-        (None, Some(i)) => i,
-        (Some(t), Some(i)) => {
-            // https:// carries both doh and doh3; other mismatches are config errors.
-            let compatible = i == t || (i == Proto::Doh && t == Proto::Doh3);
-            if !compatible {
-                return Err(format!(
-                    "{ctx} endpoint scheme {}:// conflicts with type {:?}",
-                    scheme.unwrap(),
-                    raw.kind
-                ));
-            }
-            t
+        (Some(t), Some(i)) if i != t && !(i == Proto::Doh && t == Proto::Doh3) => {
+            return Err(format!(
+                "{ctx} endpoint scheme {}:// conflicts with type {:?}",
+                scheme.unwrap(),
+                raw.kind
+            ));
+        }
+        (Some(t), _) | (None, Some(t)) => t,
+        (None, None)
+            if split_host_port(rest, 53)
+                .is_some_and(|(host, _)| host.parse::<IpAddr>().is_ok()) =>
+        {
+            Proto::Legacy
         }
         (None, None) => {
-            if rest.parse::<IpAddr>().is_ok()
-                || split_host_port(rest, 53)
-                    .map(|(h, _)| h.parse::<IpAddr>().is_ok())
-                    .unwrap_or(false)
-            {
-                Proto::Legacy
-            } else {
-                return Err(format!(
-                    "{ctx} type is required for endpoint {:?}",
-                    raw.endpoint
-                ));
-            }
+            return Err(format!(
+                "{ctx} type is required for endpoint {:?}",
+                raw.endpoint
+            ));
         }
     };
 
     // Split host[:port] and, for DoH/DoH3, the URL path.
     let (hostport, path) = if matches!(proto, Proto::Doh | Proto::Doh3) {
-        let (hostport, path) = match rest.find('/') {
-            Some(idx) => (&rest[..idx], &rest[idx..]),
-            None => (rest, ""),
-        };
+        let (hostport, path) = rest.split_at(rest.find('/').unwrap_or(rest.len()));
         let path = if path.is_empty() || path == "/" {
             if scheme.is_none() {
                 warnings.push(format!(
@@ -568,10 +556,8 @@ fn parse_upstream(
 
     let ip_literal = host.parse::<IpAddr>().ok();
     if ip_literal.is_none() {
-        if host.ends_with('.') {
-            host.pop();
-        }
-        if !valid_dns_name(&host)
+        host = host.strip_suffix('.').unwrap_or(host);
+        if !valid_dns_name(host)
             || host
                 .rsplit('.')
                 .next()
@@ -587,8 +573,8 @@ fn parse_upstream(
         ));
     }
 
-    let mut bootstrap_ip = if raw.bootstrap_ip.is_empty() {
-        None
+    let bootstrap_ip = if raw.bootstrap_ip.is_empty() {
+        ip_literal
     } else {
         Some(
             raw.bootstrap_ip
@@ -596,10 +582,6 @@ fn parse_upstream(
                 .map_err(|_| format!("{ctx} invalid bootstrap_ip: {:?}", raw.bootstrap_ip))?,
         )
     };
-    // IP-literal hosts are already resolved.
-    if bootstrap_ip.is_none() {
-        bootstrap_ip = ip_literal;
-    }
 
     let ip_stack = match raw.ip_stack.to_ascii_lowercase().as_str() {
         "" | "both" => IpStack::Both,
@@ -615,7 +597,7 @@ fn parse_upstream(
             raw.name
         },
         proto,
-        host,
+        host: host.into(),
         port,
         path,
         bootstrap_ip,
@@ -644,33 +626,20 @@ fn valid_dns_name(name: &str) -> bool {
         })
 }
 
-fn split_scheme(endpoint: &str) -> (Option<&str>, &str) {
-    match endpoint.split_once("://") {
-        Some((scheme, rest)) => (Some(scheme), rest),
-        None => (None, endpoint),
-    }
-}
-
 /// `host`, `host:port`, `[v6]`, `[v6]:port`, bare `v6` (no port).
-fn split_host_port(s: &str, default_port: u16) -> Option<(String, u16)> {
-    if s.is_empty() {
-        return None;
-    }
+fn split_host_port(s: &str, default_port: u16) -> Option<(&str, u16)> {
     if let Some(rest) = s.strip_prefix('[') {
         let (host, tail) = rest.split_once(']')?;
         return match tail.strip_prefix(':') {
-            Some(port) => Some((host.to_string(), port.parse().ok()?)),
-            None if tail.is_empty() => Some((host.to_string(), default_port)),
+            Some(port) => Some((host, port.parse().ok()?)),
+            None if tail.is_empty() => Some((host, default_port)),
             None => None,
         };
     }
-    if s.matches(':').count() > 1 {
-        // Bare IPv6 literal without brackets.
-        return Some((s.to_string(), default_port));
-    }
     match s.split_once(':') {
-        Some((host, port)) => Some((host.to_string(), port.parse().ok()?)),
-        None => Some((s.to_string(), default_port)),
+        Some((host, port)) if !port.contains(':') => Some((host, port.parse().ok()?)),
+        _ if !s.is_empty() => Some((s, default_port)), // bare hostname or IPv6
+        _ => None,
     }
 }
 
@@ -682,15 +651,12 @@ mod tests {
     fn parses_ipv4_hostname_and_ipv6_endpoints() {
         assert_eq!(
             split_host_port("dns.example:853", 53),
-            Some(("dns.example".into(), 853))
+            Some(("dns.example", 853))
         );
-        assert_eq!(
-            split_host_port("[::1]:5354", 53),
-            Some(("::1".into(), 5354))
-        );
+        assert_eq!(split_host_port("[::1]:5354", 53), Some(("::1", 5354)));
         assert_eq!(
             split_host_port("2606:4700::1111", 53),
-            Some(("2606:4700::1111".into(), 53))
+            Some(("2606:4700::1111", 53))
         );
     }
 
@@ -726,8 +692,38 @@ mod tests {
     }
 
     #[test]
+    fn numeric_order_keeps_lexical_ties_and_non_numeric_keys() {
+        let map = [
+            "1",
+            "10",
+            "001",
+            "z",
+            "2",
+            "a",
+            "01",
+            "18446744073709551615",
+        ]
+        .map(|s| (s.to_owned(), s))
+        .into();
+        let sorted: Vec<_> = sorted_numeric(map).into_iter().map(|(_, v)| v).collect();
+        assert_eq!(
+            sorted,
+            [
+                "001",
+                "01",
+                "1",
+                "2",
+                "10",
+                "18446744073709551615",
+                "a",
+                "z"
+            ]
+        );
+    }
+
+    #[test]
     fn quick_config_round_trips_through_toml_parser() {
-        let text = quick_toml(
+        let (text, _) = quick_toml(
             &["127.0.0.1:5354".into()],
             &[
                 "doh3=https://resolver.example/profile".into(),
@@ -801,7 +797,7 @@ mod tests {
             )
             .is_err()
         );
-        let text = quick_toml(
+        let (text, _) = quick_toml(
             &["0.0.0.0:5354".into()],
             &["dot=dns.example".into()],
             &[],
@@ -834,7 +830,7 @@ mod tests {
         );
         assert!(quick_toml(&[], &["dot=dns.example:0".into()], &[], None, None, false).is_err());
 
-        let trailing =
+        let (trailing, _) =
             quick_toml(&[], &["dot=dns.example.".into()], &[], None, None, false).unwrap();
         let loaded = load_text(&trailing).unwrap();
         assert_eq!(loaded.config.upstreams[0].host, "dns.example");
@@ -847,7 +843,7 @@ mod tests {
             assert!(err.contains("bootstrap_ip"), "{spec}: {err}");
         }
 
-        let query_eq = quick_toml(
+        let (query_eq, _) = quick_toml(
             &[],
             &["https://dns.example/dns-query?a=1".into()],
             &[],
@@ -983,7 +979,7 @@ mod tests {
 
     #[test]
     fn quick_toml_validates_split_dns() {
-        let text = quick_toml(
+        let (text, _) = quick_toml(
             &["127.0.0.1:5354".into()],
             &["doh=https://1.1.1.1/dns-query".into()],
             &[
