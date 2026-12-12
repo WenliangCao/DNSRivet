@@ -591,6 +591,16 @@ fn budget_allows_redial(deadline: Option<Instant>) -> bool {
     deadline.is_none_or(|d| d.saturating_duration_since(Instant::now()) > MIN_REDIAL_BUDGET)
 }
 
+/// Keep diagnostics useful without retaining peer-supplied headers, response
+/// bodies, TLS names or URL fragments in the last failure or debug stream.
+fn transport_error(error: &NetError) -> String {
+    match error {
+        NetError::Http { status, .. } => format!("HTTP {status}"),
+        NetError::Message(text) => (*text).into(),
+        _ => error.as_metrics_label().into(),
+    }
+}
+
 async fn send(
     exchange: &DnsExchange<TokioRuntimeProvider>,
     message: Message,
@@ -615,13 +625,13 @@ async fn send(
             NetError::Busy
             | NetError::RequestTooLarge
             | NetError::Proto(_)
-            | NetError::Http { .. } => SendFailure::Request(err.to_string()),
+            | NetError::Http { .. } => SendFailure::Request(transport_error(&err)),
             NetError::Msg(ref message)
                 if message == "mpsc::SendError send failed because channel is full" =>
             {
-                SendFailure::Request(err.to_string())
+                SendFailure::Request(transport_error(&err))
             }
-            _ => SendFailure::Transport(err.to_string()),
+            _ => SendFailure::Transport(transport_error(&err)),
         })
 }
 
@@ -702,7 +712,7 @@ where
     let stream = tokio::time::timeout(limit, connect)
         .await
         .map_err(|_| "connect timeout".to_string())?
-        .map_err(|e| e.to_string())?;
+        .map_err(|e| transport_error(&e))?;
     let (exchange, background) = DnsExchange::from_stream(stream);
     let alive = Arc::new(AtomicBool::new(true));
     let guard = AliveGuard(alive.clone());
@@ -1629,6 +1639,28 @@ mod tests {
             start_query(&manager, None).await.unwrap().unwrap();
             background.abort();
         }
+    }
+
+    #[tokio::test]
+    async fn http_status_is_reported_without_echoing_a_private_response_body() {
+        let (manager, background) = test_manager(TestTransport {
+            request_error: Some(NetError::Http {
+                status: http::StatusCode::UNAUTHORIZED,
+                body: "resolver rejected /private-id?token=secret".into(),
+            }),
+            ..TestTransport::default()
+        })
+        .await;
+        let err = start_query(&Arc::new(manager), None)
+            .await
+            .unwrap()
+            .unwrap_err();
+        assert!(err.contains("401"), "{err}");
+        assert!(
+            !err.contains("private-id") && !err.contains("secret"),
+            "{err}"
+        );
+        background.abort();
     }
 
     #[tokio::test]
