@@ -579,3 +579,62 @@ esac
         "unexpected temp files in dist: {entries:?}"
     );
 }
+
+#[test]
+fn write_release_checksums_refuses_to_publish_partial_manifest_when_either_artifact_fails() {
+    for missing in ["pkg", "zip"] {
+        let dir = TempRoot::new(&format!("partial-sums-{missing}"));
+        let zip_name = "dnsrivet-v0.4.3-macos-universal2.zip";
+        let pkg_name = "DNSRivet-v0.4.3.pkg";
+        if missing != "zip" {
+            std::fs::write(dir.0.join(zip_name), b"zip-bytes").unwrap();
+        }
+        if missing != "pkg" {
+            std::fs::write(dir.0.join(pkg_name), b"pkg-bytes").unwrap();
+        }
+        let output = release_helper("write_release_checksums")
+            .arg(&dir.0)
+            .arg(zip_name)
+            .arg(pkg_name)
+            .output()
+            .unwrap();
+        assert!(
+            !output.status.success(),
+            "missing {missing} unexpectedly published a manifest: {output:?}"
+        );
+        assert!(
+            !dir.0.join("SHA256SUMS").exists(),
+            "missing {missing} left a partial SHA256SUMS behind"
+        );
+        let leftovers: Vec<_> = std::fs::read_dir(&dir.0)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .filter(|name| name.starts_with(".SHA256SUMS"))
+            .collect();
+        assert!(
+            leftovers.is_empty(),
+            "missing {missing} left temp files: {leftovers:?}"
+        );
+    }
+
+    // Both artifacts present: succeeds with a 2-line verified 0644 manifest.
+    let dir = TempRoot::new("complete-sums");
+    let zip_name = "dnsrivet-v0.4.3-macos-universal2.zip";
+    let pkg_name = "DNSRivet-v0.4.3.pkg";
+    std::fs::write(dir.0.join(zip_name), b"zip-bytes").unwrap();
+    std::fs::write(dir.0.join(pkg_name), b"pkg-bytes").unwrap();
+    let ok = release_helper("write_release_checksums")
+        .arg(&dir.0)
+        .arg(zip_name)
+        .arg(pkg_name)
+        .output()
+        .unwrap();
+    assert!(ok.status.success(), "{ok:?}");
+    let checksums = dir.0.join("SHA256SUMS");
+    let contents = std::fs::read_to_string(&checksums).unwrap();
+    assert_eq!(contents.lines().count(), 2);
+    assert_eq!(
+        std::fs::metadata(&checksums).unwrap().permissions().mode() & 0o777,
+        0o644
+    );
+}

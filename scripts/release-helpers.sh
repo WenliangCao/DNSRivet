@@ -124,10 +124,12 @@ write_release_checksums() {
     archive_name=$2
     package_name=$3
     tmp_file=$(mktemp "$checksum_dir/.SHA256SUMS.tmp.XXXXXX")
+    # Chain every step with && because POSIX sh disables `set -e` inside an `if` condition.
     if ! (
-        cd "$checksum_dir"
-        /usr/bin/shasum -a 256 "$archive_name" "$package_name" > "$tmp_file"
-        /usr/bin/shasum -a 256 -c "$tmp_file" >/dev/null
+        cd "$checksum_dir" &&
+            /usr/bin/shasum -a 256 "$archive_name" "$package_name" > "$tmp_file" &&
+            [ "$(/usr/bin/wc -l < "$tmp_file" | /usr/bin/tr -d ' ')" -eq 2 ] &&
+            /usr/bin/shasum -a 256 -c "$tmp_file" >/dev/null
     ); then
         /bin/rm -f "$tmp_file"
         return 1
