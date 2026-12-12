@@ -874,11 +874,18 @@ fn resolvers_for_source(
     denied: &[IpAddr],
     backup: Option<&Backup>,
 ) -> Result<Vec<SocketAddr>, String> {
+    // A partial route loss can leave the other family's manual DNS intact.
+    // Read the live global list again, never the retired runtime snapshot.
+    if backup.is_none()
+        && let Ok(current) = effective_dns_servers()
+    {
+        let live = filter_fallback_servers(current, denied);
+        if !live.is_empty() {
+            return Ok(live);
+        }
+    }
     let device = &device_for_source(source)?;
-    let Some(backup) = backup else {
-        return dhcp_resolvers(device, denied);
-    };
-    let location = current_location().ok();
+    let location = backup.and_then(|_| current_location().ok());
     let order = run(NETWORKSETUP, &["-listnetworkserviceorder"])
         .and_then(|output| stdout(&output, "map network services to interfaces"))
         .unwrap_or_default();
@@ -910,7 +917,7 @@ fn service_for_device<'a>(order: &'a str, device: &str) -> Option<&'a str> {
 // Read-only discovery: a saved manual list is meaningful only for the same
 // service in the same location. The write/restore paths still use verify_location.
 fn interface_resolvers(
-    backup: &Backup,
+    backup: Option<&Backup>,
     location: Option<&str>,
     service: Option<&str>,
     denied: &[IpAddr],
@@ -918,9 +925,9 @@ fn interface_resolvers(
     dhcp: impl FnOnce() -> Result<Vec<SocketAddr>, String>,
 ) -> Result<Vec<SocketAddr>, String> {
     if let Some(name) = service {
-        let saved = location
-            .filter(|current| Some(*current) == backup.location.as_deref())
-            .and_then(|_| backup.services.iter().find(|s| s.name == name));
+        let saved = backup
+            .filter(|b| location.is_some() && location == b.location.as_deref())
+            .and_then(|b| b.services.iter().find(|s| s.name == name));
         let manual = match saved {
             Some(original) => original.servers.clone(),
             None => read_manual(name).unwrap_or_default(),
@@ -1242,6 +1249,35 @@ resolver #1
     }
 
     #[test]
+    fn foreground_refresh_keeps_manual_ipv4_without_a_lease() {
+        let denied = ["192.0.2.99".parse().unwrap()];
+        let recovered = interface_resolvers(
+            None,
+            None,
+            Some("Wi-Fi"),
+            &denied,
+            |name| {
+                assert_eq!(name, "Wi-Fi");
+                Ok(vec!["::1".into(), "192.0.2.99".into(), "192.0.2.53".into()])
+            },
+            || Err("no lease DNS".into()),
+        )
+        .unwrap();
+        assert_eq!(recovered, ["192.0.2.53:53".parse::<SocketAddr>().unwrap()]);
+        let lease = "192.0.2.31:53".parse().unwrap();
+        let recovered = interface_resolvers(
+            None,
+            None,
+            Some("Wi-Fi"),
+            &denied,
+            |_| Ok(vec!["127.0.0.1".into()]),
+            || Ok(vec![lease]),
+        )
+        .unwrap();
+        assert_eq!(recovered, [lease]);
+    }
+
+    #[test]
     fn current_interface_dns_wins_on_restart_without_mutating_restore_data() {
         let mut backup = restore_backup();
         backup.location = Some("Home".into());
@@ -1250,7 +1286,7 @@ resolver #1
         let b: SocketAddr = "192.0.2.20:53".parse().unwrap();
         assert_eq!(
             interface_resolvers(
-                &backup,
+                Some(&backup),
                 Some("Home"),
                 service_for_device(order, "en1"),
                 &[],
@@ -1263,7 +1299,7 @@ resolver #1
         let manual: SocketAddr = "192.0.2.53:53".parse().unwrap();
         assert_eq!(
             interface_resolvers(
-                &backup,
+                Some(&backup),
                 Some("Home"),
                 service_for_device(order, "en0"),
                 &[],
@@ -1275,7 +1311,7 @@ resolver #1
         );
         assert_eq!(
             interface_resolvers(
-                &backup,
+                Some(&backup),
                 Some("Home"),
                 service_for_device(order, "en2"),
                 &[],
@@ -1334,7 +1370,7 @@ resolver #1
         let office: SocketAddr = "192.0.2.88:53".parse().unwrap();
         for location in [Some("Office"), None] {
             let servers = interface_resolvers(
-                &backup,
+                Some(&backup),
                 location,
                 Some("Wi-Fi"),
                 &[],
@@ -1347,7 +1383,7 @@ resolver #1
             .unwrap();
             assert_eq!(servers, [office]);
             let servers = interface_resolvers(
-                &backup,
+                Some(&backup),
                 location,
                 Some("Wi-Fi"),
                 &[],
@@ -1358,7 +1394,7 @@ resolver #1
             assert_eq!(servers, [office]);
             assert!(
                 interface_resolvers(
-                    &backup,
+                    Some(&backup),
                     location,
                     Some("Wi-Fi"),
                     &[],
@@ -1384,7 +1420,7 @@ resolver #1
         let lease: SocketAddr = "192.0.2.40:53".parse().unwrap();
         let denied = ["192.0.2.99".parse().unwrap()];
         let servers = interface_resolvers(
-            &backup,
+            Some(&backup),
             Some("Home"),
             service,
             &denied,
@@ -1409,7 +1445,7 @@ resolver #1
         ] {
             let called = std::cell::Cell::new(false);
             let servers = interface_resolvers(
-                &backup,
+                Some(&backup),
                 Some("Home"),
                 service,
                 &denied,
