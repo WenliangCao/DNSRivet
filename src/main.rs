@@ -7,6 +7,7 @@ use std::process::ExitCode;
 mod atomic_file;
 mod cli;
 mod config;
+mod doctor;
 mod logger;
 mod osdns;
 mod proxy;
@@ -54,6 +55,7 @@ fn main() -> ExitCode {
         cli::Command::Restart { config, quick } => service_result(
             generated_text(&quick).and_then(|generated| service::restart(config, generated)),
         ),
+        cli::Command::Doctor { config } => service_result(doctor::run(config)),
         cli::Command::Status => service_result(service::status()),
         cli::Command::Uninstall => service_result(service::uninstall()),
         cli::Command::ConfigInit {

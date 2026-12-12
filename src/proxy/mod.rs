@@ -3,7 +3,7 @@
 mod cache;
 mod network;
 
-use network::Route;
+pub(crate) use network::Route;
 
 use crate::config::{Config, SplitRule, SplitTarget};
 use crate::upstream::Manager;

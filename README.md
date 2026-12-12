@@ -234,6 +234,20 @@ dig @127.0.0.1 -p 5354 +tcp example.com AAAA
 1. `./dnsrivet.toml`
 2. `/Library/Application Support/DNSRivet/config.toml`
 
+## Diagnostics
+
+`dnsrivet doctor` reads the installed configuration. Use
+`dnsrivet doctor --config dnsrivet.toml` for a local file. It reports launchd
+and takeover state, IPv4/IPv6 routes, system fallback candidates, listener
+overlap, VPN rule conflicts and NAT64 availability. Run with `sudo` to inspect
+a root-only installed configuration.
+
+The command sends `example.com A` directly to each configured upstream in
+order, including private upstreams, with a five-second maximum per probe.
+Hostname bootstrap still applies. It never uses failover or changes macOS
+settings. Unreadable configuration, a failed probe, or a confirmed takeover
+problem yields a nonzero exit. Optional network capabilities are informational.
+
 ## Install as a macOS service
 
 Service mode requires a loopback listener on port 53, normally
@@ -668,6 +682,16 @@ sudo dnsrivet restart
 sudo dnsrivet uninstall
 brew uninstall dnsrivet
 ```
+
+## 诊断
+
+`dnsrivet doctor` 读取已安装的配置，检查 launchd、接管状态、IPv4/IPv6 路由、
+系统回退候选、监听地址重叠、VPN 规则冲突和 NAT64 可用性。读取仅 root 可读的
+安装配置需要 `sudo`。检查本地文件用 `dnsrivet doctor --config dnsrivet.toml`。
+
+诊断按顺序对每个配置上游（包括内网上游）直接发送 `example.com A`，每个最多
+5 秒。主机名仍需引导解析。不会故障转移或更改系统设置。配置不可读、探测失败或
+确认接管异常时返回非零退出码。可选网络能力仅供参考。
 
 ## macOS 服务模式
 

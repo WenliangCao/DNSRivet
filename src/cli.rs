@@ -13,6 +13,7 @@ COMMANDS:
     stop         Stop the service and restore system DNS
     restart      Restart the service, optionally installing a new config
     status       Show service and DNS health
+    doctor       Inspect macOS DNS and probe each upstream (installed config or -c PATH)
     uninstall    Remove the service and restore system DNS
     config init  Write a TOML config from command-line options
     config check Validate a TOML config without starting the proxy
@@ -70,6 +71,9 @@ pub enum Command {
         quick: QuickArgs,
     },
     Status,
+    Doctor {
+        config: Option<PathBuf>,
+    },
     Uninstall,
     ConfigInit {
         output: PathBuf,
@@ -209,6 +213,13 @@ where
                 return Err(custom("config check does not accept quick-config options"));
             }
             Ok(Command::ConfigCheck { config })
+        }
+        (Some("doctor"), None) => {
+            check_options("doctor")?;
+            if !quick.is_empty() {
+                return Err(custom("doctor only accepts --config"));
+            }
+            Ok(Command::Doctor { config })
         }
         (Some("stop"), None) => no_options(Command::Stop),
         (Some("status"), None) => no_options(Command::Status),
