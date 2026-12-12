@@ -613,27 +613,14 @@ fn installed_probe_address() -> Result<SocketAddr, String> {
 
 fn wait_for_dns(addr: SocketAddr, timeout: Duration) -> Result<(), String> {
     let deadline = Instant::now() + timeout;
-    let mut last_error = "no response".to_string();
-    while Instant::now() < deadline {
-        match dns_probe(addr, Duration::from_secs(1)) {
-            Ok(()) => return Ok(()),
-            Err(err) => last_error = err,
-        }
-        std::thread::sleep(Duration::from_millis(200));
-    }
-    Err(last_error)
-}
-
-fn dns_probe(addr: SocketAddr, timeout: Duration) -> Result<(), String> {
+    // Keep the source port and ID stable across retries. A valid answer
+    // to the first datagram may arrive after the second has gone out.
     let bind = if addr.is_ipv4() {
         "0.0.0.0:0"
     } else {
         "[::]:0"
     };
     let socket = UdpSocket::bind(bind).map_err(|e| e.to_string())?;
-    socket
-        .set_read_timeout(Some(timeout))
-        .map_err(|e| e.to_string())?;
     socket.connect(addr).map_err(|e| e.to_string())?;
 
     let id = SystemTime::now()
@@ -644,23 +631,89 @@ fn dns_probe(addr: SocketAddr, timeout: Duration) -> Result<(), String> {
     query.extend_from_slice(&[0x01, 0x00, 0, 1, 0, 0, 0, 0, 0, 0]);
     query.extend_from_slice(&[7, b'e', b'x', b'a', b'm', b'p', b'l', b'e']);
     query.extend_from_slice(&[3, b'c', b'o', b'm', 0, 0, 1, 0, 1]);
-    socket.send(&query).map_err(|e| e.to_string())?;
     let mut response = [0u8; 4096];
-    let n = socket.recv(&mut response).map_err(|e| e.to_string())?;
-    if n < 12
-        || response[..2] != id.to_be_bytes()
-        || response[2] & 0x80 == 0
-        || response[3] & 0x0f != 0
-        || u16::from_be_bytes([response[6], response[7]]) == 0
-    {
-        return Err("invalid DNS probe response".into());
+    let mut last_error = "no response".to_string();
+    while Instant::now() < deadline {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            break;
+        }
+        socket
+            .set_write_timeout(Some(remaining))
+            .map_err(|e| e.to_string())?;
+        let result = socket.send(&query).and_then(|_| {
+            let wait = deadline
+                .saturating_duration_since(Instant::now())
+                .min(Duration::from_secs(1));
+            if wait.is_zero() {
+                return Err(std::io::ErrorKind::TimedOut.into());
+            }
+            socket.set_read_timeout(Some(wait))?;
+            socket.recv(&mut response)
+        });
+        match result {
+            Ok(n)
+                if n >= 12
+                    && response[..2] == id.to_be_bytes()
+                    && response[2] & 0x80 != 0
+                    && response[3] & 0x0f == 0
+                    && u16::from_be_bytes([response[6], response[7]]) != 0 =>
+            {
+                return Ok(());
+            }
+            Ok(_) => last_error = "invalid DNS probe response".into(),
+            Err(err)
+                if matches!(
+                    err.kind(),
+                    std::io::ErrorKind::TimedOut | std::io::ErrorKind::WouldBlock
+                ) =>
+            {
+                continue;
+            }
+            Err(err) => last_error = err.to_string(),
+        }
+        // Avoid spinning when launchd has not opened the listener yet.
+        std::thread::sleep(
+            deadline
+                .saturating_duration_since(Instant::now())
+                .min(Duration::from_millis(200)),
+        );
     }
-    Ok(())
+    Err(last_error)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn dns_probe_accepts_a_late_answer_to_the_first_attempt() {
+        let socket = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let addr = socket.local_addr().unwrap();
+        socket
+            .set_read_timeout(Some(Duration::from_secs(3)))
+            .unwrap();
+        let server = std::thread::spawn(move || {
+            let mut query = [0; 512];
+            let (n, peer) = socket.recv_from(&mut query).unwrap();
+            let mut answer = query[..n].to_vec();
+            answer[2] |= 0x80;
+            answer[7] = 1;
+            answer.extend_from_slice(&[0xc0, 12, 0, 1, 0, 1, 0, 0, 0, 0, 0, 4, 192, 0, 2, 1]);
+            std::thread::sleep(Duration::from_millis(1250));
+            socket.send_to(&answer, peer).unwrap();
+        });
+        wait_for_dns(addr, Duration::from_secs(2)).unwrap();
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn dns_probe_clamps_the_last_wait_to_the_remaining_budget() {
+        let silent = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let start = Instant::now();
+        assert!(wait_for_dns(silent.local_addr().unwrap(), Duration::from_millis(100)).is_err());
+        assert!(start.elapsed() < Duration::from_millis(500));
+    }
 
     #[test]
     fn config_restart_rolls_back_when_probe_succeeds_but_takeover_fails() {
