@@ -16,7 +16,7 @@ pub const COMMAND_PATH: &str = "/usr/local/bin/dnsrivet";
 
 pub fn start(
     config_path: Option<PathBuf>,
-    generated_config: Option<String>,
+    generated_config: Option<(String, config::Loaded)>,
 ) -> Result<String, String> {
     require_root()?;
     let _lifecycle = FsLock::acquire(Path::new(LIFECYCLE_LOCK_PATH))?;
@@ -149,7 +149,7 @@ pub fn legacy_daemon_warning() -> Option<&'static str> {
 
 pub fn restart(
     config_path: Option<PathBuf>,
-    generated_config: Option<String>,
+    generated_config: Option<(String, config::Loaded)>,
 ) -> Result<String, String> {
     require_root()?;
     let _lifecycle = FsLock::acquire(Path::new(LIFECYCLE_LOCK_PATH))?;
@@ -378,7 +378,7 @@ fn start_config_transaction(
 
 fn config_candidate(
     explicit: Option<PathBuf>,
-    generated: Option<String>,
+    generated: Option<(String, config::Loaded)>,
 ) -> Result<Option<(Vec<u8>, config::Loaded)>, String> {
     match (explicit, generated) {
         (Some(_), Some(_)) => Err("config path and generated config cannot be combined".into()),
@@ -393,10 +393,7 @@ fn config_candidate(
             let loaded = config::load_text(text).map_err(|e| format!("{}: {e}", path.display()))?;
             Ok(Some((bytes, loaded)))
         }
-        (None, Some(text)) => {
-            let loaded = config::load_text(&text)?;
-            Ok(Some((text.into_bytes(), loaded)))
-        }
+        (None, Some((text, loaded))) => Ok(Some((text.into_bytes(), loaded))),
         (None, None) => Ok(None),
     }
 }
@@ -1085,7 +1082,7 @@ mod tests {
         )
         .unwrap();
 
-        let (fg_quick, _) = config::quick_toml(
+        let fg_quick = config::quick_toml(
             &["127.0.0.1:5353".into()],
             &["https://dns.example/dns-query".into()],
             &[],
@@ -1214,7 +1211,7 @@ mod tests {
             ("127.0.0.1:53", osdns::TakeoverState::Active, true, true),
             ("[::1]:53", osdns::TakeoverState::NotTakenOver, false, false),
         ] {
-            let (text, _) = config::quick_toml(
+            let (text, loaded) = config::quick_toml(
                 &[listener.into()],
                 &["https://dns.example/dns-query".into()],
                 &[],
@@ -1228,7 +1225,7 @@ mod tests {
             let verified_with = Cell::new(None);
             let reloads = Cell::new(0usize);
             restart_with_replacement(
-                config_candidate(None, Some(text.clone())),
+                config_candidate(None, Some((text.clone(), loaded))),
                 || Ok(b"old-config".to_vec()),
                 state,
                 || refresh_installed_binary_at(source, &installed_bin),
@@ -1280,6 +1277,29 @@ mod tests {
         assert!(err.contains("disk full"));
 
         std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn config_candidate_reuses_validated_quick_config_and_rejects_combined_sources() {
+        let (text, loaded) = config::quick_toml(
+            &["127.0.0.1:53".into()],
+            &["https://dns.example/dns-query".into()],
+            &[],
+            None,
+            None,
+            false,
+        )
+        .unwrap();
+        let expected_listeners = loaded.config.listeners.clone();
+        let (bytes, reused) = config_candidate(None, Some((text.clone(), loaded)))
+            .unwrap()
+            .unwrap();
+        assert_eq!(bytes, text.as_bytes());
+        assert_eq!(reused.config.listeners, expected_listeners);
+
+        let err =
+            config_candidate(Some(PathBuf::from("other.toml")), Some((text, reused))).unwrap_err();
+        assert!(err.contains("cannot be combined"));
     }
 
     #[test]

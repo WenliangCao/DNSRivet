@@ -49,11 +49,11 @@ fn main() -> ExitCode {
             quick,
         } => run(config, verbose, quick),
         cli::Command::Start { config, quick } => service_result(
-            generated_text(&quick).and_then(|generated| service::start(config, generated)),
+            quick_toml(&quick).and_then(|generated| service::start(config, generated)),
         ),
         cli::Command::Stop => service_result(service::stop()),
         cli::Command::Restart { config, quick } => service_result(
-            generated_text(&quick).and_then(|generated| service::restart(config, generated)),
+            quick_toml(&quick).and_then(|generated| service::restart(config, generated)),
         ),
         cli::Command::Doctor { config } => service_result(doctor::run(config)),
         cli::Command::Status => service_result(service::status()),
@@ -167,10 +167,6 @@ fn run_inner(
     }
 }
 
-fn generated_text(quick: &cli::QuickArgs) -> Result<Option<String>, String> {
-    Ok(quick_toml(quick)?.map(|(text, _)| text))
-}
-
 fn quick_toml(quick: &cli::QuickArgs) -> Result<Option<(String, config::Loaded)>, String> {
     if quick.is_empty() {
         return Ok(None);
@@ -187,7 +183,7 @@ fn quick_toml(quick: &cli::QuickArgs) -> Result<Option<(String, config::Loaded)>
 }
 
 fn config_init(path: PathBuf, force: bool, quick: &cli::QuickArgs) -> Result<String, String> {
-    let text = generated_text(quick)?.expect("config init requires quick options");
+    let (text, _) = quick_toml(quick)?.expect("config init requires quick options");
     write_local_config(&path, text.as_bytes(), force)?;
     Ok(format!("configuration written to {}", path.display()))
 }
