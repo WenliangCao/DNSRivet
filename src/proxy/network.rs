@@ -51,17 +51,26 @@ fn sort_routes(routes: &mut [ScopedRoute]) {
     routes.sort_by(|a, b| crate::wire::suffix_order(a.suffix.as_bytes(), b.suffix.as_bytes()));
 }
 
+pub(super) fn nat64_route(route: Route, listeners: &[SocketAddr]) -> Option<ScopedRoute> {
+    let mut routes = pending_routes(route, true);
+    let discovery = routes.first_mut()?;
+    if let Some(source) = route.v6 {
+        *discovery = crate::osdns::nat64_route(source, listeners);
+    }
+    routes.pop()
+}
+
 pub(super) fn discover(
     route: Route,
     listeners: &[SocketAddr],
     options: Options,
     known: &[String],
 ) -> Result<Vec<ScopedRoute>, String> {
-    let mut routes = pending_routes(route, options.nat64);
-    if let Some(discovery) = routes.first_mut()
-        && let Some(source) = route.v6
+    let mut routes = Vec::new();
+    if options.nat64
+        && let Some(discovery) = nat64_route(route, listeners)
     {
-        *discovery = crate::osdns::nat64_route(source, listeners);
+        routes.push(discovery);
     }
     if options.vpn {
         routes.extend(crate::osdns::vpn_routes(listeners, known)?);

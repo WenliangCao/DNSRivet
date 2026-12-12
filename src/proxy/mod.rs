@@ -48,6 +48,13 @@ pub(crate) fn scoped_routes(config: &Config) -> Result<Vec<crate::osdns::ScopedR
     )
 }
 
+pub(crate) fn nat64_route(
+    route: Route,
+    listeners: &[SocketAddr],
+) -> Option<crate::osdns::ScopedRoute> {
+    network::nat64_route(route, listeners)
+}
+
 pub async fn serve(config: Config, managed: bool) -> Result<(), String> {
     // Take one baseline for both startup lookup and subsequent change detection.
     let route = Route::current();
@@ -276,10 +283,14 @@ impl Resolver {
     }
 
     fn update_system(&self, servers: Vec<SocketAddr>) {
-        if self.manager.set_system_fallback(servers) && !self.rules.is_empty() {
-            // System requests observe the resolver list directly. A new list
-            // alone does not change an explicit upstream or direct target.
-            self.cache.evict(&self.rules);
+        if self.manager.set_system_fallback(servers)
+            && self
+                .rules
+                .iter()
+                .any(|rule| rule.target == SplitTarget::System)
+        {
+            // System split rules bypass DNSRivet's cache, so only macOS's
+            // own resolver cache needs flushing; explicit upstream rules stay cached.
             self.flush.notify_one();
         }
     }
@@ -1833,5 +1844,113 @@ mod tests {
         for t in [t1, t2, t3] {
             t.abort();
         }
+    }
+
+    #[tokio::test]
+    async fn system_fallback_update_keeps_named_upstream_cache_and_flushes_only_system_rules() {
+        use std::sync::atomic::AtomicUsize;
+
+        let upstream = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
+        let upstream_addr = upstream.local_addr().unwrap();
+        let hits = Arc::new(AtomicUsize::new(0));
+        let responder = tokio::spawn(counting_responder(upstream, 0, 60, hits.clone()));
+
+        let named_rule = SplitRule {
+            suffix: "corp.test".into(),
+            target: SplitTarget::Upstream(0),
+        };
+        let up = Upstream {
+            name: "corp".into(),
+            proto: Proto::Legacy,
+            host: upstream_addr.ip().to_string(),
+            port: upstream_addr.port(),
+            path: String::new(),
+            bootstrap_ip: Some(upstream_addr.ip()),
+            timeout_ms: 500,
+            ip_stack: IpStack::Both,
+        };
+        let resolver = Resolver {
+            flush: tokio::sync::Notify::new(),
+            manager: Arc::new(Manager::new(vec![up.clone()], &[], vec![]).unwrap()),
+            cache: Cache::new(true, 8),
+            rules: vec![named_rule.clone()],
+            inflight: Arc::new(Semaphore::new(4)),
+        };
+
+        let query = named_a_query(1, &[b"app", b"corp", b"test"]);
+        let first = resolve_query(
+            &resolver.manager,
+            &resolver.cache,
+            &resolver.rules,
+            &query,
+            false,
+        )
+        .await;
+        assert_eq!(first[3] & 0x0f, 0);
+        assert_eq!(hits.load(Ordering::Relaxed), 1);
+
+        // Updating system fallback alone must not evict an explicit upstream rule
+        // or trigger a macOS mDNSResponder flush when no system split rule exists.
+        resolver.update_system(vec!["192.0.2.53:53".parse().unwrap()]);
+        assert!(
+            tokio::time::timeout(Duration::from_millis(20), resolver.flush.notified())
+                .await
+                .is_err()
+        );
+        let cached = resolve_query(
+            &resolver.manager,
+            &resolver.cache,
+            &resolver.rules,
+            &query,
+            false,
+        )
+        .await;
+        assert_eq!(cached, first);
+        assert_eq!(hits.load(Ordering::Relaxed), 1);
+
+        // A route change (invalidate_split) still evicts the rule and requests a flush.
+        resolver.invalidate_split();
+        tokio::time::timeout(Duration::from_millis(50), resolver.flush.notified())
+            .await
+            .unwrap();
+        let after_move = resolve_query(
+            &resolver.manager,
+            &resolver.cache,
+            &resolver.rules,
+            &query,
+            false,
+        )
+        .await;
+        assert_eq!(after_move[3] & 0x0f, 0);
+        assert_eq!(hits.load(Ordering::Relaxed), 2);
+
+        // When a system split rule is configured, changing system fallback notifies flush once.
+        let sys_resolver = Resolver {
+            flush: tokio::sync::Notify::new(),
+            manager: Arc::new(Manager::new(vec![up], &[], vec![]).unwrap()),
+            cache: Cache::new(true, 8),
+            rules: vec![
+                named_rule,
+                SplitRule {
+                    suffix: "home.arpa".into(),
+                    target: SplitTarget::System,
+                },
+            ],
+            inflight: Arc::new(Semaphore::new(4)),
+        };
+        let next = vec!["192.0.2.54:53".parse().unwrap()];
+        sys_resolver.update_system(next.clone());
+        tokio::time::timeout(Duration::from_millis(50), sys_resolver.flush.notified())
+            .await
+            .unwrap();
+        // Publishing an identical fallback list must not spuriously notify again.
+        sys_resolver.update_system(next);
+        assert!(
+            tokio::time::timeout(Duration::from_millis(20), sys_resolver.flush.notified())
+                .await
+                .is_err()
+        );
+
+        responder.abort();
     }
 }

@@ -90,18 +90,15 @@ pub fn run(path: Option<PathBuf>) -> Result<String, String> {
         )),
         Err(err) => lines.push(format!("VPN: unavailable ({err})")),
     }
-    let nat64 = if config.service.nat64_discovery {
-        match crate::proxy::scoped_routes(&config) {
-            Ok(routes) => match routes.iter().find(|r| r.suffix == osdns::NAT64_NAME) {
-                Some(route) if route.servers.is_empty() => "link DNS unavailable",
-                Some(_) => "link DNS available",
-                None => "inactive on this route",
-            },
-            Err(_) => "discovery unavailable",
-        }
-    } else {
-        "disabled"
-    };
+    let nat64 = nat64_report(
+        config.service.nat64_discovery,
+        config
+            .service
+            .nat64_discovery
+            .then(|| crate::proxy::nat64_route(route, &config.listeners))
+            .flatten()
+            .as_ref(),
+    );
     lines.push(format!("NAT64 discovery: {nat64}"));
 
     let runtime = tokio::runtime::Builder::new_current_thread()
@@ -119,6 +116,17 @@ pub fn run(path: Option<PathBuf>) -> Result<String, String> {
 
 fn available(present: bool) -> &'static str {
     if present { "available" } else { "unavailable" }
+}
+
+fn nat64_report(enabled: bool, route: Option<&ScopedRoute>) -> &'static str {
+    if !enabled {
+        return "disabled";
+    }
+    match route {
+        Some(route) if route.servers.is_empty() => "link DNS unavailable",
+        Some(_) => "link DNS available",
+        None => "inactive on this route",
+    }
 }
 
 fn vpn_report(rules: &[SplitRule], routes: &[ScopedRoute], enabled: bool) -> String {
@@ -207,6 +215,37 @@ async fn probe(config: Config, lines: &mut Vec<String>) -> Result<bool, String> 
 mod tests {
     use super::*;
     use tokio::net::UdpSocket;
+
+    #[test]
+    fn nat64_report_reflects_flag_and_link_state_independently_of_vpn() {
+        let with_dns = ScopedRoute {
+            suffix: osdns::NAT64_NAME.into(),
+            interface: None,
+            servers: vec!["[2001:db8::53]:53".parse().unwrap()],
+        };
+        let without_dns = ScopedRoute {
+            suffix: osdns::NAT64_NAME.into(),
+            interface: None,
+            servers: Vec::new(),
+        };
+        assert_eq!(nat64_report(false, Some(&with_dns)), "disabled");
+        assert_eq!(nat64_report(true, None), "inactive on this route");
+        assert_eq!(
+            nat64_report(true, Some(&without_dns)),
+            "link DNS unavailable"
+        );
+        assert_eq!(nat64_report(true, Some(&with_dns)), "link DNS available");
+        assert!(
+            crate::proxy::nat64_route(
+                Route {
+                    v4: Some("192.0.2.1".parse().unwrap()),
+                    v6: Some("2001:db8::1".parse().unwrap()),
+                },
+                &[],
+            )
+            .is_none()
+        );
+    }
 
     #[test]
     fn vpn_overlap_counts_parents_and_children_but_not_partial_labels() {
