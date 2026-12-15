@@ -1245,7 +1245,7 @@ fn parse_ipconfig_summary(text: &str) -> Vec<SocketAddr> {
 fn get_dns_servers(service: &str) -> Result<Vec<String>, String> {
     let output = run(NETWORKSETUP, &["-getdnsservers", service])?;
     let text = stdout(&output, &format!("read DNS servers for {service:?}"))?;
-    parse_dns_servers(&text)
+    parse_dns_servers(service, &text)
         .ok_or_else(|| format!("unrecognized DNS server output for {service:?}: {text:?}"))
 }
 
@@ -1318,21 +1318,22 @@ fn parse_all_services(text: &str) -> Vec<String> {
         .collect()
 }
 
-fn parse_dns_servers(text: &str) -> Option<Vec<String>> {
-    let lines: Vec<_> = text
+fn parse_dns_servers(service: &str, text: &str) -> Option<Vec<String>> {
+    let mut lines = text
         .lines()
         .map(str::trim)
         .filter(|line| !line.is_empty())
-        .collect();
-    if lines.is_empty() {
-        return None;
+        .peekable();
+    // networksetup prefixes both manual and automatic DNS on disabled services.
+    // A notice alone cannot prove that a service has no DNS servers.
+    lines.next_if(|line| *line == format!("(Please note: {service} is currently disabled)"));
+    let first = lines.next()?;
+    if first == format!("There aren't any DNS Servers set on {service}.") {
+        return lines.next().is_none().then(Vec::new);
     }
-    if lines.len() == 1 && lines[0].starts_with("There aren't any DNS Servers set on") {
-        return Some(Vec::new());
-    }
-    lines
-        .iter()
-        .map(|line| parse_dns_socket(line).ok().map(|_| (*line).to_string()))
+    std::iter::once(first)
+        .chain(lines)
+        .map(|line| parse_dns_socket(line).ok().map(|_| line.to_string()))
         .collect()
 }
 
@@ -1371,16 +1372,32 @@ mod tests {
     #[test]
     fn parses_dns_server_lists_and_empty_marker() {
         assert_eq!(
-            parse_dns_servers("1.1.1.1\n2606:4700:4700::1111\n").unwrap(),
+            parse_dns_servers("Wi-Fi", "1.1.1.1\n2606:4700:4700::1111\n").unwrap(),
             ["1.1.1.1", "2606:4700:4700::1111"]
         );
         assert!(
-            parse_dns_servers("There aren't any DNS Servers set on Wi-Fi.\n")
+            parse_dns_servers("Wi-Fi", "There aren't any DNS Servers set on Wi-Fi.\n")
                 .unwrap()
                 .is_empty()
         );
-        assert!(parse_dns_servers("unexpected output\n").is_none());
-        assert!(parse_dns_servers("\n").is_none());
+        assert!(parse_dns_servers("Wi-Fi", "unexpected output\n").is_none());
+        assert!(parse_dns_servers("Wi-Fi", "\n").is_none());
+    }
+
+    #[test]
+    fn disabled_service_notice_requires_matching_service_and_complete_dns_output() {
+        let notice = "(Please note: USB LAN is currently disabled)\n";
+        let empty = "There aren't any DNS Servers set on USB LAN.\n";
+        let manual = format!("{notice}192.0.2.71\n192.0.2.72\n");
+        let parse = |text: &str| parse_dns_servers("USB LAN", text);
+        assert_eq!(parse(&manual).unwrap(), ["192.0.2.71", "192.0.2.72"]);
+        assert!(parse(&format!("{notice}{empty}")).unwrap().is_empty());
+        assert!(parse_dns_servers("Wi-Fi", &manual).is_none());
+        assert!(parse_dns_servers("Wi-Fi", empty).is_none());
+        assert!(parse(notice).is_none());
+        assert!(parse(&format!("{notice}{manual}")).is_none());
+        assert!(parse(&format!("{notice}{empty}127.0.0.1\n")).is_none());
+        assert!(parse(&format!("{manual}unexpected output\n")).is_none());
     }
 
     #[test]
