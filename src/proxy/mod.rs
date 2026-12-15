@@ -276,10 +276,14 @@ impl Resolver {
     }
 
     fn update_system(&self, servers: Vec<SocketAddr>) {
-        if self.manager.set_system_fallback(servers) && !self.rules.is_empty() {
-            // System requests observe the resolver list directly. A new list
-            // alone does not change an explicit upstream or direct target.
-            self.cache.evict(&self.rules);
+        if self.manager.set_system_fallback(servers)
+            && self
+                .rules
+                .iter()
+                .any(|rule| rule.target == SplitTarget::System)
+        {
+            // System answers bypass our cache. Only the OS can have cached
+            // them. Explicit upstreams have not changed on this route.
             self.flush.notify_one();
         }
     }
@@ -1700,6 +1704,53 @@ mod tests {
             2
         );
         assert_eq!(hits.load(Ordering::Relaxed), 3);
+        task.abort();
+    }
+
+    #[tokio::test]
+    async fn same_route_system_refresh_keeps_explicit_upstream_cache() {
+        let server = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
+        let addr = server.local_addr().unwrap();
+        let config = crate::config::load_text(&format!(
+            "[upstream.0]\nendpoint='{addr}'\n[split_dns]\n'corp'='upstream.0'"
+        ))
+        .unwrap()
+        .config;
+        let mut resolver = Resolver {
+            flush: tokio::sync::Notify::new(),
+            manager: Arc::new(Manager::new(config.upstreams, &[], vec![]).unwrap()),
+            cache: Cache::new(true, 4),
+            rules: config.split_dns,
+            inflight: Arc::new(Semaphore::new(1)),
+        };
+        let hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let task = tokio::spawn(counting_responder(server, 0, 60, hits.clone()));
+        let query = named_a_query(1, &[b"Floor 3.2", b"corp"]);
+        let ask =
+            async |r: &Resolver| resolve_query(&r.manager, &r.cache, &r.rules, &query, false).await;
+        assert_eq!(ask(&resolver).await[3] & 15, 0);
+        resolver.update_system(vec![addr]);
+        assert_eq!(ask(&resolver).await[3] & 15, 0);
+        assert_eq!(hits.load(Ordering::Relaxed), 1);
+        assert!(
+            tokio::time::timeout(Duration::ZERO, resolver.flush.notified())
+                .await
+                .is_err()
+        );
+
+        resolver.rules.push(SplitRule {
+            suffix: "lan".into(),
+            target: SplitTarget::System,
+        });
+        resolver.update_system(vec![]);
+        tokio::time::timeout(Duration::from_secs(1), resolver.flush.notified())
+            .await
+            .unwrap();
+        assert_eq!(ask(&resolver).await[3] & 15, 0);
+        assert_eq!(hits.load(Ordering::Relaxed), 1);
+        resolver.route_changed();
+        assert_eq!(ask(&resolver).await[3] & 15, 0);
+        assert_eq!(hits.load(Ordering::Relaxed), 2);
         task.abort();
     }
 
