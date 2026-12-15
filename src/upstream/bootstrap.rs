@@ -444,9 +444,7 @@ mod tests {
     /// Swallows every UDP datagram and answers A/AAAA over TCP, like a path
     /// that drops UDP port 53. The UDP socket lives as long as the runtime.
     async fn udp_blackhole_server() -> SocketAddr {
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = listener.local_addr().unwrap();
-        let udp = UdpSocket::bind(addr).await.unwrap();
+        let (addr, udp, listener) = crate::test_dns::bind_tokio("127.0.0.1:0");
         tokio::spawn(async move {
             let mut buf = [0u8; 512];
             while udp.recv_from(&mut buf).await.is_ok() {}

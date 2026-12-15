@@ -786,9 +786,7 @@ mod tests {
     fn dns_probe_retries_truncated_udp_and_checks_the_full_tcp_answer() {
         use std::io::Read;
 
-        let udp = UdpSocket::bind("127.0.0.1:0").unwrap();
-        let addr = udp.local_addr().unwrap();
-        let tcp = TcpListener::bind(addr).unwrap();
+        let (addr, udp, tcp) = crate::test_dns::bind("127.0.0.1:0");
         let server = std::thread::spawn(move || {
             // A matching TCP frame without a terminal A, or still truncated,
             // must never mark the service ready. The third attempt succeeds.
@@ -819,8 +817,8 @@ mod tests {
 
     #[test]
     fn dns_probe_rejects_truncated_udp_when_tcp_is_unavailable() {
-        let udp = UdpSocket::bind("127.0.0.1:0").unwrap();
-        let addr = udp.local_addr().unwrap();
+        let (addr, udp, tcp) = crate::test_dns::bind("127.0.0.1:0");
+        drop(tcp);
         let server = std::thread::spawn(move || send_truncated_probe(&udp));
         let error = wait_for_dns(addr, Duration::from_millis(180)).unwrap_err();
         assert!(error.contains("TCP retry failed"), "{error}");
@@ -829,9 +827,7 @@ mod tests {
 
     #[test]
     fn dns_probe_tcp_reads_share_the_udp_deadline() {
-        let udp = UdpSocket::bind("127.0.0.1:0").unwrap();
-        let addr = udp.local_addr().unwrap();
-        let tcp = TcpListener::bind(addr).unwrap();
+        let (addr, udp, tcp) = crate::test_dns::bind("127.0.0.1:0");
         let server = std::thread::spawn(move || {
             send_truncated_probe(&udp);
             let (mut stream, _) = tcp.accept().unwrap();

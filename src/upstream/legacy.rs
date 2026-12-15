@@ -193,9 +193,7 @@ mod tests {
     async fn scoped_queries_bind_udp_and_tcp_and_reject_a_missing_link() {
         let index = NonZeroU32::new(nix::net::if_::if_nametoindex("lo0").unwrap()).unwrap();
         for local in ["127.0.0.1:0", "[::1]:0"] {
-            let udp = UdpSocket::bind(local).await.unwrap();
-            let addr = udp.local_addr().unwrap();
-            let tcp = TcpListener::bind(addr).await.unwrap();
+            let (addr, udp, tcp) = crate::test_dns::bind_tokio(local);
             let query = query_bytes(17);
             assert!(
                 tokio::time::timeout(
@@ -264,9 +262,7 @@ mod tests {
 
     #[tokio::test]
     async fn tcp_retry_preserves_query_and_response_bytes() {
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = listener.local_addr().unwrap();
-        let socket = UdpSocket::bind(addr).await.unwrap();
+        let (addr, socket, listener) = crate::test_dns::bind_tokio("127.0.0.1:0");
         let request = query_with_edns();
         let mut response = request.clone();
         response[2] |= 0x80;
@@ -324,9 +320,7 @@ mod tests {
     async fn oversized_udp_responses_are_marked_truncated_and_tcp_gets_the_full_answer() {
         for size in [4096, 4097, 6344] {
             for tcp_retry in [false, true] {
-                let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-                let addr = listener.local_addr().unwrap();
-                let socket = UdpSocket::bind(addr).await.unwrap();
+                let (addr, socket, listener) = crate::test_dns::bind_tokio("127.0.0.1:0");
                 let request = query_bytes(0x1234);
                 let full = response_of_size(&request, size);
                 let sent = full.clone();
