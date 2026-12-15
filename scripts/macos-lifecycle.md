@@ -68,10 +68,14 @@ Start each case with a fresh version 3 backup. For a deliberate rename,
 `restored-renamed BEFORE OLD_NAME NEW_NAME` changes just one expected display
 name in memory and still checks every ID, enabled state and DNS list. For
 replacement tests, choose a secondary service so global DNS stays stable.
-Save a snapshot with the new service's own settings before the watchdog
-acts. Compare by ID after stop, accounting for the intentional inventory
-change. The strict `restored` check against the original snapshot must
-report that the set of IDs changed.
+Give the enabled replacement a distinct manual DNS list and save a snapshot
+as `OBSERVED` before the watchdog acts. After stop, run `restored-replaced
+BEFORE OBSERVED NAME` for deletion and recreation, or `restored-replaced
+BEFORE OBSERVED NAME NEW_NAME` when the original survives under `NEW_NAME`.
+This check uses only the new ID's settings from `OBSERVED`. It requires the
+original global resolver and DNS of every surviving ID from `BEFORE`. The
+strict `restored` check against `BEFORE` must still report that the set of
+IDs changed.
 
 | Event while active | Required evidence |
 | --- | --- |
