@@ -1,7 +1,7 @@
 //! Shared readiness check for the local listener and direct upstream probes.
 
 use hickory_net::proto::op::{Message, ResponseCode};
-use hickory_net::proto::rr::{DNSClass, RData};
+use hickory_net::proto::rr::{DNSClass, Name, RData};
 use std::collections::HashMap;
 
 pub const QUERY: &[u8] =
@@ -27,20 +27,35 @@ pub fn check_response(bytes: &[u8]) -> Result<(), &'static str> {
     if crate::upstream::legacy::is_truncated(bytes) {
         return Err("truncated response");
     }
+    // Multiple addresses and repeated copies of the same alias agree. An
+    // alias cannot share its owner with an address or a different target.
+    #[derive(Clone, Copy, PartialEq)]
+    enum Answer<'a> {
+        Address,
+        Alias(&'a Name),
+    }
     let mut answers = HashMap::new();
     for record in &message.answers {
-        if record.dns_class == DNSClass::IN && matches!(record.data, RData::A(_) | RData::CNAME(_))
+        if record.dns_class != DNSClass::IN {
+            continue;
+        }
+        let answer = match &record.data {
+            RData::A(_) => Answer::Address,
+            RData::CNAME(alias) => Answer::Alias(&alias.0),
+            _ => continue,
+        };
+        if let Some(previous) = answers.insert(&record.name, answer)
+            && previous != answer
         {
-            answers.insert(&record.name, &record.data);
+            return Err("conflicting A/CNAME answer");
         }
     }
     let mut owner = question.name();
     // Removing each hop bounds the walk even for a CNAME cycle.
-    while let Some(data) = answers.remove(owner) {
-        match data {
-            RData::A(_) => return Ok(()),
-            RData::CNAME(alias) => owner = &alias.0,
-            _ => break,
+    while let Some(answer) = answers.remove(owner) {
+        match answer {
+            Answer::Address => return Ok(()),
+            Answer::Alias(target) => owner = target,
         }
     }
     Err("no terminal A answer")
@@ -49,14 +64,14 @@ pub fn check_response(bytes: &[u8]) -> Result<(), &'static str> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use hickory_net::proto::op::MessageType;
+    use hickory_net::proto::rr::{
+        Record,
+        rdata::{A, CNAME},
+    };
 
     #[test]
     fn probe_follows_aliases_and_rejects_nodata_unrelated_addresses_and_loops() {
-        use hickory_net::proto::op::MessageType;
-        use hickory_net::proto::rr::{
-            Name, Record,
-            rdata::{A, CNAME},
-        };
         let mut reply = Message::from_vec(QUERY).unwrap();
         reply.metadata.message_type = MessageType::Response;
         let name = reply.queries[0].name().clone();
@@ -77,5 +92,34 @@ mod tests {
         assert_eq!(result(&reply), Ok(()));
         reply.answers[1].dns_class = DNSClass::CH;
         assert!(result(&reply).is_err());
+    }
+
+    #[test]
+    fn probe_rejects_conflicting_answers_in_either_order() {
+        let mut reply = Message::from_vec(QUERY).unwrap();
+        reply.metadata.message_type = MessageType::Response;
+        let owner = reply.queries[0].name().clone();
+        let first = Name::from_ascii("first.example.").unwrap();
+        let second = Name::from_ascii("second.example.").unwrap();
+        let address = |n| RData::A(A(std::net::Ipv4Addr::new(192, 0, 2, n)));
+        // Both aliases resolve, so either one alone would pass the probe.
+        reply.add_answer(Record::from_rdata(first.clone(), 30, address(1)));
+        reply.add_answer(Record::from_rdata(second.clone(), 30, address(2)));
+        let alias = RData::CNAME(CNAME(first));
+        let other = RData::CNAME(CNAME(second));
+        let conflict = Err("conflicting A/CNAME answer");
+        for (left, right, expected) in [
+            (address(1), address(2), Ok(())),
+            (alias.clone(), alias.clone(), Ok(())),
+            (address(1), alias.clone(), conflict),
+            (alias, other, conflict),
+        ] {
+            let mut message = reply.clone();
+            message.add_answer(Record::from_rdata(owner.clone(), 30, left));
+            message.add_answer(Record::from_rdata(owner.clone(), 30, right));
+            assert_eq!(check_response(&message.to_vec().unwrap()), expected);
+            message.answers.reverse();
+            assert_eq!(check_response(&message.to_vec().unwrap()), expected);
+        }
     }
 }
