@@ -68,6 +68,19 @@ struct Snapshot: Codable, Equatable {
         return Snapshot(location: location as String, services: services, global: global)
     }
 
+    // Adjust only the expected display name. Keep the original service ID,
+    // enabled state, DNS list and all other snapshot checks intact.
+    func renamed(from oldName: String, to newName: String) throws -> Snapshot {
+        let matches = services.filter { $0.value.name == oldName }
+        guard matches.count == 1, let id = matches.first?.key, !newName.isEmpty,
+              !services.values.contains(where: { $0.name == newName }) else {
+            throw CheckError("Expected one original service and an unused new name")
+        }
+        var expected = self
+        expected.services[id]?.name = newName
+        return expected
+    }
+
     func verify(_ current: Snapshot, takeover: String?) throws {
         guard location == current.location else { throw CheckError("Network location ID changed") }
         guard services.keys == current.services.keys else {
@@ -99,16 +112,24 @@ func selfTest() throws {
     try original.verify(original, takeover: nil)
     try original.verify(active, takeover: address)
 
-    func reject(_ snapshot: Snapshot, takeover: String? = nil, _ edit: (inout Snapshot) -> Void) throws {
+    func reject(_ snapshot: Snapshot, expected: Snapshot = original, takeover: String? = nil,
+                _ edit: (inout Snapshot) -> Void) throws {
         var changed = snapshot
         edit(&changed)
-        do { try original.verify(changed, takeover: takeover) }
+        do { try expected.verify(changed, takeover: takeover) }
         catch is CheckError { return }
         throw CheckError("Accepted an incorrect DNS snapshot")
     }
     try reject(original) { $0.location = "other" }
     try reject(original) { $0.services["new"] = $0.services.removeValue(forKey: "lan") }
     try reject(original) { $0.services["wifi"]?.name = "Renamed" }
+    var renamed = original
+    renamed.services["lan"]?.name = "Renamed"
+    let expected = try original.renamed(from: "LAN", to: "Renamed")
+    try expected.verify(renamed, takeover: nil)
+    try reject(renamed, expected: expected) { $0.services["new"] = $0.services.removeValue(forKey: "lan") }
+    try reject(renamed, expected: expected) { $0.services["lan"]?.servers.reverse() }
+    try reject(renamed, expected: expected) { $0.services["usb"]?.enabled = true }
     try reject(original) { $0.services["wifi"]?.servers = ["192.0.2.1"] }
     try reject(original) { $0.services["lan"]?.servers.reverse() }
     try reject(active, takeover: address) { $0.services["usb"]?.servers = [address] }
@@ -126,14 +147,18 @@ do {
     } else if args == ["self-test"] {
         try selfTest()
         print("Snapshot comparison checks passed")
-    } else if (args.count == 3 && args[0] == "active") || (args.count == 2 && args[0] == "restored") {
+    } else if (args.count == 3 && args[0] == "active") || (args.count == 2 && args[0] == "restored")
+                || (args.count == 4 && args[0] == "restored-renamed") {
         let data = try Data(contentsOf: URL(fileURLWithPath: args[1]))
-        let before = try JSONDecoder().decode(Snapshot.self, from: data)
+        var before = try JSONDecoder().decode(Snapshot.self, from: data)
+        if args[0] == "restored-renamed" {
+            before = try before.renamed(from: args[2], to: args[3])
+        }
         let current = try Snapshot.capture()
-        try before.verify(current, takeover: args.count == 3 ? args[2] : nil)
+        try before.verify(current, takeover: args[0] == "active" ? args[2] : nil)
         print("Verified \(args[0]) DNS for \(current.services.count) services and the global resolver")
     } else {
-        throw CheckError("Usage: swift scripts/check-macos-dns.swift snapshot | active BEFORE IP | restored BEFORE | self-test")
+        throw CheckError("Usage: swift scripts/check-macos-dns.swift snapshot | active BEFORE IP | restored BEFORE | restored-renamed BEFORE OLD_NAME NEW_NAME | self-test")
     }
 } catch {
     FileHandle.standardError.write(Data("\(error)\n".utf8))

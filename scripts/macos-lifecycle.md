@@ -5,7 +5,10 @@ location and service IDs, names, enabled state, ordered manual DNS lists,
 automatic DNS and the current global DNS addresses. It checks the services
 visible in `networksetup -listallnetworkservices`, including disabled ones.
 The Swift toolchain is only needed for these checks. Run its offline tests
-with `swift scripts/check-macos-dns.swift self-test`.
+with `swift scripts/check-macos-dns.swift self-test`. For a read-only check
+of the Rust inventory, run `cargo test --locked --bin dnsrivet live_service_identities -- --ignored --nocapture`
+and compare the location ID and each service ID, name and enabled state with
+the Swift snapshot. Keep both outputs private.
 
 ## Full cycle on a disposable Mac or VM
 
@@ -53,12 +56,29 @@ snapshots and observed outage intervals for each run.
 
 ## Repeat from a clean baseline for each case
 
+Start each case with a fresh version 3 backup. For a deliberate rename,
+`restored-renamed BEFORE OLD_NAME NEW_NAME` changes just one expected display
+name in memory and still checks every ID, enabled state and DNS list. For
+replacement tests, choose a secondary service so global DNS stays stable.
+Save a snapshot with the new service's own settings before the watchdog
+acts. Compare by ID after stop, accounting for the intentional inventory
+change. The strict `restored` check against the original snapshot must
+report that the set of IDs changed.
+
 | Event while active | Required evidence |
 | --- | --- |
 | Restart with a valid replacement config whose test resolver always returns NXDOMAIN for `example.com` | `restart --config` fails, the previous config is restored byte for byte, and its probe and active comparison pass. |
 | Add a second resolver to an enabled service | The watchdog restores the single listener. Record elapsed time, then verify the original snapshot after stop. |
-| Rename a service retaining the listener, then stop | Stop fails with backup retained. Restore the original name and retry. The restored comparison must pass. |
-| Delete and recreate a service with the same name | The comparison must detect a different ID. Record the new service's own DNS before and after stop. A write of the old service's DNS to the replacement is a failure. Current backups identify services by name. |
+| Rename a service retaining the listener, then stop | Stop succeeds. `"$run_dir/check" restored-renamed "$run_dir/before.json" "$old_name" "$new_name"` verifies the original DNS under the new name. |
+| Delete and recreate a secondary service with the same name and different DNS | Stop once before watchdog adoption and repeat after adoption. The replacement keeps or recovers its own DNS in both runs. Check that every remaining original ID recovers its own list. |
+| Rename a service and reuse its name for a new service | Wait for the watchdog to take over both, restart, then stop. The original ID under its new name and the new ID under the old name each regain their own DNS. |
+| Add an enabled service already using the listener | The watchdog cannot infer its original DNS. Stop fails with the backup retained. Restore the new service's known settings, retry stop and verify the other services. |
 | Change network location, then stop | Stop refuses to restore into the other location. Switch back and retry, then compare with the original snapshot. |
 | Interrupt the CLI during restoration with the backup still present | The next stop completes recovery. Verify the snapshot and that launchd is no longer serving DNSRivet. |
 | Sleep, wake, change networks, connect or disconnect a VPN, reboot, or upgrade macOS | Measure the first correct native answer and confirm the expected resolver for public and private names. Return to the original network before the final comparison. Record intentional service, DHCP and route changes separately. |
+
+For an upgrade test, start with the previous release and leave services and
+location unchanged. Upgrade and restart. Verify that the original backup
+version and service settings survive, then stop and compare with the original
+snapshot. Start with the new binary, check that the backup now has version 3
+and matching IDs, and verify a second stop before testing a downgrade.
