@@ -286,8 +286,11 @@ sudo dnsrivet uninstall
 loads `io.github.wenliangcao.dnsrivet` through `launchd`, probes the local DNS
 listener, then backs up and replaces DNS settings for each active network
 service. The listener must return a complete `example.com A` reply with an
-IN/A record for the name or the end of its CNAME chain. A system fallback
-can satisfy this probe. Use `doctor` to test each configured upstream directly.
+IN/A record for the name or the end of its CNAME chain. A matching truncated
+UDP reply triggers a TCP retry to the same listener within the original probe
+deadline. Both the listener probe and `doctor` reject conflicting A and CNAME
+records or multiple CNAME targets for one name. A system fallback can satisfy
+the listener probe. Use `doctor` to test each configured upstream directly.
 Before marking takeover active, DNSRivet reads back every attempted service.
 If a write, verification, or marker creation fails, it tries to restore each
 attempted service, including one whose write reported an error. The watchdog
