@@ -270,7 +270,10 @@ listener, then backs up and replaces DNS settings for each active network
 service. The listener must return a complete `example.com A` reply with an
 IN/A record for the name or the end of its CNAME chain. A system fallback
 can satisfy this probe. Use `doctor` to test each configured upstream directly.
-A partial failure rolls back services already changed.
+Before marking takeover active, DNSRivet reads back every attempted service.
+If a write, verification, or marker creation fails, it tries to restore each
+attempted service, including one whose write reported an error. The watchdog
+also reads back settings after correcting drift.
 
 The first successful `start` installs a stable command at
 `/usr/local/bin/dnsrivet` unless that command is already the package-manager
@@ -314,10 +317,13 @@ Older backups remain readable, but lack this location check until recreated.
 
 `start`, `stop`, `restart`, and `uninstall` are serialized across processes.
 `stop` restores DNS and disables the job while preserving the installed binary,
-configuration, and property list. If a renamed or untracked network service
-still points at DNSRivet, it retains the backup and refuses to stop rather than
-leave a dead resolver. Restore that service's known DNS settings or its original
-name, then retry. `uninstall` also removes the installed binary
+configuration, and property list. Both rollback and `stop` check the ordered
+DNS list or automatic setting of each remaining service with a backed-up name.
+If verification fails or a renamed or untracked service still points at
+DNSRivet, the backup stays in place and the job is left running. Restore the
+affected service's known DNS settings or its original name, then retry `stop`.
+The backup uses service names, so avoid reusing a name for a different service
+while takeover is active. `uninstall` also removes the installed binary
 and `/Library/LaunchDaemons/io.github.wenliangcao.dnsrivet.plist`. User
 configuration remains intact.
 
@@ -729,8 +735,9 @@ sudo dnsrivet uninstall
 `start` 会验证配置和端口，安装二进制与配置，加载
 `io.github.wenliangcao.dnsrivet`，探测本地 DNS，再逐项备份并替换活动网络服务的
 DNS。监听器必须为 `example.com A` 返回完整应答，且查询名或 CNAME 链末端有 IN/A
-记录。系统回退也可能满足这一条件，可用 `doctor` 单独检查各配置上游。中途失败会回滚
-已修改的服务。
+记录。系统回退也可能满足这一条件，可用 `doctor` 单独检查各配置上游。写入接管标记前
+会逐项读回 DNS。写入、校验或创建标记失败时，会尝试回滚所有已尝试写入的服务，
+包括报告写入失败的那一项。看门狗纠正 DNS 后也会读回核对。
 
 如果 macOS 报告了启动后新出现的启用网络服务，看门狗会先记录该服务原有的 DNS，
 再将它指向 DNSRivet；执行 `stop` 时会连同原有服务一起恢复。每次看门狗检查时，
@@ -773,9 +780,11 @@ launchd 限制、启动恢复环境及带网络位置信息的备份。日志不
 后才具备位置校验。
 
 `start`、`stop`、`restart` 和 `uninstall` 使用跨进程锁串行执行。
-`stop` 恢复 DNS 并禁用服务，但保留已安装的二进制、配置和 plist。如果改名或未记录的
-网络服务仍指向 DNSRivet，会保留备份并拒绝停止；请先恢复该服务已知正确的 DNS
-或原名称后重试，避免留下失效的本地 resolver。`uninstall` 还会删除已安装二进制与
+`stop` 恢复 DNS 并禁用服务，保留已安装的二进制、配置和 plist。回滚与 `stop` 都会
+核对仍在的同名网络服务，确认自动配置或手动 DNS 地址及顺序与备份一致。若校验失败，
+或改名、未记录的服务仍指向 DNSRivet，会保留备份并让守护进程继续运行。请先恢复
+受影响服务的原始 DNS 或原名称，再重试 `stop`。备份按名称识别服务，接管期间请避免
+给不同的服务复用同一名称。`uninstall` 还会删除已安装二进制与
 `/Library/LaunchDaemons/io.github.wenliangcao.dnsrivet.plist`，用户配置仍保留。
 
 可以在一次命令中安装新配置并重启：
