@@ -1,0 +1,252 @@
+//! Hickory 0.26's HTTP clients discard response headers. Keep them until
+//! RFC 8484 §5.1 aging, then hand the adjusted DNS wire image to DnsExchange.
+
+use crate::config::{Proto, Upstream};
+use crate::wire;
+use bytes::Bytes;
+use futures_core::Stream;
+use hickory_net::NetError;
+use hickory_net::h3::BodyStream;
+use hickory_net::http::fetch_body;
+use hickory_net::proto::op::{DnsRequest, DnsResponse};
+use hickory_net::xfer::{DnsRequestSender, DnsResponseStream};
+use http::{HeaderMap, Request, Uri, Version, header, response::Parts};
+use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr};
+use std::pin::Pin;
+use std::sync::Arc;
+use std::task::{Context, Poll};
+
+const DNS: &str = "application/dns-message";
+
+#[derive(Clone)]
+enum Sender {
+    H2(h2::client::SendRequest<Bytes>),
+    H3(h3::client::SendRequest<h3_quinn::OpenStreams, Bytes>),
+}
+
+pub(super) struct Connection {
+    uri: Uri,
+    sender: Sender,
+    // DnsExchange polls the driver alongside its outbound request queue.
+    // Closing the exchange drops the driver, including during cancellation.
+    driver: Option<Pin<Box<dyn Future<Output = ()> + Send>>>,
+}
+
+pub(super) async fn connect(
+    up: &Upstream,
+    tls: &rustls::ClientConfig,
+    addr: SocketAddr,
+) -> Result<Connection, NetError> {
+    let authority = if up.port == 443 {
+        up.host.clone()
+    } else {
+        format!("{}:{}", up.host, up.port)
+    };
+    let uri = Uri::builder()
+        .scheme("https")
+        .authority(authority)
+        .path_and_query(up.path.as_str())
+        .build()
+        .map_err(|_| NetError::Message("invalid DoH URL"))?;
+    let mut tls = tls.clone();
+    if up.proto == Proto::Doh {
+        tls.alpn_protocols = vec![b"h2".to_vec()];
+        let name = rustls::pki_types::ServerName::try_from(up.host.clone())
+            .map_err(|_| NetError::Message("invalid DoH host"))?;
+        let tcp = tokio::net::TcpStream::connect(addr).await?;
+        tcp.set_nodelay(true)?;
+        let tls = tokio_rustls::TlsConnector::from(Arc::new(tls))
+            .connect(name, tcp)
+            .await?;
+        let (sender, driver) = h2::client::Builder::new()
+            .enable_push(false)
+            .handshake(tls)
+            .await?;
+        return Ok(Connection {
+            uri,
+            sender: Sender::H2(sender),
+            driver: Some(Box::pin(async move {
+                let _ = driver.await;
+            })),
+        });
+    }
+
+    tls.alpn_protocols = vec![b"h3".to_vec()];
+    let crypto = quinn::crypto::rustls::QuicClientConfig::try_from(tls)?;
+    let mut config = quinn::ClientConfig::new(Arc::new(crypto));
+    let mut transport = quinn::TransportConfig::default();
+    transport
+        .datagram_receive_buffer_size(None)
+        .datagram_send_buffer_size(0)
+        .max_concurrent_bidi_streams(0u32.into())
+        .max_concurrent_uni_streams(4u32.into());
+    config.transport_config(Arc::new(transport));
+    let local = if addr.is_ipv4() {
+        (Ipv4Addr::UNSPECIFIED, 0).into()
+    } else {
+        (Ipv6Addr::UNSPECIFIED, 0).into()
+    };
+    let endpoint = quinn::Endpoint::client(local)?;
+    let quic = endpoint.connect_with(config, addr, &up.host)?.await?;
+    let (mut driver, sender) = h3::client::new(h3_quinn::Connection::new(quic))
+        .await
+        .map_err(|_| NetError::Message("HTTP/3 connection failed"))?;
+    Ok(Connection {
+        uri,
+        sender: Sender::H3(sender),
+        driver: Some(Box::pin(async move {
+            driver.wait_idle().await;
+        })),
+    })
+}
+
+impl Stream for Connection {
+    type Item = Result<(), NetError>;
+
+    fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+        match &mut self.driver {
+            Some(driver) => driver.as_mut().poll(cx).map(|()| None),
+            None => Poll::Ready(None),
+        }
+    }
+}
+
+impl DnsRequestSender for Connection {
+    fn send_message(&mut self, mut query: DnsRequest) -> DnsResponseStream {
+        query.metadata.id = 0;
+        let body = match query.to_vec() {
+            Ok(body) => Bytes::from(body),
+            Err(err) => return NetError::from(err).into(),
+        };
+        Box::pin(self.sender.clone().post(self.uri.clone(), body)).into()
+    }
+
+    fn shutdown(&mut self) {
+        self.driver = None;
+    }
+
+    fn is_shutdown(&self) -> bool {
+        self.driver.is_none()
+    }
+}
+
+impl Sender {
+    async fn post(self, uri: Uri, body: Bytes) -> Result<DnsResponse, NetError> {
+        let version = match self {
+            Self::H2(_) => Version::HTTP_2,
+            Self::H3(_) => Version::HTTP_3,
+        };
+        let request = Request::post(uri)
+            .version(version)
+            .header(header::CONTENT_TYPE, DNS)
+            .header(header::ACCEPT, DNS)
+            .header(header::CONTENT_LENGTH, body.len())
+            .body(())
+            .map_err(|_| NetError::Message("invalid DoH request"))?;
+        match self {
+            Self::H2(sender) => {
+                let (reply, mut stream) = sender.ready().await?.send_request(request, false)?;
+                stream.send_data(body, true)?;
+                let (parts, body) = reply.await?.into_parts();
+                response(parts, H2Body(body)).await
+            }
+            Self::H3(mut sender) => {
+                let mut stream = sender.send_request(request).await?;
+                stream.send_data(body).await?;
+                stream.finish().await?;
+                let (parts, ()) = stream.recv_response().await?.into_parts();
+                let body = BodyStream::from(|cx: &mut Context<'_>| stream.poll_recv_data(cx));
+                response(parts, body).await
+            }
+        }
+    }
+}
+
+/// `fetch_body` copies each frame into a bounded DNS buffer. Return its
+/// HTTP/2 credit as we go, or interleaved replies can exhaust the shared
+/// connection window before any one of them reaches END_STREAM.
+struct H2Body(h2::RecvStream);
+
+impl Stream for H2Body {
+    type Item = Result<Bytes, h2::Error>;
+
+    fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+        match self.0.poll_data(cx) {
+            Poll::Ready(Some(Ok(frame))) => {
+                self.0.flow_control().release_capacity(frame.len())?;
+                Poll::Ready(Some(Ok(frame)))
+            }
+            other => other,
+        }
+    }
+}
+
+async fn response<E: Into<NetError>>(
+    parts: Parts,
+    body: impl Stream<Item = Result<impl bytes::Buf, E>> + Unpin,
+) -> Result<DnsResponse, NetError> {
+    if !parts.status.is_success() {
+        return Err(NetError::Http {
+            status: parts.status,
+            body: String::new(),
+        });
+    }
+    let headers = &parts.headers;
+    if headers
+        .get(header::CONTENT_TYPE)
+        .is_some_and(|value| value != DNS)
+    {
+        return Err(NetError::InvalidContentType(String::new()));
+    }
+    let length = headers
+        .get(header::CONTENT_LENGTH)
+        .map(|value| value.to_str()?.parse::<usize>().map_err(NetError::from))
+        .transpose()?;
+    let mut bytes = fetch_body(body, length).await?;
+    let age = age_seconds(headers);
+    if age != 0 {
+        // Normalize negative SOA TTLs against MINIMUM before subtracting Age.
+        wire::cap_negative_ttl(&mut bytes, u32::MAX);
+        if !wire::adjust_ttls(&mut bytes, age) {
+            return Err(NetError::Message("invalid aged DNS response"));
+        }
+    }
+    Ok(DnsResponse::from_buffer(bytes.to_vec())?)
+}
+
+/// RFC 9111 §§1.2.2, 5.1. Use the first value, ignore invalid syntax and
+/// saturate a decimal overflow to a value larger than every DNS TTL.
+fn age_seconds(headers: &HeaderMap) -> u64 {
+    let Some(value) = headers.get(header::AGE).and_then(|v| v.to_str().ok()) else {
+        return 0;
+    };
+    let first = value.split(',').next().unwrap_or_default().trim();
+    if first.is_empty() || !first.bytes().all(|b| b.is_ascii_digit()) {
+        return 0;
+    }
+    first.parse().unwrap_or(u64::MAX)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn age_uses_the_first_value_and_never_wraps() {
+        let mut headers = HeaderMap::new();
+        assert_eq!(age_seconds(&headers), 0);
+        for (value, expected) in [
+            ("", 0),
+            ("-1", 0),
+            ("+2", 0),
+            ("1.5", 0),
+            ("bad, 20", 0),
+            ("0042, 99", 42),
+            ("18446744073709551616", u64::MAX),
+        ] {
+            headers.insert(header::AGE, value.parse().unwrap());
+            headers.append(header::AGE, "7".parse().unwrap());
+            assert_eq!(age_seconds(&headers), expected, "Age {value:?}");
+        }
+    }
+}

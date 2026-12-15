@@ -24,11 +24,11 @@
 //! - deadline expiry after sleep or a route change under that lease: no
 //!   backoff, one retry on a fresh connection with a short extra budget.
 
+mod doh;
+
 use crate::config::{IpStack, Proto, Upstream};
 use crate::upstream::bootstrap::Bootstrap;
 use hickory_net::NetError;
-use hickory_net::h2::HttpsClientStream;
-use hickory_net::h3::H3ClientStream;
 use hickory_net::proto::op::{DnsRequest, DnsRequestOptions, Message};
 use hickory_net::quic::QuicClientStream;
 use hickory_net::runtime::{TokioRuntimeProvider, TokioTime};
@@ -63,7 +63,7 @@ pub(crate) fn crypto_provider() -> rustls::crypto::CryptoProvider {
 
 /// rustls config shared by every encrypted upstream: aws-lc-rs provider,
 /// webpki (Mozilla) trust anchors, session resumption on by default.
-/// ALPN stays empty — hickory fills in h2 / doq / h3 per transport.
+/// Each transport fills in its own ALPN on a clone.
 pub fn base_tls_config() -> rustls::ClientConfig {
     let mut roots = rustls::RootCertStore::empty();
     roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
@@ -649,25 +649,10 @@ async fn connect(
             let (conn, handle) = tls_client_connect(addr, server_name, tls.clone(), provider);
             connect_dot(conn, handle, deadline).await
         }
-        Proto::Doh => {
-            let builder = HttpsClientStream::builder(tls.clone(), provider);
-            finish(
-                builder.build(addr, up.host.as_str().into(), up.path.as_str().into()),
-                deadline,
-            )
-            .await
-        }
+        Proto::Doh | Proto::Doh3 => finish(doh::connect(up, tls, addr), deadline).await,
         Proto::Doq => {
             let builder = QuicClientStream::builder().crypto_config((**tls).clone());
             finish(builder.build(addr, up.host.as_str().into()), deadline).await
-        }
-        Proto::Doh3 => {
-            let builder = H3ClientStream::builder().crypto_config((**tls).clone());
-            finish(
-                builder.build(addr, up.host.as_str().into(), up.path.as_str().into()),
-                deadline,
-            )
-            .await
         }
         Proto::Legacy => unreachable!("legacy upstreams don't use encrypted channels"),
     }
@@ -702,7 +687,7 @@ async fn finish<F, S>(
     deadline: Option<Instant>,
 ) -> Result<(DnsExchange<TokioRuntimeProvider>, Arc<AtomicBool>), String>
 where
-    F: Future<Output = Result<S, NetError>> + Send + 'static,
+    F: Future<Output = Result<S, NetError>> + Send,
     S: DnsRequestSender,
 {
     let limit = match deadline {
@@ -722,6 +707,9 @@ where
     });
     Ok((exchange, alive))
 }
+
+#[cfg(test)]
+mod doh_tests;
 
 #[cfg(test)]
 mod tests {
@@ -1994,7 +1982,7 @@ mod tests {
         }
     }
 
-    fn test_tls_configs(
+    pub(super) fn test_tls_configs(
         alpn: Option<&[u8]>,
     ) -> (Arc<rustls::ClientConfig>, Arc<rustls::ServerConfig>) {
         let provider = Arc::new(crypto_provider());

@@ -36,6 +36,9 @@ One binary. One runtime thread. No telemetry. No control plane.
   during VPN route changes and cache invalidation.
 - Expire a cached reply with its shortest ordinary record in any section.
   Responses carrying EDNS options are used only for the current exchange.
+- Deduct HTTP `Age` from DoH and DoH3 replies before answering the client.
+  Return HTTP/2 flow-control credit as frames arrive so concurrent large
+  replies can finish on a shared connection.
 - Cache a final SERVFAIL for one second when every upstream selected for
   the query returns a complete, reusable SERVFAIL.
 - Serve UDP cache hits even with all 512 forwarding slots occupied when
@@ -511,6 +514,12 @@ with EDNS options (including Extended DNS Errors) bypass the cache. For an
 empty EDNS(0) OPT, cached replies advertise the local 4,096-byte capacity
 and copy the client's DO bit.
 
+DoH and DoH3 subtract the HTTP `Age` in seconds from each record's TTL,
+even when the local cache is disabled. For negative answers the SOA TTL
+is first limited by SOA.MINIMUM. A 600-second record with an `Age` of 250
+has 350 seconds left on the first reply. At 600 or more, its TTL is zero
+and the next query goes upstream again.
+
 With caching enabled, a final SERVFAIL can be reused for one second. All
 configured upstreams on the selected route must have replied with SERVFAIL
 and only the question and an optional empty OPT. Timeouts, incomplete
@@ -593,6 +602,8 @@ DNSRivet 是一个以 Rust 编写的小型单进程 DNS 守护程序。它接收
 
 - DNS-SD 实例名中含有字面点号时，按真实父域分流，VPN 路由变化与缓存失效使用同一规则。
 - 各区段中最短的普通记录 TTL 决定整包缓存寿命。带 EDNS 选项的应答仅供当前请求使用。
+- DoH 和 DoH3 在首次应答前从 TTL 中扣除 HTTP `Age`。HTTP/2 按帧归还接收额度，
+  避免同一连接上的多个大应答互相阻塞。
 - 当前路由选中的配置上游全部返回完整、可复用的 SERVFAIL 时，缓存该失败一秒。
 - 512 个转发槽位全部占用时，UDP 缓存命中仍可直接应答。需要等待发送的报文仍受额度限制。
 - 接管前要求完整、匹配的 A 应答，写入 DNS 后读回核对。恢复无法确认时保留备份。
@@ -911,6 +922,10 @@ IP 目标冲突的名称时才报错。请改名或选用无歧义的 `upstream.
 缓存。正向缓存最长一天，负缓存还受 SOA.MINIMUM 和 600 秒上限约束。带 EDNS 选项
 （包括扩展 DNS 错误）的应答不缓存。对于空的 EDNS(0) OPT，缓存命中时使用本地
 4096 字节接收上限和客户端的 DO 位。
+
+即使关闭本地缓存，DoH 和 DoH3 也会从每条记录的 TTL 中扣除 HTTP `Age` 指示的秒数。
+对于否定应答，先以 SOA.MINIMUM 限制 SOA 的 TTL。原始 TTL 为 600 秒、`Age` 为 250 秒时，
+首次应答剩余 350 秒。`Age` 达到或超过 600 秒时，TTL 降为零，下次查询重新访问上游。
 
 启用缓存后，只有当前路由选中的配置上游全部返回 SERVFAIL，且每份应答只含问题段
 和可选的空 OPT，才会按问题缓存该失败一秒。超时、未完成的尝试和本地错误不计入。

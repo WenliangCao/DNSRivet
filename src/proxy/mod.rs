@@ -557,6 +557,18 @@ fn lookup(
     })
 }
 
+#[cfg(test)]
+pub(crate) async fn resolve_twice(manager: &Manager, query: &[u8]) -> [Vec<u8>; 2] {
+    let cache = Cache::new(true, 4);
+    let first = resolve_query(manager, &cache, &[], query, false).await;
+    let mut other = query.to_vec();
+    other[1] ^= 1;
+    let second = resolve_query(manager, &cache, &[], &other, false).await;
+    assert_eq!(&first[..2], &query[..2]);
+    assert_eq!(&second[..2], &other[..2]);
+    [first, second]
+}
+
 async fn resolve_query(
     manager: &Manager,
     cache: &Cache,

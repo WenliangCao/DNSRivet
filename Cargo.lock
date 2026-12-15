@@ -157,17 +157,23 @@ name = "dnsrivet"
 version = "0.4.3"
 dependencies = [
  "aws-lc-rs",
+ "bytes",
  "futures-core",
+ "h2",
+ "h3",
+ "h3-quinn",
  "hickory-net",
  "http",
  "lexopt",
  "log",
  "lru",
  "nix",
+ "quinn",
  "rustls",
  "serde",
  "socket2",
  "tokio",
+ "tokio-rustls",
  "toml",
  "webpki-roots",
 ]
