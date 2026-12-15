@@ -30,6 +30,16 @@ One binary. One runtime thread. No telemetry. No control plane.
 - Native `launchd` service management
 - One-line CLI configuration backed by the same TOML validation path
 
+## Unreleased
+
+- Match the real parent suffix of DNS-SD names containing literal dots, including
+  during VPN route changes and cache invalidation.
+- Expire a cached reply with its shortest ordinary record in any section.
+  Responses carrying EDNS options are used only for the current exchange.
+- Require a complete matching A answer before takeover, verify DNS writes, and
+  keep recovery data when a restore cannot be verified. See the
+  [macOS lifecycle checks](scripts/macos-lifecycle.md).
+
 ## 0.4.3 changes
 
 - Add `[split_dns]` and `--split-dns SUFFIX=TARGET` to route matching domain
@@ -45,8 +55,7 @@ One binary. One runtime thread. No telemetry. No control plane.
   family
 - Cap each client TCP connection at 32 in-flight queries and close it after a
   failed or timed-out write, so a partial frame is never followed by another
-- Do not cache empty referrals or non-zero EDNS extended RCODEs, and derive
-  positive cache TTLs from answer records only
+- Do not cache empty referrals or non-zero EDNS extended RCODEs
 - Leave the watchdog's slow cadence once DNS settings are stable again; read
   every DHCPv4 and DHCPv6 DNS server, and retry briefly while DHCP completes
 - Keep the takeover in place when the daemon fails during `restart`; open log
@@ -567,6 +576,13 @@ DNSRivet 是一个以 Rust 编写的小型单进程 DNS 守护程序。它接收
 - 原生 `launchd` 服务管理
 - 一行终端参数配置，并与 TOML 共用同一套校验逻辑
 
+## 尚未发布
+
+- DNS-SD 实例名中含有字面点号时，按真实父域分流，VPN 路由变化与缓存失效使用同一规则。
+- 各区段中最短的普通记录 TTL 决定整包缓存寿命。带 EDNS 选项的应答仅供当前请求使用。
+- 接管前要求完整、匹配的 A 应答，写入 DNS 后读回核对。恢复无法确认时保留备份。
+  详见 [macOS 服务验收](scripts/macos-lifecycle.md)。
+
 ## 0.4.3 更新
 
 - 新增 `[split_dns]` 与 `--split-dns SUFFIX=TARGET`，按域名后缀把查询分流到
@@ -578,7 +594,7 @@ DNSRivet 是一个以 Rust 编写的小型单进程 DNS 守护程序。它接收
   某个地址族查询失败时继续查询下一个服务器
 - 每条客户端 TCP 连接最多 32 个在途查询；写入失败或超时后关闭连接，避免半截
   帧后再写入其他应答
-- 不缓存空 referral 和非零 EDNS 扩展 RCODE；正向缓存 TTL 只取应答记录
+- 不缓存空 referral 和非零 EDNS 扩展 RCODE
 - DNS 设置恢复稳定后，看门狗会退出慢节奏；读取全部 DHCPv4 与 DHCPv6 DNS 服务器，
   DHCP 尚未完成时短暂重试
 - `restart` 期间守护进程启动失败时保留接管；日志文件以 `O_NOFOLLOW` 打开
