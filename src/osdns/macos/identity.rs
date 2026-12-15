@@ -1,7 +1,7 @@
 //! Resolve the names exposed by networksetup in the current SystemConfiguration set.
 
 use super::{SCUTIL, list_service_output, parse_all_services, parse_services, stdout};
-use objc2_core_foundation::CFString;
+use objc2_core_foundation::{CFRetained, CFString};
 use objc2_system_configuration::{SCNetworkService, SCNetworkSet, SCPreferences};
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
@@ -41,8 +41,9 @@ pub(super) struct Network {
     pub enabled: Vec<String>,
 }
 
-fn preferences() -> Result<(objc2_core_foundation::CFRetained<SCPreferences>, String), String> {
-    let prefs = SCPreferences::new(None, &CFString::from_str("DNSRivet"), None)
+fn preferences(file: Option<&str>) -> Result<(CFRetained<SCPreferences>, String), String> {
+    let file = file.map(CFString::from_str);
+    let prefs = SCPreferences::new(None, &CFString::from_str("DNSRivet"), file.as_deref())
         .ok_or("cannot open network preferences")?;
     let id = SCNetworkSet::current(&prefs)
         .and_then(|set| set.set_id())
@@ -60,9 +61,10 @@ pub(super) fn valid_id(id: &str) -> bool {
 // Enumerate just the keys with scutil, then resolve every member in one
 // preferences session. The plist's UserDefinedName can differ from the name
 // returned by SCNetworkServiceGetName (including localized default names).
-fn member_ids(path: &str, count: usize) -> Result<Vec<String>, String> {
+fn member_ids(file: Option<&str>, path: &str, count: usize) -> Result<Vec<String>, String> {
     let mut child = Command::new(SCUTIL)
         .arg("--prefs")
+        .args(file)
         .env("LC_ALL", "C")
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -122,12 +124,15 @@ fn member(prefs: &SCPreferences, location: &str, id: &str) -> Result<(Service, b
 }
 
 pub(super) fn location_id() -> Result<String, String> {
-    preferences().map(|(_, id)| id)
+    preferences(None).map(|(_, id)| id)
 }
 
-// Refresh the preferences session immediately before a name-based write.
-pub(super) fn verify(location: &str, service: &Service) -> Result<(), String> {
-    let (prefs, current) = preferences()?;
+pub(super) fn verify_at(
+    file: Option<&str>,
+    location: &str,
+    service: &Service,
+) -> Result<(), String> {
+    let (prefs, current) = preferences(file)?;
     if current != location {
         return Err("network location changed during DNS update".into());
     }
@@ -142,17 +147,26 @@ pub(super) fn verify(location: &str, service: &Service) -> Result<(), String> {
 }
 
 pub(super) fn current() -> Result<Network, String> {
-    let (prefs, location) = preferences()?;
+    current_from(None, list_service_output)
+}
+
+// Tests can point both readers at the same private plist. networksetup only
+// supports the live configuration, so its service list is supplied separately.
+pub(super) fn current_from(
+    file: Option<&str>,
+    list: impl FnOnce() -> Result<String, String>,
+) -> Result<Network, String> {
+    let (prefs, location) = preferences(file)?;
     let path = format!("/Sets/{location}/Network/Service");
     let count = prefs
         .path_get_value(&CFString::from_str(&path))
         .ok_or("cannot enumerate network services")?
         .len();
     let mut members = Vec::new();
-    for id in member_ids(&path, count)? {
+    for id in member_ids(file, &path, count)? {
         members.push(member(&prefs, &location, &id)?);
     }
-    let text = list_service_output()?;
+    let text = list()?;
     Ok(Network {
         location,
         services: visible(&text, &members)?,
@@ -236,7 +250,7 @@ mod tests {
         assert_eq!(network, current().unwrap());
         println!("location\t{}", network.location);
         for service in network.services {
-            verify(&network.location, &service).unwrap();
+            verify_at(None, &network.location, &service).unwrap();
             println!(
                 "service\t{}\t{}\t{}",
                 service.id.unwrap(),

@@ -190,12 +190,21 @@ impl Backup {
         Ok(())
     }
 
-    fn check_target(&self, service: &Service) -> Result<(), String> {
-        if let Some(location) = &self.location_id {
-            identity::verify(location, service)
-        } else {
-            self.check_location()
-        }
+    // networksetup addresses services by name. Check a fresh preferences
+    // session on both sides of each write to detect changes to that mapping.
+    fn write_checked(
+        &self,
+        file: Option<&str>,
+        target: &Service,
+        write: impl FnOnce(&str) -> Result<(), String>,
+    ) -> Result<(), String> {
+        let verify = || match &self.location_id {
+            Some(location) => identity::verify_at(file, location, target),
+            None => self.check_location(),
+        };
+        verify()?;
+        write(&target.name)?;
+        verify()
     }
 }
 
@@ -1241,23 +1250,22 @@ fn get_dns_servers(service: &str) -> Result<Vec<String>, String> {
 }
 
 fn set_dns_servers(backup: &Backup, target: &Service, servers: &[String]) -> Result<(), String> {
-    backup.check_target(target)?;
-    let service = target.name.as_str();
-    let mut args = vec!["-setdnsservers", service];
-    if servers.is_empty() {
-        args.push("Empty");
-    } else {
-        args.extend(servers.iter().map(String::as_str));
-    }
-    let output = run(NETWORKSETUP, &args)?;
-    if output.status.success() {
-        backup.check_target(target)
-    } else {
-        Err(format!(
-            "set DNS servers for {service:?}: {}",
-            String::from_utf8_lossy(&output.stderr).trim()
-        ))
-    }
+    backup.write_checked(None, target, |service| {
+        let mut args = vec!["-setdnsservers", service];
+        if servers.is_empty() {
+            args.push("Empty");
+        } else {
+            args.extend(servers.iter().map(String::as_str));
+        }
+        let output = run(NETWORKSETUP, &args)?;
+        if !output.status.success() {
+            return Err(format!(
+                "set DNS servers for {service:?}: {}",
+                String::from_utf8_lossy(&output.stderr).trim()
+            ));
+        }
+        Ok(())
+    })
 }
 
 fn write_backup(backup: &Backup) -> Result<(), String> {
@@ -1346,6 +1354,8 @@ pub fn flush_caches() {
 
 #[cfg(test)]
 mod tests {
+    mod private_preferences;
+
     use super::*;
 
     #[test]
@@ -1978,70 +1988,6 @@ resolver #1
                 assert!(!fixture.path.exists());
             }
         }
-    }
-
-    #[test]
-    fn watchdog_saves_reused_name_separately_and_restore_follows_both_ids() {
-        let mut backup = identified_backup();
-        let renamed = identified("Renamed", "wifi-id");
-        let replacement = identified("Wi-Fi", "new-id");
-        let lan = identified("USB LAN", "lan-id");
-        let live = [renamed.clone(), replacement.clone(), lan.clone()];
-        let fixture = RestoreFixture::new(
-            &backup,
-            &[
-                ("Renamed", &["127.0.0.1"]),
-                ("Wi-Fi", &["198.51.100.53"]),
-                ("USB LAN", &["127.0.0.1"]),
-            ],
-        );
-        let snapshots: Vec<_> = live
-            .iter()
-            .map(|s| (s.clone(), fixture.dns.borrow()[&s.name].clone()))
-            .collect();
-        let server = "127.0.0.1".parse().unwrap();
-        prepare_watchdog_backup(&mut backup, &snapshots, server, |updated| {
-            write_backup_at(&fixture.path, updated)
-        })
-        .unwrap();
-        let mut saved = read_backup_at(&fixture.path).unwrap();
-        assert_eq!(saved.services.len(), 3);
-        assert_eq!(saved.original(&renamed).unwrap().servers, ["192.0.2.53"]);
-        assert_eq!(
-            saved.original(&replacement).unwrap().servers,
-            ["198.51.100.53"]
-        );
-        prepare_watchdog_backup(&mut saved, &snapshots, server, |_| {
-            panic!("snapshot already exists")
-        })
-        .unwrap();
-        let watched = watched_services(&saved, snapshots, "127.0.0.1");
-        let drifted = services_needing_reassert(&watched, "127.0.0.1");
-        assert_eq!(drifted, [&replacement]);
-        fixture
-            .dns
-            .borrow_mut()
-            .insert(replacement.name.clone(), vec!["127.0.0.1".into()]);
-        restore_at(
-            &fixture.path,
-            None,
-            |_| Ok(live.to_vec()),
-            |name| Ok(fixture.dns.borrow()[name].clone()),
-            |_, target, servers| {
-                assert!(live.contains(target));
-                fixture
-                    .dns
-                    .borrow_mut()
-                    .insert(target.name.clone(), servers.to_vec());
-                Ok(())
-            },
-            |saved| verify_location(saved, "home-id"),
-        )
-        .unwrap();
-        assert_eq!(fixture.dns.borrow()["Renamed"], ["192.0.2.53"]);
-        assert_eq!(fixture.dns.borrow()["Wi-Fi"], ["198.51.100.53"]);
-        assert!(fixture.dns.borrow()["USB LAN"].is_empty());
-        assert!(!fixture.path.exists());
     }
 
     #[test]
