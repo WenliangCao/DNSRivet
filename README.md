@@ -347,10 +347,13 @@ cannot make the operation atomic with changes by other tools.
 `start`, `stop`, `restart`, and `uninstall` are serialized across processes.
 `stop` restores DNS and disables the job while preserving the installed binary,
 configuration, and property list. Both rollback and `stop` check the ordered
-DNS list or automatic setting of each remaining backed-up service. If verification
-fails or an untracked service still points at DNSRivet, the backup stays in
-place and the job is left running. Check the affected service, restore any
-untracked service's known DNS settings and retry `stop`.
+DNS list or automatic setting of each remaining backed-up service. For v3
+backups, this check fails if `networksetup` omits a backed-up service whose
+ID still belongs to the current location. Retry `stop` once the service is
+listed again. If verification fails or an untracked service still points at
+DNSRivet, the backup stays in place and the job is left running. Check the
+affected service, restore any untracked service's known DNS settings and
+retry `stop`.
 `uninstall` also removes the installed binary
 and `/Library/LaunchDaemons/io.github.wenliangcao.dnsrivet.plist`. User
 configuration remains intact.

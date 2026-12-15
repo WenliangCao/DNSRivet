@@ -1,12 +1,15 @@
 # macOS DNS lifecycle checks
 
 The default Rust test suite exercises service renames, reuse of a name by a
-different service, and a location change during restore. Run just these tests
-with `cargo test --locked --bin dnsrivet private_preferences`. They use real
+different service, incomplete service lists and a location change during
+restore. Run `cargo test --locked --bin dnsrivet private_preferences` to
+exercise these cases. The tests use real
 SystemConfiguration sessions and `scutil --prefs` on a temporary plist,
 simulate `networksetup` in memory and never change system DNS. They verify
 that a failed restore preserves the backup and a retry restores each service's
-ordered DNS list. The full cycle below also exercises launchd and live writes.
+ordered DNS list. They also check that a backed-up ID omitted by `networksetup`
+blocks restoration until the service is visible again or its ID leaves the
+location. The full cycle below also exercises launchd and live writes.
 
 `check-macos-dns.swift` is read-only. It uses SystemConfiguration to compare
 location and service IDs, names, enabled state, ordered manual DNS lists,

@@ -161,6 +161,7 @@ impl Backup {
                     .into_iter()
                     .map(|name| Service { name, id: None })
                     .collect(),
+                service_ids: HashSet::new(),
                 enabled: parse_services(&text),
             }
         };
@@ -395,11 +396,29 @@ fn restore_dns(rollback_count: Option<usize>) -> Result<(), String> {
     restore_at(
         Path::new(BACKUP_PATH),
         rollback_count,
-        |backup| Ok(backup.network()?.services),
+        |backup| restore_services(backup, backup.network()?),
         get_dns_servers,
         set_dns_servers,
         Backup::check_location,
     )
+}
+
+// A missing name alone cannot prove deletion. Check every inventory, including
+// the final one before discarding the backup. Legacy backups have no IDs.
+fn restore_services(backup: &Backup, network: Network) -> Result<Vec<Service>, String> {
+    for saved in &backup.services {
+        if let Some(id) = &saved.service.id
+            && network.service_ids.contains(id)
+            && !network.services.iter().any(|s| s.matches(&saved.service))
+        {
+            return Err(format!(
+                "backed-up service {:?} still exists in SystemConfiguration but networksetup omitted it. \
+                 DNS backup retained. Retry `dnsrivet stop` when the service is listed again",
+                saved.service.name
+            ));
+        }
+    }
+    Ok(network.services)
 }
 
 fn same_dns_server(a: &str, b: &str) -> bool {

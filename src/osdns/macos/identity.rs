@@ -37,7 +37,10 @@ impl From<&str> for Service {
 #[derive(Debug, Eq, PartialEq)]
 pub(super) struct Network {
     pub location: String,
+    /// Services exposed by `networksetup` and safe to configure by name.
     pub services: Vec<Service>,
+    /// All IDs in this location, including services omitted by `networksetup`.
+    pub service_ids: HashSet<String>,
     pub enabled: Vec<String>,
 }
 
@@ -61,7 +64,7 @@ pub(super) fn valid_id(id: &str) -> bool {
 // Enumerate just the keys with scutil, then resolve every member in one
 // preferences session. The plist's UserDefinedName can differ from the name
 // returned by SCNetworkServiceGetName (including localized default names).
-fn member_ids(file: Option<&str>, path: &str, count: usize) -> Result<Vec<String>, String> {
+fn member_ids(file: Option<&str>, path: &str, count: usize) -> Result<HashSet<String>, String> {
     let mut child = Command::new(SCUTIL)
         .arg("--prefs")
         .args(file)
@@ -81,7 +84,7 @@ fn member_ids(file: Option<&str>, path: &str, count: usize) -> Result<Vec<String
     parse_ids(&text, path, count)
 }
 
-fn parse_ids(text: &str, path: &str, count: usize) -> Result<Vec<String>, String> {
+fn parse_ids(text: &str, path: &str, count: usize) -> Result<HashSet<String>, String> {
     let prefix = format!("{path}/");
     let mut seen = HashSet::new();
     for line in text.lines().map(str::trim).filter(|line| !line.is_empty()) {
@@ -97,7 +100,7 @@ fn parse_ids(text: &str, path: &str, count: usize) -> Result<Vec<String>, String
     if count == 0 || count != seen.len() {
         return Err("incomplete network service inventory".into());
     }
-    Ok(seen.into_iter().collect())
+    Ok(seen)
 }
 
 fn member(prefs: &SCPreferences, location: &str, id: &str) -> Result<(Service, bool), String> {
@@ -162,14 +165,16 @@ pub(super) fn current_from(
         .path_get_value(&CFString::from_str(&path))
         .ok_or("cannot enumerate network services")?
         .len();
-    let mut members = Vec::new();
-    for id in member_ids(file, &path, count)? {
-        members.push(member(&prefs, &location, &id)?);
+    let service_ids = member_ids(file, &path, count)?;
+    let mut members = Vec::with_capacity(service_ids.len());
+    for id in &service_ids {
+        members.push(member(&prefs, &location, id)?);
     }
     let text = list()?;
     Ok(Network {
         location,
         services: visible(&text, &members)?,
+        service_ids,
         enabled: parse_services(&text),
     })
 }
@@ -202,7 +207,10 @@ mod tests {
     fn service_paths_must_cover_the_set_once_and_only_the_set() {
         let path = "/Sets/Home/Network/Service";
         let wifi = format!("  path [0] = {path}/wifi-id\n");
-        assert_eq!(parse_ids(&wifi, path, 1).unwrap(), ["wifi-id"]);
+        assert_eq!(
+            parse_ids(&wifi, path, 1).unwrap(),
+            HashSet::from(["wifi-id".into()])
+        );
         assert!(parse_ids(&wifi, path, 2).is_err());
         assert!(parse_ids(&wifi.repeat(2), path, 2).is_err());
         assert!(parse_ids(&wifi.replace("Home", "Work"), path, 1).is_err());

@@ -64,6 +64,68 @@ fn stale_name_is_rejected_before_writing() {
 }
 
 #[test]
+fn restore_retains_an_unlisted_service_until_it_is_visible_or_deleted() {
+    for deleted in [false, true] {
+        let fixture = RestoreFixture::new(
+            &identified_backup(),
+            &[("Renamed", &["127.0.0.1"]), ("USB LAN", &["127.0.0.1"])],
+        );
+        let persisted = std::fs::read(&fixture.path).unwrap();
+        let path = fixture.root.join("private network.plist");
+        let file = Some(path.to_str().unwrap());
+        let members = [
+            ("wifi-id", "Renamed"),
+            ("lan-id", "USB LAN"),
+            ("other-id", "Internal"),
+        ];
+        write_set(&path, "home-id", &members);
+        let restore = |listed: &str, rollback| {
+            restore_at(
+                &fixture.path,
+                rollback,
+                |b| {
+                    let network = identity::current_from(file, || Ok(listed.into()))?;
+                    verify_location(b, &network.location)?;
+                    restore_services(b, network)
+                },
+                |name| Ok(fixture.dns.borrow()[name].clone()),
+                |b, target, servers| {
+                    b.write_checked(file, target, |name| {
+                        fixture
+                            .dns
+                            .borrow_mut()
+                            .insert(name.into(), servers.to_vec());
+                        Ok(())
+                    })
+                },
+                |b| verify_location(b, "home-id"),
+            )
+        };
+
+        let partial = "header\nUSB LAN\n";
+        for rollback in [None, Some(2)] {
+            let err = restore(partial, rollback).unwrap_err();
+            assert!(err.contains("still exists in SystemConfiguration"), "{err}");
+            assert_eq!(std::fs::read(&fixture.path).unwrap(), persisted);
+            assert_eq!(fixture.dns.borrow()["Renamed"], ["127.0.0.1"]);
+            assert_eq!(fixture.dns.borrow()["USB LAN"], ["127.0.0.1"]);
+        }
+
+        // The unrelated internal service stays unlisted in both cases.
+        if deleted {
+            write_set(&path, "home-id", &members[1..]);
+            fixture.dns.borrow_mut().remove("Renamed");
+            restore(partial, None).unwrap();
+        } else {
+            restore("header\nUSB LAN\nRenamed\n", None).unwrap();
+            assert_eq!(fixture.dns.borrow()["Renamed"], ["192.0.2.53"]);
+        }
+        assert!(fixture.dns.borrow()["USB LAN"].is_empty());
+        assert!(!fixture.path.exists());
+    }
+}
+
+#[test]
 fn watchdog_and_interrupted_restore_follow_both_service_ids() {
     let mut backup = identified_backup();
     backup.services[0].servers.push("192.0.2.54".into());
@@ -129,7 +191,7 @@ fn watchdog_and_interrupted_restore_follow_both_service_ids() {
             |b| {
                 let network = read()?;
                 verify_location(b, &network.location)?;
-                Ok(network.services)
+                restore_services(b, network)
             },
             |name| Ok(fixture.dns.borrow()[name].clone()),
             |b, target, servers| {
