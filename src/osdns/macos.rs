@@ -1,6 +1,8 @@
 //! Transactional macOS DNS configuration through `networksetup`.
 
+mod identity;
 mod vpn;
+use identity::{Network, Service};
 pub use vpn::{tunnel_indices, vpn_routes};
 
 use super::lock::FsLock;
@@ -80,6 +82,8 @@ struct Backup {
     version: u8,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     location: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    location_id: Option<String>,
     services: Vec<ServiceDns>,
     #[serde(default)]
     fallback_servers: Vec<String>,
@@ -91,8 +95,108 @@ struct Backup {
 
 #[derive(Debug, Deserialize, Serialize)]
 struct ServiceDns {
-    name: String,
+    #[serde(flatten)]
+    service: Service,
     servers: Vec<String>,
+}
+
+impl Backup {
+    fn validate(&self) -> Result<(), String> {
+        match self.version {
+            1 | 2
+                if self.location_id.is_none()
+                    && self.services.iter().all(|s| s.service.id.is_none()) =>
+            {
+                return Ok(());
+            }
+            1 | 2 => return Err("unexpected service or location ID in legacy DNS backup".into()),
+            3 => (),
+            version => return Err(format!("unsupported DNS backup version {version}")),
+        }
+        if !self.location_id.as_deref().is_some_and(identity::valid_id)
+            || self.services.is_empty()
+            || self.takeover_servers.as_ref().is_none_or(Vec::is_empty)
+        {
+            return Err("incomplete version 3 DNS backup".into());
+        }
+        let mut ids = HashSet::new();
+        for saved in &self.services {
+            let id = saved
+                .service
+                .id
+                .as_deref()
+                .filter(|id| identity::valid_id(id))
+                .ok_or("invalid or missing DNS backup service ID")?;
+            if !ids.insert(id) {
+                return Err("duplicate DNS backup service ID".into());
+            }
+        }
+        Ok(())
+    }
+
+    fn original(&self, service: &Service) -> Option<&ServiceDns> {
+        self.services.iter().find(|s| s.service.matches(service))
+    }
+
+    fn location_key(&self) -> Option<&str> {
+        self.location_id.as_deref().or(self.location.as_deref())
+    }
+
+    fn check_location(&self) -> Result<(), String> {
+        if self.location_id.is_some() {
+            verify_location(self, &identity::location_id()?)
+        } else {
+            verify_location(self, &current_location()?)
+        }
+    }
+
+    fn network(&self) -> Result<Network, String> {
+        let network = if self.location_id.is_some() {
+            identity::current()?
+        } else {
+            let text = list_service_output()?;
+            Network {
+                location: current_location()?,
+                services: parse_all_services(&text)
+                    .into_iter()
+                    .map(|name| Service { name, id: None })
+                    .collect(),
+                enabled: parse_services(&text),
+            }
+        };
+        verify_location(self, &network.location)?;
+        Ok(network)
+    }
+
+    // A global saved list may include DNS from any original service. A
+    // missing source invalidates its provenance, even with a reused name.
+    fn fallback_location(&self) -> Result<String, String> {
+        if self.location_id.is_none() {
+            return current_location();
+        }
+        let network = self.network()?;
+        self.verify_fallback_sources(&network.services)?;
+        Ok(network.location)
+    }
+
+    fn verify_fallback_sources(&self, services: &[Service]) -> Result<(), String> {
+        if self
+            .services
+            .iter()
+            .any(|s| !services.iter().any(|live| live.matches(&s.service)))
+        {
+            return Err("network services changed since DNS takeover".into());
+        }
+        Ok(())
+    }
+
+    fn check_target(&self, service: &Service) -> Result<(), String> {
+        if let Some(location) = &self.location_id {
+            identity::verify(location, service)
+        } else {
+            self.check_location()
+        }
+    }
 }
 
 pub fn backup_exists() -> bool {
@@ -111,6 +215,7 @@ pub fn take_over(server: IpAddr) -> Result<(), String> {
         ));
     }
 
+    let network = identity::current()?;
     let location = current_location()?;
     let mut fallback_servers = match effective_dns_servers() {
         Ok(servers) => servers,
@@ -120,8 +225,13 @@ pub fn take_over(server: IpAddr) -> Result<(), String> {
         }
     };
     let mut services = Vec::new();
-    for name in list_services()? {
-        let servers = get_dns_servers(&name)?;
+    for service in network
+        .services
+        .iter()
+        .filter(|s| network.enabled.contains(&s.name))
+    {
+        let name = &service.name;
+        let servers = get_dns_servers(name)?;
         fallback_servers.extend(
             servers
                 .iter()
@@ -142,15 +252,19 @@ pub fn take_over(server: IpAddr) -> Result<(), String> {
                  -setdnsservers {name:?} Empty) or remove the other local DNS tool"
             ));
         }
-        services.push(ServiceDns { name, servers });
+        services.push(ServiceDns {
+            service: service.clone(),
+            servers,
+        });
     }
     if services.is_empty() {
         return Err("networksetup returned no enabled network services".into());
     }
 
     let backup = Backup {
-        version: 2,
+        version: 3,
         location: Some(location),
+        location_id: Some(network.location.clone()),
         services,
         takeover_servers: Some(vec![server]),
         fallback_servers: filter_fallback_servers(fallback_servers, &[server])
@@ -163,19 +277,23 @@ pub fn take_over(server: IpAddr) -> Result<(), String> {
             "warning: no usable pre-takeover system DNS server was found; upstream exhaustion will return SERVFAIL"
         );
     }
-    verify_location(&backup, &current_location()?)?;
+    if backup.network()? != network {
+        return Err("network services changed while saving original DNS".into());
+    }
     write_backup(&backup)?;
     let expected = [server.to_string()];
     let result = apply_takeover(
         &backup.services,
-        |name| set_dns_servers(&backup, name, &expected),
+        |service| set_dns_servers(&backup, service, &expected),
         || {
             verify_takeover_writes(
                 &expected,
-                backup.services.iter().map(|service| service.name.as_str()),
+                backup.services.iter().map(|s| s.service.name.as_str()),
                 get_dns_servers,
             )?;
-            verify_location(&backup, &current_location()?)?;
+            if backup.network()? != network {
+                return Err("network services changed during DNS takeover".into());
+            }
             create_marker()
         },
         |attempted| restore_dns(Some(attempted)),
@@ -186,7 +304,7 @@ pub fn take_over(server: IpAddr) -> Result<(), String> {
 
 fn apply_takeover(
     services: &[ServiceDns],
-    mut set: impl FnMut(&str) -> Result<(), String>,
+    mut set: impl FnMut(&Service) -> Result<(), String>,
     commit: impl FnOnce() -> Result<(), String>,
     rollback: impl FnOnce(usize) -> Result<(), String>,
 ) -> Result<(), String> {
@@ -196,7 +314,7 @@ fn apply_takeover(
         .try_for_each(|service| {
             // A command can apply a setting and still report an error.
             attempted += 1;
-            set(&service.name)
+            set(&service.service)
         })
         .and_then(|()| commit());
     result.map_err(|err| match rollback(attempted) {
@@ -225,7 +343,7 @@ pub fn release() -> Result<bool, String> {
         }
         return Ok(false);
     }
-    verify_location(&read_backup()?, &current_location()?)?;
+    read_backup()?.check_location()?;
     // Marker first: a crash between these steps leaves backup-without-marker,
     // which `stop` can still restore from.
     remove_marker()?;
@@ -268,10 +386,10 @@ fn restore_dns(rollback_count: Option<usize>) -> Result<(), String> {
     restore_at(
         Path::new(BACKUP_PATH),
         rollback_count,
-        list_all_services,
+        |backup| Ok(backup.network()?.services),
         get_dns_servers,
         set_dns_servers,
-        |backup| verify_location(backup, &current_location()?),
+        Backup::check_location,
     )
 }
 
@@ -287,68 +405,67 @@ fn same_dns_servers(expected: &[String], actual: &[String]) -> bool {
             .all(|(a, b)| same_dns_server(a, b))
 }
 
-/// Restore known names, then verify all services before discarding recovery data.
+/// Restore by ID (legacy backups by name), then verify all visible services.
 /// The injected networksetup operations keep tests away from production OS state.
 fn restore_at(
     backup_path: &Path,
     rollback_count: Option<usize>,
-    mut list: impl FnMut() -> Result<Vec<String>, String>,
+    mut list: impl FnMut(&Backup) -> Result<Vec<Service>, String>,
     mut get: impl FnMut(&str) -> Result<Vec<String>, String>,
-    mut set: impl FnMut(&Backup, &str, &[String]) -> Result<(), String>,
+    mut set: impl FnMut(&Backup, &Service, &[String]) -> Result<(), String>,
     mut check_location: impl FnMut(&Backup) -> Result<(), String>,
 ) -> Result<(), String> {
     let backup = read_backup_at(backup_path)?;
-    if !matches!(backup.version, 1 | 2) {
-        return Err(format!("unsupported DNS backup version {}", backup.version));
-    }
-
     check_location(&backup)?;
-    let current_services = list()?;
+    let current_services = list(&backup)?;
     let mut errors = Vec::new();
     let attempted = rollback_count.unwrap_or(backup.services.len());
-    for service in backup.services.iter().take(attempted) {
-        if !current_services.contains(&service.name) {
+    for saved in backup.services.iter().take(attempted) {
+        let Some(target) = current_services.iter().find(|s| s.matches(&saved.service)) else {
             if rollback_count.is_some() {
                 errors.push(format!(
                     "network service {:?} disappeared during takeover",
-                    service.name
+                    saved.service.name
                 ));
                 continue;
             }
             eprintln!(
-                "warning: network service {:?} was removed or renamed; its original DNS settings remain in the backup until restoration is verified",
-                service.name
+                "warning: backed-up network service {:?} is no longer present. Skipping it and checking all current services",
+                saved.service.name
             );
             continue;
-        }
-        if let Err(err) = set(&backup, &service.name, &service.servers) {
+        };
+        if let Err(err) = set(&backup, target, &saved.servers) {
             errors.push(err);
         }
     }
 
     // Re-list after writes: a renamed or newly added service must not escape
     // verification just because its old name was absent from the backup.
-    match list() {
-        Ok(names) if names.is_empty() => errors.push("no network services to verify".into()),
-        Ok(names) => {
-            for service in &backup.services {
-                if current_services.contains(&service.name) && !names.contains(&service.name) {
+    match list(&backup) {
+        Ok(services) if services.is_empty() => errors.push("no network services to verify".into()),
+        Ok(services) => {
+            for saved in &backup.services {
+                if current_services.iter().any(|s| s.matches(&saved.service))
+                    && !services.iter().any(|s| s.matches(&saved.service))
+                {
                     errors.push(format!(
                         "network service {:?} disappeared during restore",
-                        service.name
+                        saved.service.name
                     ));
                 }
             }
-            for name in names {
-                match get(&name) {
-                    Ok(servers) if dns_may_depend_on_takeover(&backup, &name, &servers) => {
+            for service in &services {
+                let name = &service.name;
+                match get(name) {
+                    Ok(servers) if dns_may_depend_on_takeover(&backup, service, &servers) => {
                         errors.push(format!(
                             "network service {name:?} still lists DNS that may use DNSRivet: {}",
                             servers.join(", ")
                         ));
                     }
                     Ok(servers) => {
-                        if let Some(original) = backup.services.iter().find(|s| s.name == name)
+                        if let Some(original) = backup.original(service)
                             && !same_dns_servers(&original.servers, &servers)
                         {
                             errors.push(format!(
@@ -359,12 +476,20 @@ fn restore_at(
                     Err(err) => errors.push(err),
                 }
             }
+            if backup.location_id.is_some() && list(&backup)? != services {
+                errors.push("network services changed during restore verification".into());
+            }
         }
         Err(err) => errors.push(err),
     }
     if !errors.is_empty() {
+        let recovery = if backup.location_id.is_some() {
+            "Check the affected services and restore any untracked service's known DNS settings manually"
+        } else {
+            "Restore the affected services' known DNS settings manually, or rename services back to their backed-up names"
+        };
         return Err(format!(
-            "refusing to stop DNSRivet: {} (backup retained at {}); restore the affected services' known correct DNS settings manually, or rename services back to their backed-up names, then retry `dnsrivet stop`. Original DNS for renamed services will not be guessed",
+            "refusing to stop DNSRivet: {} (backup retained at {}). {recovery}, then retry `dnsrivet stop`",
             errors.join("; "),
             backup_path.display()
         ));
@@ -374,7 +499,7 @@ fn restore_at(
         .map_err(|e| format!("remove restored DNS backup {}: {e}", backup_path.display()))
 }
 
-fn dns_may_depend_on_takeover(backup: &Backup, name: &str, servers: &[String]) -> bool {
+fn dns_may_depend_on_takeover(backup: &Backup, service: &Service, servers: &[String]) -> bool {
     if let Some(takeovers) = &backup.takeover_servers {
         return servers.iter().any(|value| {
             parse_dns_socket(value).is_ok_and(|address| takeovers.contains(&address.ip()))
@@ -382,7 +507,7 @@ fn dns_may_depend_on_takeover(backup: &Backup, name: &str, servers: &[String]) -
     }
     // Legacy backups do not identify the resolver. Only an exact original
     // list on the same service proves that loopback DNS belonged to another tool.
-    let original = backup.services.iter().find(|service| service.name == name);
+    let original = backup.original(service);
     let restored_original =
         original.is_some_and(|service| same_dns_servers(&service.servers, servers));
     !restored_original
@@ -419,9 +544,6 @@ pub fn fallback_servers(
             }
             Err(err) => return Err(err),
         };
-        if !matches!(backup.version, 1 | 2) {
-            return Err(format!("unsupported DNS backup version {}", backup.version));
-        }
         if managed && marker_exists() {
             if let Ok(servers) = effective_dns_servers() {
                 let current = live(servers);
@@ -432,7 +554,10 @@ pub fn fallback_servers(
             let probed = route
                 .ok_or_else(|| "no current default route".to_string())
                 .and_then(|source| resolvers_for_source(source, &denied, Some(&backup)));
-            return probed_or_saved(&backup, probed, current_location, &denied);
+            return probed_or_saved(&backup, probed, || backup.fallback_location(), &denied);
+        }
+        if backup.location_id.is_some() {
+            backup.fallback_location()?;
         }
         Ok(saved_fallback(&backup, &denied))
     } else {
@@ -513,28 +638,19 @@ pub fn watchdog_tick(server: IpAddr) -> Result<TickOutcome, String> {
     }
     let expected = server.to_string();
     let mut backup = read_backup()?;
-    verify_location(&backup, &current_location()?)?;
-    let text = list_service_output()?;
-    let enabled = parse_services(&text);
+    let network = backup.network()?;
     let mut current = Vec::new();
-    let mut new_services = Vec::new();
-    for name in parse_all_services(&text) {
-        let known = backup.services.iter().any(|service| service.name == name);
-        if known || enabled.contains(&name) {
-            let servers = get_dns_servers(&name)?;
-            if !known {
-                new_services.push((name.clone(), servers.clone()));
-            }
-            current.push((name, servers));
+    for service in &network.services {
+        if backup.original(service).is_some() || network.enabled.contains(&service.name) {
+            current.push((service.clone(), get_dns_servers(&service.name)?));
         }
     }
-    verify_location(&backup, &current_location()?)?;
-    prepare_watchdog_backup(&mut backup, new_services, server, write_backup)?;
+    if backup.network()? != network {
+        return Err("network services changed during watchdog snapshot".into());
+    }
+    prepare_watchdog_backup(&mut backup, &current, server, write_backup)?;
     let current = watched_services(&backup, current, &expected);
-    let drifted: Vec<String> = services_needing_reassert(&current, &expected)
-        .into_iter()
-        .map(str::to_string)
-        .collect();
+    let drifted = services_needing_reassert(&current, &expected);
     let capture = capture_runtime_fallback(server);
     if drifted.is_empty() {
         return Ok(TickOutcome::Clean {
@@ -551,8 +667,8 @@ pub fn watchdog_tick(server: IpAddr) -> Result<TickOutcome, String> {
     };
 
     let mut errors = Vec::new();
-    for name in &drifted {
-        if let Err(err) = set_dns_servers(&backup, name, std::slice::from_ref(&expected)) {
+    for service in &drifted {
+        if let Err(err) = set_dns_servers(&backup, service, std::slice::from_ref(&expected)) {
             errors.push(err);
         }
     }
@@ -562,12 +678,17 @@ pub fn watchdog_tick(server: IpAddr) -> Result<TickOutcome, String> {
     }
     verify_takeover_writes(
         std::slice::from_ref(&expected),
-        drifted.iter().map(String::as_str),
+        drifted.iter().map(|service| service.name.as_str()),
         get_dns_servers,
     )?;
-    verify_location(&backup, &current_location()?)?;
+    if backup.network()? != network {
+        return Err("network services changed during watchdog reassertion".into());
+    }
     Ok(TickOutcome::Reasserted {
-        corrected: drifted,
+        corrected: drifted
+            .into_iter()
+            .map(|service| service.name.clone())
+            .collect(),
         captured,
         capture_error,
     })
@@ -594,31 +715,34 @@ fn verify_takeover_writes<'a>(
 pub fn takeover_intact(server: IpAddr) -> Result<bool, String> {
     let expected = server.to_string();
     let backup = read_backup()?;
-    verify_location(&backup, &current_location()?)?;
-    let text = list_service_output()?;
-    takeover_intact_with(
+    let network = backup.network()?;
+    let intact = takeover_intact_with(
         &backup,
         &expected,
-        &parse_services(&text),
-        || Ok(parse_all_services(&text)),
+        &network.enabled,
+        &network.services,
         get_dns_servers,
-    )
+    )?;
+    Ok(intact && backup.network()? == network)
 }
 
 fn takeover_intact_with(
     backup: &Backup,
     expected: &str,
     enabled: &[String],
-    list: impl FnOnce() -> Result<Vec<String>, String>,
+    services: &[Service],
     mut get: impl FnMut(&str) -> Result<Vec<String>, String>,
 ) -> Result<bool, String> {
     let mut checked = false;
-    for name in list()? {
-        let servers = get(&name)?;
-        let known = backup.services.iter().any(|service| service.name == name);
+    for service in services {
+        let servers = get(&service.name)?;
+        let known = backup.original(service).is_some();
         // Unknown names may have been renamed while retaining an old takeover
         // address. Never declare a new listener verified while DNS still uses it.
-        if known || enabled.contains(&name) || dns_may_depend_on_takeover(backup, &name, &servers) {
+        if known
+            || enabled.contains(&service.name)
+            || dns_may_depend_on_takeover(backup, service, &servers)
+        {
             checked = true;
             if servers.len() != 1 || !same_dns_server(&servers[0], expected) {
                 return Ok(false);
@@ -631,7 +755,7 @@ fn takeover_intact_with(
 /// Persist restore data and address history before the watchdog changes DNS.
 fn prepare_watchdog_backup(
     backup: &mut Backup,
-    snapshots: Vec<(String, Vec<String>)>,
+    snapshots: &[(Service, Vec<String>)],
     server: IpAddr,
     persist: impl FnOnce(&Backup) -> Result<(), String>,
 ) -> Result<(), String> {
@@ -650,25 +774,29 @@ fn prepare_watchdog_backup(
 
 fn add_new_service_snapshots(
     backup: &mut Backup,
-    snapshots: Vec<(String, Vec<String>)>,
+    snapshots: &[(Service, Vec<String>)],
     expected: &str,
 ) -> Result<bool, String> {
     let mut added = false;
-    for (name, servers) in snapshots {
-        if backup.services.iter().any(|service| service.name == name) {
+    for (service, servers) in snapshots {
+        if backup.original(service).is_some() {
             continue;
         }
         if servers
             .iter()
             .any(|server| same_dns_server(server, expected))
-            || dns_may_depend_on_takeover(backup, &name, &servers)
+            || dns_may_depend_on_takeover(backup, service, servers)
         {
             log::warn!(
-                "not snapshotting network service {name:?}: it already lists a DNSRivet takeover address; restore its original DNS manually before stopping"
+                "not snapshotting network service {:?}: it already lists a DNSRivet takeover address; restore its original DNS manually before stopping",
+                service.name
             );
             continue;
         }
-        backup.services.push(ServiceDns { name, servers });
+        backup.services.push(ServiceDns {
+            service: service.clone(),
+            servers: servers.clone(),
+        });
         added = true;
     }
     Ok(added)
@@ -681,18 +809,18 @@ fn add_new_service_snapshots(
 /// proxy; `stop` already refuses until such a service is restored manually.
 fn watched_services(
     backup: &Backup,
-    current: Vec<(String, Vec<String>)>,
+    current: Vec<(Service, Vec<String>)>,
     expected: &str,
-) -> Vec<(String, Vec<String>)> {
+) -> Vec<(Service, Vec<String>)> {
     current
         .into_iter()
-        .filter(|(name, servers)| {
-            backup.services.iter().any(|service| &service.name == name)
+        .filter(|(service, servers)| {
+            backup.original(service).is_some()
                 || servers.iter().any(|server| same_dns_server(server, expected))
                 // Legacy backups only guess at loopback ownership; never
                 // rewrite a service that may belong to another local DNS tool.
                 || (backup.takeover_servers.is_some()
-                    && dns_may_depend_on_takeover(backup, name, servers))
+                    && dns_may_depend_on_takeover(backup, service, servers))
         })
         .collect()
 }
@@ -718,13 +846,13 @@ fn usable_runtime_fallback(
 /// Exact-list check: anything other than exactly `[server]` is drift, even a
 /// list that still contains the server alongside a second resolver.
 fn services_needing_reassert<'a>(
-    current: &'a [(String, Vec<String>)],
+    current: &'a [(Service, Vec<String>)],
     server: &str,
-) -> Vec<&'a str> {
+) -> Vec<&'a Service> {
     current
         .iter()
         .filter(|(_, servers)| servers.len() != 1 || !same_dns_server(&servers[0], server))
-        .map(|(name, _)| name.as_str())
+        .map(|(service, _)| service)
         .collect()
 }
 
@@ -745,7 +873,10 @@ fn read_backup() -> Result<Backup, String> {
 fn read_backup_at(path: &Path) -> Result<Backup, String> {
     let text = std::fs::read_to_string(path)
         .map_err(|e| format!("read DNS backup {}: {e}", path.display()))?;
-    toml::from_str(&text).map_err(|e| format!("parse DNS backup {}: {e}", path.display()))
+    let backup: Backup =
+        toml::from_str(&text).map_err(|e| format!("parse DNS backup {}: {e}", path.display()))?;
+    backup.validate()?;
+    Ok(backup)
 }
 
 fn effective_dns_servers() -> Result<Vec<SocketAddr>, String> {
@@ -849,10 +980,6 @@ fn list_service_output() -> Result<String, String> {
     Ok(text)
 }
 
-fn list_services() -> Result<Vec<String>, String> {
-    Ok(parse_services(&list_service_output()?))
-}
-
 fn list_all_services() -> Result<Vec<String>, String> {
     Ok(parse_all_services(&list_service_output()?))
 }
@@ -869,11 +996,12 @@ fn current_location() -> Result<String, String> {
 }
 
 fn verify_location(backup: &Backup, current: &str) -> Result<(), String> {
-    if let Some(original) = &backup.location
+    if let Some(original) = backup.location_key()
         && original != current
     {
+        let name = backup.location.as_deref().unwrap_or(original);
         return Err(format!(
-            "DNS backup belongs to network location {original:?}, current location is {current:?}; switch back to {original:?}, then run `sudo dnsrivet stop` before changing locations"
+            "DNS backup belongs to network location {original:?}, current location is {current:?}. Please switch back to {name:?}, then run `sudo dnsrivet stop` before changing locations"
         ));
     }
     Ok(())
@@ -976,14 +1104,22 @@ fn resolvers_for_source(
         }
     }
     let device = &device_for_source(source)?;
-    let location = backup.and_then(|_| current_location().ok());
+    let network = backup.and_then(|b| b.network().ok());
     let order = run(NETWORKSETUP, &["-listnetworkserviceorder"])
         .and_then(|output| stdout(&output, "map network services to interfaces"))
         .unwrap_or_default();
+    let name = service_for_device(&order, device);
+    let service = name.map(|name| {
+        network
+            .as_ref()
+            .and_then(|net| net.services.iter().find(|s| s.name == name))
+            .cloned()
+            .unwrap_or_else(|| Service::from(name))
+    });
     interface_resolvers(
         backup,
-        location.as_deref(),
-        service_for_device(&order, device),
+        network.as_ref().map(|net| net.location.as_str()),
+        service.as_ref(),
         denied,
         get_dns_servers,
         || dhcp_resolvers(device, denied),
@@ -1010,18 +1146,18 @@ fn service_for_device<'a>(order: &'a str, device: &str) -> Option<&'a str> {
 fn interface_resolvers(
     backup: Option<&Backup>,
     location: Option<&str>,
-    service: Option<&str>,
+    service: Option<&Service>,
     denied: &[IpAddr],
     read_manual: impl FnOnce(&str) -> Result<Vec<String>, String>,
     dhcp: impl FnOnce() -> Result<Vec<SocketAddr>, String>,
 ) -> Result<Vec<SocketAddr>, String> {
-    if let Some(name) = service {
+    if let Some(service) = service {
         let saved = backup
-            .filter(|b| location.is_some() && location == b.location.as_deref())
-            .and_then(|b| b.services.iter().find(|s| s.name == name));
+            .filter(|b| location.is_some() && location == b.location_key())
+            .and_then(|b| b.original(service));
         let manual = match saved {
             Some(original) => original.servers.clone(),
-            None => read_manual(name).unwrap_or_default(),
+            None => read_manual(&service.name).unwrap_or_default(),
         };
         let usable = filter_fallback_servers(
             manual
@@ -1104,8 +1240,9 @@ fn get_dns_servers(service: &str) -> Result<Vec<String>, String> {
         .ok_or_else(|| format!("unrecognized DNS server output for {service:?}: {text:?}"))
 }
 
-fn set_dns_servers(backup: &Backup, service: &str, servers: &[String]) -> Result<(), String> {
-    verify_location(backup, &current_location()?)?;
+fn set_dns_servers(backup: &Backup, target: &Service, servers: &[String]) -> Result<(), String> {
+    backup.check_target(target)?;
+    let service = target.name.as_str();
     let mut args = vec!["-setdnsservers", service];
     if servers.is_empty() {
         args.push("Empty");
@@ -1114,7 +1251,7 @@ fn set_dns_servers(backup: &Backup, service: &str, servers: &[String]) -> Result
     }
     let output = run(NETWORKSETUP, &args)?;
     if output.status.success() {
-        Ok(())
+        backup.check_target(target)
     } else {
         Err(format!(
             "set DNS servers for {service:?}: {}",
@@ -1128,6 +1265,7 @@ fn write_backup(backup: &Backup) -> Result<(), String> {
 }
 
 fn write_backup_at(path: &Path, backup: &Backup) -> Result<(), String> {
+    backup.validate()?;
     let parent = path.parent().expect("backup path has a parent");
     std::fs::create_dir_all(parent)
         .map_err(|e| format!("create support directory {}: {e}", parent.display()))?;
@@ -1240,8 +1378,9 @@ mod tests {
         let backup = Backup {
             version: 2,
             location: None,
+            location_id: None,
             services: vec![ServiceDns {
-                name: "USB & Wi-Fi".into(),
+                service: "USB & Wi-Fi".into(),
                 servers: vec!["1.1.1.1".into(), "2606:4700:4700::1111".into()],
             }],
             fallback_servers: vec!["192.0.2.53".into()],
@@ -1250,7 +1389,7 @@ mod tests {
         let text = toml::to_string(&backup).unwrap();
         let decoded: Backup = toml::from_str(&text).unwrap();
         assert_eq!(decoded.version, 2);
-        assert_eq!(decoded.services[0].name, "USB & Wi-Fi");
+        assert_eq!(decoded.services[0].service.name, "USB & Wi-Fi");
         assert_eq!(decoded.services[0].servers.len(), 2);
         assert_eq!(decoded.fallback_servers, ["192.0.2.53"]);
         assert_eq!(
@@ -1335,7 +1474,7 @@ resolver #1
         let recovered = interface_resolvers(
             None,
             None,
-            Some("Wi-Fi"),
+            Some(&Service::from("Wi-Fi")),
             &denied,
             |name| {
                 assert_eq!(name, "Wi-Fi");
@@ -1349,7 +1488,7 @@ resolver #1
         let recovered = interface_resolvers(
             None,
             None,
-            Some("Wi-Fi"),
+            Some(&Service::from("Wi-Fi")),
             &denied,
             |_| Ok(vec!["127.0.0.1".into()]),
             || Ok(vec![lease]),
@@ -1369,7 +1508,7 @@ resolver #1
             interface_resolvers(
                 Some(&backup),
                 Some("Home"),
-                service_for_device(order, "en1"),
+                service_for_device(order, "en1").map(Service::from).as_ref(),
                 &[],
                 |_| panic!("known service"),
                 || Ok(vec![b])
@@ -1382,7 +1521,7 @@ resolver #1
             interface_resolvers(
                 Some(&backup),
                 Some("Home"),
-                service_for_device(order, "en0"),
+                service_for_device(order, "en0").map(Service::from).as_ref(),
                 &[],
                 |_| panic!("known service"),
                 || panic!("manual DNS wins")
@@ -1394,7 +1533,7 @@ resolver #1
             interface_resolvers(
                 Some(&backup),
                 Some("Home"),
-                service_for_device(order, "en2"),
+                service_for_device(order, "en2").map(Service::from).as_ref(),
                 &[],
                 |_| panic!("no mapping"),
                 || Ok(vec![b])
@@ -1453,7 +1592,7 @@ resolver #1
             let servers = interface_resolvers(
                 Some(&backup),
                 location,
-                Some("Wi-Fi"),
+                Some(&Service::from("Wi-Fi")),
                 &[],
                 |name| {
                     assert_eq!(name, "Wi-Fi");
@@ -1466,7 +1605,7 @@ resolver #1
             let servers = interface_resolvers(
                 Some(&backup),
                 location,
-                Some("Wi-Fi"),
+                Some(&Service::from("Wi-Fi")),
                 &[],
                 |_| Ok(vec![]),
                 || Ok(vec![office]),
@@ -1477,7 +1616,7 @@ resolver #1
                 interface_resolvers(
                     Some(&backup),
                     location,
-                    Some("Wi-Fi"),
+                    Some(&Service::from("Wi-Fi")),
                     &[],
                     |_| Ok(vec![]),
                     || Err("no lease".into())
@@ -1503,7 +1642,7 @@ resolver #1
         let servers = interface_resolvers(
             Some(&backup),
             Some("Home"),
-            service,
+            service.map(Service::from).as_ref(),
             &denied,
             |name| {
                 assert_eq!(name, "New LAN");
@@ -1528,7 +1667,7 @@ resolver #1
             let servers = interface_resolvers(
                 Some(&backup),
                 Some("Home"),
-                service,
+                service.map(Service::from).as_ref(),
                 &denied,
                 |_| {
                     called.set(true);
@@ -1573,16 +1712,16 @@ resolver #1
             .is_empty()
         );
         let current = vec![
-            ("Wi-Fi".to_string(), vec!["127.0.0.1".to_string()]),
+            ("Wi-Fi".into(), vec!["127.0.0.1".to_string()]),
             (
-                "USB LAN".to_string(),
+                "USB LAN".into(),
                 vec!["127.0.0.1".to_string(), "8.8.8.8".to_string()],
             ),
-            ("Bridge".to_string(), Vec::new()),
+            ("Bridge".into(), Vec::new()),
         ];
         assert_eq!(
             services_needing_reassert(&current, "127.0.0.1"),
-            ["USB LAN", "Bridge"]
+            [&Service::from("USB LAN"), &Service::from("Bridge")]
         );
     }
 
@@ -1591,8 +1730,9 @@ resolver #1
         let mut backup = Backup {
             version: 2,
             location: None,
+            location_id: None,
             services: vec![ServiceDns {
-                name: "Wi-Fi".into(),
+                service: "Wi-Fi".into(),
                 servers: vec!["192.0.2.53".into()],
             }],
             fallback_servers: Vec::new(),
@@ -1601,7 +1741,7 @@ resolver #1
         assert!(
             add_new_service_snapshots(
                 &mut backup,
-                vec![
+                &[
                     ("Wi-Fi".into(), vec!["192.0.2.53".into()]),
                     ("iPhone USB".into(), Vec::new()),
                 ],
@@ -1610,12 +1750,12 @@ resolver #1
             .unwrap()
         );
         assert_eq!(backup.services.len(), 2);
-        assert_eq!(backup.services[1].name, "iPhone USB");
+        assert_eq!(backup.services[1].service.name, "iPhone USB");
         assert!(backup.services[1].servers.is_empty());
         assert!(
             !add_new_service_snapshots(
                 &mut backup,
-                vec![("iPhone USB".into(), Vec::new())],
+                &[("iPhone USB".into(), Vec::new())],
                 "127.0.0.1"
             )
             .unwrap()
@@ -1634,17 +1774,17 @@ resolver #1
             ),
             ("Other adapter".into(), vec!["192.0.2.53".into()]),
         ];
-        add_new_service_snapshots(&mut backup, snapshots[1..2].to_vec(), "127.0.0.1").unwrap();
+        add_new_service_snapshots(&mut backup, &snapshots[1..2], "127.0.0.1").unwrap();
         assert!(
             !backup
                 .services
                 .iter()
-                .any(|service| service.name == "New adapter")
+                .any(|s| s.service.name == "New adapter")
         );
         let watched = watched_services(&backup, snapshots, "127.0.0.1");
         assert_eq!(
             services_needing_reassert(&watched, "127.0.0.1"),
-            ["New adapter"]
+            [&Service::from("New adapter")]
         );
     }
 
@@ -1665,7 +1805,7 @@ resolver #1
         let mut backup = restore_backup();
         let added = add_new_service_snapshots(
             &mut backup,
-            vec![
+            &[
                 ("Renamed Wi-Fi".into(), vec!["127.0.0.1".into()]),
                 ("New adapter".into(), vec!["192.0.2.53".into()]),
             ],
@@ -1677,13 +1817,13 @@ resolver #1
             backup
                 .services
                 .iter()
-                .any(|service| service.name == "New adapter")
+                .any(|s| s.service.name == "New adapter")
         );
         assert!(
             !backup
                 .services
                 .iter()
-                .any(|service| service.name == "Renamed Wi-Fi")
+                .any(|s| s.service.name == "Renamed Wi-Fi")
         );
     }
 
@@ -1723,11 +1863,19 @@ resolver #1
             Self { root, path, dns }
         }
 
+        fn legacy_services(&self) -> Vec<Service> {
+            self.dns
+                .borrow()
+                .keys()
+                .map(|name| Service::from(name.as_str()))
+                .collect()
+        }
+
         fn restore(&self, fail_read: Option<&str>, fail_write: Option<&str>) -> Result<(), String> {
             restore_at(
                 &self.path,
                 None,
-                || Ok(self.dns.borrow().keys().cloned().collect()),
+                |_| Ok(self.legacy_services()),
                 |name| {
                     if Some(name) == fail_read {
                         Err(format!("read failed for {name}"))
@@ -1735,7 +1883,8 @@ resolver #1
                         Ok(self.dns.borrow()[name].clone())
                     }
                 },
-                |_, name, servers| {
+                |_, service, servers| {
+                    let name = service.name.as_str();
                     if Some(name) == fail_write {
                         Err(format!("write failed for {name}"))
                     } else {
@@ -1758,13 +1907,14 @@ resolver #1
         Backup {
             version: 2,
             location: None,
+            location_id: None,
             services: vec![
                 ServiceDns {
-                    name: "Wi-Fi".into(),
+                    service: "Wi-Fi".into(),
                     servers: vec!["192.0.2.53".into()],
                 },
                 ServiceDns {
-                    name: "USB LAN".into(),
+                    service: "USB LAN".into(),
                     servers: Vec::new(),
                 },
             ],
@@ -1773,8 +1923,236 @@ resolver #1
         }
     }
 
+    fn identified_backup() -> Backup {
+        let mut backup = restore_backup();
+        backup.version = 3;
+        backup.location = Some("Home".into());
+        backup.location_id = Some("home-id".into());
+        backup.services[0].service.id = Some("wifi-id".into());
+        backup.services[1].service.id = Some("lan-id".into());
+        backup
+    }
+
+    fn identified(name: &str, id: &str) -> Service {
+        Service {
+            name: name.into(),
+            id: Some(id.into()),
+        }
+    }
+
     #[test]
-    fn renamed_service_blocks_restore_and_retains_original_backup() {
+    fn same_name_replacement_keeps_its_own_dns() {
+        for rollback in [None, Some(2)] {
+            let fixture = RestoreFixture::new(
+                &identified_backup(),
+                &[("Wi-Fi", &["198.51.100.53"]), ("USB LAN", &["127.0.0.1"])],
+            );
+            let original = std::fs::read(&fixture.path).unwrap();
+            let result = restore_at(
+                &fixture.path,
+                rollback,
+                |_| {
+                    Ok(vec![
+                        identified("Wi-Fi", "new-id"),
+                        identified("USB LAN", "lan-id"),
+                    ])
+                },
+                |name| Ok(fixture.dns.borrow()[name].clone()),
+                |_, target, servers| {
+                    assert_eq!(target.name, "USB LAN");
+                    fixture
+                        .dns
+                        .borrow_mut()
+                        .insert(target.name.clone(), servers.to_vec());
+                    Ok(())
+                },
+                |backup| verify_location(backup, "home-id"),
+            );
+            assert_eq!(fixture.dns.borrow()["Wi-Fi"], ["198.51.100.53"]);
+            assert!(fixture.dns.borrow()["USB LAN"].is_empty());
+            if rollback.is_some() {
+                assert!(result.unwrap_err().contains("disappeared"));
+                assert_eq!(std::fs::read(&fixture.path).unwrap(), original);
+            } else {
+                result.unwrap();
+                assert!(!fixture.path.exists());
+            }
+        }
+    }
+
+    #[test]
+    fn watchdog_saves_reused_name_separately_and_restore_follows_both_ids() {
+        let mut backup = identified_backup();
+        let renamed = identified("Renamed", "wifi-id");
+        let replacement = identified("Wi-Fi", "new-id");
+        let lan = identified("USB LAN", "lan-id");
+        let live = [renamed.clone(), replacement.clone(), lan.clone()];
+        let fixture = RestoreFixture::new(
+            &backup,
+            &[
+                ("Renamed", &["127.0.0.1"]),
+                ("Wi-Fi", &["198.51.100.53"]),
+                ("USB LAN", &["127.0.0.1"]),
+            ],
+        );
+        let snapshots: Vec<_> = live
+            .iter()
+            .map(|s| (s.clone(), fixture.dns.borrow()[&s.name].clone()))
+            .collect();
+        let server = "127.0.0.1".parse().unwrap();
+        prepare_watchdog_backup(&mut backup, &snapshots, server, |updated| {
+            write_backup_at(&fixture.path, updated)
+        })
+        .unwrap();
+        let mut saved = read_backup_at(&fixture.path).unwrap();
+        assert_eq!(saved.services.len(), 3);
+        assert_eq!(saved.original(&renamed).unwrap().servers, ["192.0.2.53"]);
+        assert_eq!(
+            saved.original(&replacement).unwrap().servers,
+            ["198.51.100.53"]
+        );
+        prepare_watchdog_backup(&mut saved, &snapshots, server, |_| {
+            panic!("snapshot already exists")
+        })
+        .unwrap();
+        let watched = watched_services(&saved, snapshots, "127.0.0.1");
+        let drifted = services_needing_reassert(&watched, "127.0.0.1");
+        assert_eq!(drifted, [&replacement]);
+        fixture
+            .dns
+            .borrow_mut()
+            .insert(replacement.name.clone(), vec!["127.0.0.1".into()]);
+        restore_at(
+            &fixture.path,
+            None,
+            |_| Ok(live.to_vec()),
+            |name| Ok(fixture.dns.borrow()[name].clone()),
+            |_, target, servers| {
+                assert!(live.contains(target));
+                fixture
+                    .dns
+                    .borrow_mut()
+                    .insert(target.name.clone(), servers.to_vec());
+                Ok(())
+            },
+            |saved| verify_location(saved, "home-id"),
+        )
+        .unwrap();
+        assert_eq!(fixture.dns.borrow()["Renamed"], ["192.0.2.53"]);
+        assert_eq!(fixture.dns.borrow()["Wi-Fi"], ["198.51.100.53"]);
+        assert!(fixture.dns.borrow()["USB LAN"].is_empty());
+        assert!(!fixture.path.exists());
+    }
+
+    #[test]
+    fn changed_id_during_restore_retains_backup_even_if_dns_matches() {
+        for changed_at in [2, 3] {
+            let fixture = RestoreFixture::new(&identified_backup(), &[]);
+            let original = std::fs::read(&fixture.path).unwrap();
+            let mut lists = 0;
+            let result = restore_at(
+                &fixture.path,
+                None,
+                |_| {
+                    lists += 1;
+                    let id = if lists < changed_at {
+                        "wifi-id"
+                    } else {
+                        "new-id"
+                    };
+                    Ok(vec![
+                        identified("Wi-Fi", id),
+                        identified("USB LAN", "lan-id"),
+                    ])
+                },
+                |name| {
+                    Ok(if name == "Wi-Fi" {
+                        vec!["192.0.2.53".into()]
+                    } else {
+                        vec![]
+                    })
+                },
+                |_, service, _| {
+                    assert_ne!(service.id.as_deref(), Some("new-id"));
+                    Ok(())
+                },
+                |backup| verify_location(backup, "home-id"),
+            );
+            assert!(result.is_err());
+            assert_eq!(std::fs::read(&fixture.path).unwrap(), original);
+        }
+    }
+
+    #[test]
+    fn malformed_or_mixed_identity_backup_cannot_revert_to_name_matching() {
+        for mutate in [
+            |b: &mut Backup| b.location_id = None,
+            |b: &mut Backup| b.location_id = Some("../Home".into()),
+            |b: &mut Backup| b.services[0].service.id = None,
+            |b: &mut Backup| b.services[0].service.id = Some("lan-id".into()),
+            |b: &mut Backup| b.services[0].service.id = Some(String::new()),
+            |b: &mut Backup| b.takeover_servers = None,
+            |b: &mut Backup| b.version = 2,
+            |b: &mut Backup| b.version = 4,
+        ] {
+            let mut backup = identified_backup();
+            mutate(&mut backup);
+            let fixture = RestoreFixture::new(&backup, &[]);
+            let original = std::fs::read(&fixture.path).unwrap();
+            assert!(write_backup_at(&fixture.path, &backup).is_err());
+            assert!(
+                restore_at(
+                    &fixture.path,
+                    None,
+                    |_| unreachable!(),
+                    |_| unreachable!(),
+                    |_, _, _| unreachable!(),
+                    |_| unreachable!()
+                )
+                .is_err()
+            );
+            assert_eq!(std::fs::read(&fixture.path).unwrap(), original);
+        }
+    }
+
+    #[test]
+    fn identity_controls_saved_manual_dns_and_restart_fallback() {
+        let backup = identified_backup();
+        let renamed = identified("New name", "wifi-id");
+        let replacement = identified("Wi-Fi", "new-id");
+        let lan = identified("USB LAN", "lan-id");
+        assert!(
+            backup
+                .verify_fallback_sources(&[renamed.clone(), lan.clone()])
+                .is_ok()
+        );
+        assert!(
+            backup
+                .verify_fallback_sources(&[replacement.clone(), lan])
+                .is_err()
+        );
+        assert!(verify_location(&backup, "Home").is_err());
+        for (service, location, expected) in [
+            (&renamed, "home-id", "192.0.2.53:53"),
+            (&replacement, "home-id", "198.51.100.53:53"),
+            (&renamed, "other-id", "198.51.100.53:53"),
+            (&Service::from("Wi-Fi"), "home-id", "198.51.100.53:53"),
+        ] {
+            let result = interface_resolvers(
+                Some(&backup),
+                Some(location),
+                Some(service),
+                &[],
+                |_| Ok(vec!["198.51.100.53".into()]),
+                || unreachable!(),
+            )
+            .unwrap();
+            assert_eq!(result, [expected.parse::<SocketAddr>().unwrap()]);
+        }
+    }
+
+    #[test]
+    fn legacy_renamed_service_blocks_restore_and_retains_original_backup() {
         let fixture = RestoreFixture::new(
             &restore_backup(),
             &[
@@ -1803,7 +2181,7 @@ resolver #1
         let fixture = RestoreFixture::new(&restore_backup(), &[("Wi-Fi", &["127.0.0.1"])]);
         let mut backup = read_backup_at(&fixture.path).unwrap();
         let next_server = "127.0.0.4".parse().unwrap();
-        prepare_watchdog_backup(&mut backup, Vec::new(), next_server, |updated| {
+        prepare_watchdog_backup(&mut backup, &[], next_server, |updated| {
             // DNS is still at A while the backup is made durable for B.
             assert_eq!(fixture.dns.borrow()["Wi-Fi"], ["127.0.0.1"]);
             write_backup_at(&fixture.path, updated)
@@ -1814,7 +2192,7 @@ resolver #1
             persisted.takeover_servers,
             Some(vec!["127.0.0.1".parse().unwrap(), next_server])
         );
-        prepare_watchdog_backup(&mut backup, Vec::new(), next_server, |_| {
+        prepare_watchdog_backup(&mut backup, &[], next_server, |_| {
             panic!("an unchanged address must not rewrite the backup")
         })
         .unwrap();
@@ -1849,7 +2227,7 @@ resolver #1
     #[test]
     fn takeover_verification_observes_renamed_services_and_never_passes_vacuously() {
         let backup = restore_backup();
-        let names = || Ok(vec!["Renamed Wi-Fi".into()]);
+        let names = &["Renamed Wi-Fi".into()];
         assert!(
             !takeover_intact_with(&backup, "127.0.0.4", &[], names, |_| Ok(vec![
                 "127.0.0.1".into()
@@ -1862,16 +2240,7 @@ resolver #1
             ]))
             .unwrap()
         );
-        assert!(
-            !takeover_intact_with(
-                &backup,
-                "127.0.0.1",
-                &[],
-                || Ok(Vec::new()),
-                |_| unreachable!()
-            )
-            .unwrap()
-        );
+        assert!(!takeover_intact_with(&backup, "127.0.0.1", &[], &[], |_| unreachable!()).unwrap());
         assert!(
             takeover_intact_with(&backup, "127.0.0.1", &[], names, |_| Err(
                 "cannot read DNS".into()
@@ -1883,7 +2252,7 @@ resolver #1
     #[test]
     fn takeover_verification_includes_new_enabled_services_but_not_unrelated_disabled_ones() {
         let backup = restore_backup();
-        let names = || Ok(vec!["Wi-Fi".into(), "New adapter".into()]);
+        let names = &["Wi-Fi".into(), "New adapter".into()];
         let dns = |name: &str| {
             Ok(vec![
                 if name == "Wi-Fi" {
@@ -1906,18 +2275,16 @@ resolver #1
         let fixture = RestoreFixture::new(&restore_backup(), &[("Wi-Fi", &["127.0.0.1"])]);
         let original = std::fs::read(&fixture.path).unwrap();
         let mut backup = read_backup_at(&fixture.path).unwrap();
-        let result = prepare_watchdog_backup(
-            &mut backup,
-            Vec::new(),
-            "127.0.0.4".parse().unwrap(),
-            |_| Err("backup write failed".into()),
-        )
-        .map(|()| {
-            fixture
-                .dns
-                .borrow_mut()
-                .insert("Wi-Fi".into(), vec!["127.0.0.4".into()]);
-        });
+        let result =
+            prepare_watchdog_backup(&mut backup, &[], "127.0.0.4".parse().unwrap(), |_| {
+                Err("backup write failed".into())
+            })
+            .map(|()| {
+                fixture
+                    .dns
+                    .borrow_mut()
+                    .insert("Wi-Fi".into(), vec!["127.0.0.4".into()]);
+            });
         assert_eq!(result.unwrap_err(), "backup write failed");
         assert_eq!(fixture.dns.borrow()["Wi-Fi"], ["127.0.0.1"]);
         assert_eq!(std::fs::read(&fixture.path).unwrap(), original);
@@ -1932,7 +2299,7 @@ resolver #1
             let fixture = RestoreFixture::new(&backup, &[("Renamed Wi-Fi", &["127.0.0.1"])]);
             prepare_watchdog_backup(
                 &mut backup,
-                vec![("New service".into(), vec!["198.51.100.53".into()])],
+                &[("New service".into(), vec!["198.51.100.53".into()])],
                 "127.0.0.4".parse().unwrap(),
                 |updated| write_backup_at(&fixture.path, updated),
             )
@@ -1953,7 +2320,7 @@ resolver #1
             assert!(
                 prepare_watchdog_backup(
                     &mut backup,
-                    vec![("Renamed Wi-Fi".into(), vec!["127.0.0.1".into()])],
+                    &[("Renamed Wi-Fi".into(), vec!["127.0.0.1".into()])],
                     "127.0.0.4".parse().unwrap(),
                     |_| panic!("must not capture an unknown previous takeover address"),
                 )
@@ -1967,7 +2334,7 @@ resolver #1
         let mut backup = restore_backup();
         prepare_watchdog_backup(
             &mut backup,
-            vec![("Renamed Wi-Fi".into(), vec!["127.0.0.1".into()])],
+            &[("Renamed Wi-Fi".into(), vec!["127.0.0.1".into()])],
             "127.0.0.4".parse().unwrap(),
             |updated| {
                 assert_eq!(updated.services.len(), 2);
@@ -2056,7 +2423,7 @@ resolver #1
                 || {
                     verify_takeover_writes(
                         &expected,
-                        backup.services.iter().map(|s| s.name.as_str()),
+                        backup.services.iter().map(|s| s.service.name.as_str()),
                         |name| match name {
                             "Wi-Fi" => Ok(expected.to_vec()),
                             "USB LAN" => second.clone(),
@@ -2082,7 +2449,7 @@ resolver #1
         for rollback in [Some(2), None] {
             let fixture = RestoreFixture::new(&restore_backup(), &[]);
             let original = std::fs::read(&fixture.path).unwrap();
-            let mut names = vec!["Wi-Fi".to_owned()];
+            let mut names = vec![Service::from("Wi-Fi")];
             if rollback.is_none() {
                 names.push("USB LAN".into());
             }
@@ -2090,7 +2457,7 @@ resolver #1
             let error = restore_at(
                 &fixture.path,
                 rollback,
-                || Ok(lists.next().unwrap()),
+                |_| Ok(lists.next().unwrap()),
                 |_| Ok(vec!["192.0.2.53".into()]),
                 |_, _, _| Ok(()),
                 |_| Ok(()),
@@ -2111,12 +2478,13 @@ resolver #1
                 let original = std::fs::read(&fixture.path).unwrap();
                 let result = apply_takeover(
                     &backup.services,
-                    |name| {
+                    |service| {
+                        let name = service.name.as_str();
                         fixture
                             .dns
                             .borrow_mut()
                             .insert(name.into(), vec!["127.0.0.1".into()]);
-                        if fail_at.is_some_and(|i| backup.services[i].name == name) {
+                        if fail_at.is_some_and(|i| backup.services[i].service.name == name) {
                             return Err("write failed after applying".into());
                         }
                         Ok(())
@@ -2130,11 +2498,14 @@ resolver #1
                         restore_at(
                             &fixture.path,
                             Some(attempted),
-                            || Ok(fixture.dns.borrow().keys().cloned().collect()),
+                            |_| Ok(fixture.legacy_services()),
                             |name| Ok(fixture.dns.borrow()[name].clone()),
-                            |_, name, servers| {
+                            |_, service, servers| {
+                                let name = service.name.as_str();
                                 assert!(
-                                    backup.services[..attempted].iter().any(|s| s.name == name)
+                                    backup.services[..attempted]
+                                        .iter()
+                                        .any(|s| s.service.name == name)
                                 );
                                 if !skip_restore {
                                     fixture
@@ -2189,7 +2560,7 @@ resolver #1
         let error = restore_at(
             &fixture.path,
             None,
-            || Ok(vec!["Wi-Fi".into()]),
+            |_| Ok(vec!["Wi-Fi".into()]),
             |_| Ok(vec!["192.0.2.53".into()]),
             |_, _, _| Ok(()),
             |saved| verify_location(saved, locations.next().unwrap()),
@@ -2209,7 +2580,7 @@ resolver #1
         let error = restore_at(
             &fixture.path,
             None,
-            || Ok(fixture.dns.borrow().keys().cloned().collect()),
+            |_| Ok(fixture.legacy_services()),
             |name| Ok(fixture.dns.borrow()[name].clone()),
             |_, _, _| Ok(()), // A successful exit status without a settings change.
             |_| Ok(()),
@@ -2226,11 +2597,11 @@ resolver #1
     #[test]
     fn empty_verification_cannot_discard_restore_data() {
         let fixture = RestoreFixture::new(&restore_backup(), &[("Wi-Fi", &["127.0.0.1"])]);
-        let mut lists = [vec!["Wi-Fi".to_owned()], Vec::new()].into_iter();
+        let mut lists = [vec![Service::from("Wi-Fi")], Vec::new()].into_iter();
         let result = restore_at(
             &fixture.path,
             None,
-            || Ok(lists.next().unwrap()),
+            |_| Ok(lists.next().unwrap()),
             |_| unreachable!(),
             |_, _, _| Ok(()),
             |_| Ok(()),
@@ -2289,7 +2660,7 @@ resolver #1
         let error = restore_at(
             &fixture.path,
             None,
-            || {
+            |_| {
                 lists += 1;
                 Ok(if lists == 1 {
                     vec!["Wi-Fi".into()]
@@ -2319,7 +2690,7 @@ resolver #1
         let error = restore_at(
             &fixture.path,
             None,
-            || {
+            |_| {
                 lists += 1;
                 if lists == 1 {
                     Ok(Vec::new())

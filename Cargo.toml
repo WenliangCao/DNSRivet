@@ -50,6 +50,10 @@ lexopt = "0.3"
 socket2 = { version = "0.6", features = ["all"] }
 nix = { version = "0.32", default-features = false, features = ["user", "net", "fs", "time"] }
 
+# Read stable network location and service IDs via SystemConfiguration.
+objc2-core-foundation = { version = "0.3.2", default-features = false, features = ["std", "CFString"] }
+objc2-system-configuration = { version = "0.3.2", default-features = false, features = ["SCNetworkConfiguration", "SCPreferences", "SCPreferencesPath"] }
+
 [dev-dependencies]
 tokio = { version = "1", default-features = false, features = ["test-util"] }
 

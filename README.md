@@ -46,6 +46,8 @@ One binary. One runtime thread. No telemetry. No control plane.
 - Require a complete matching A answer before takeover, verify DNS writes, and
   keep recovery data when a restore cannot be verified. See the
   [macOS lifecycle checks](scripts/macos-lifecycle.md).
+- Track macOS network locations and services by ID in new backups. A renamed
+  service keeps its original DNS settings. A replacement gets its own snapshot.
 
 ## 0.4.3 changes
 
@@ -307,7 +309,11 @@ and up to 32 concurrent in-flight queries per TCP connection.
 
 When upgrading an older installation, run `sudo dnsrivet stop` followed by
 `sudo dnsrivet start` once to load the new launchd resource limits, startup
-recovery environment, and network-location backup metadata.
+recovery environment, and version 3 DNS backup. `restart` keeps the existing
+backup. Versions 1 and 2 still match services by name and check the location
+name only when recorded. Avoid renaming or replacing services while using
+those backups. Before downgrading, run `sudo dnsrivet stop` with the newer
+binary and confirm success. Older releases cannot restore version 3 backups.
 
 Logs are not automatically rotated. To rotate without leaving a running process
 writing into a renamed file, stop the service, archive its log, then start it:
@@ -326,20 +332,23 @@ with `networksetup -listallnetworkservices`; for a service that normally uses
 DHCP DNS, restore automatic DNS with `sudo networksetup -setdnsservers "Wi-Fi" Empty`.
 For static DNS, restore the known addresses from the backup instead.
 
-A backup records its macOS network location. Stop DNSRivet before switching
-locations. If already switched, return to the backed-up location and stop there;
-the watchdog and restoration refuse to apply that location's settings elsewhere.
-Older backups remain readable, but lack this location check until recreated.
+New backups record the macOS network location ID and the ID of each managed
+service. Stop DNSRivet before switching locations. If already switched, return
+to the original location and stop there. The watchdog and restoration reject
+a different location even if it has the same name. A renamed service is
+restored under its current name. Reusing a name does not transfer the previous
+service's DNS to its replacement. Avoid editing services during a DNS update.
+`networksetup` takes names, so the ID checks before and after each write
+cannot make the operation atomic with changes by other tools.
 
 `start`, `stop`, `restart`, and `uninstall` are serialized across processes.
 `stop` restores DNS and disables the job while preserving the installed binary,
 configuration, and property list. Both rollback and `stop` check the ordered
-DNS list or automatic setting of each remaining service with a backed-up name.
-If verification fails or a renamed or untracked service still points at
-DNSRivet, the backup stays in place and the job is left running. Restore the
-affected service's known DNS settings or its original name, then retry `stop`.
-The backup uses service names, so avoid reusing a name for a different service
-while takeover is active. `uninstall` also removes the installed binary
+DNS list or automatic setting of each remaining backed-up service. If verification
+fails or an untracked service still points at DNSRivet, the backup stays in
+place and the job is left running. Check the affected service, restore any
+untracked service's known DNS settings and retry `stop`.
+`uninstall` also removes the installed binary
 and `/Library/LaunchDaemons/io.github.wenliangcao.dnsrivet.plist`. User
 configuration remains intact.
 
@@ -388,8 +397,9 @@ service's manual DNS before trying DHCP. This read-only check excludes loopback
 and never rewrites the restore snapshot. Watchdog checks also refresh from
 non-loopback global resolvers when available. A managed restart falls back to the list
 saved at takeover only in the same network location, for example while a VPN
-owns the default route, and retries discovery. In another location it
-starts without a system fallback until discovery succeeds. A network change that keeps the same
+owns the default route, and retries discovery. Version 3 also requires all
+saved service IDs to be present before reusing that list. If those checks
+fail, DNSRivet waits for live discovery. A network change that keeps the same
 source address, DHCPv6-only DNS, or VPN-scoped DNS may not be detected by the DHCP
 refresh; captive portal access is not guaranteed. Use `sudo dnsrivet stop` to
 restore the network's resolver when necessary.
@@ -608,6 +618,7 @@ DNSRivet 是一个以 Rust 编写的小型单进程 DNS 守护程序。它接收
 - 512 个转发槽位全部占用时，UDP 缓存命中仍可直接应答。需要等待发送的报文仍受额度限制。
 - 接管前要求完整、匹配的 A 应答，写入 DNS 后读回核对。恢复无法确认时保留备份。
   详见 [macOS 服务验收](scripts/macos-lifecycle.md)。
+- 新备份按 macOS 网络位置和服务 ID 匹配。服务改名后仍可恢复原 DNS，同名新服务单独备份。
 
 ## 0.4.3 更新
 
@@ -788,9 +799,9 @@ IPv4/IPv6 路由源地址检查。地址变化或路由消失时，立即停用�
 发现失败则依次间隔 1、2、5 秒重试，之后每 30 秒重试，期间无可用系统 DNS 时返回 SERVFAIL。
 接管中的服务仅对同一网络位置、同一服务沿用备份中的
 手动 DNS；否则先读取当前服务的手动 DNS，再尝试 DHCP。只读探测会过滤回环地址，
-不改写恢复快照。托管服务重启时，仅在网络位置
-未变的情况下（例如 VPN 占用默认路由）使用接管时保存的列表，并重试探测；网络位置
-已变则暂无系统回退，直到探测成功。同源地址换网、仅 DHCPv6
+不改写恢复快照。托管服务重启时，仅在网络位置未变的情况下（例如 VPN 占用默认路由）
+使用接管时保存的列表，并重试探测。v3 还要求所有已备份的服务 ID 仍然存在。
+检查未通过时，等待实时探测成功后再启用系统回退。同源地址换网、仅 DHCPv6
 或 VPN scoped DNS 不保证能刷新，强制门户也不保证可用；必要时执行
 `sudo dnsrivet stop` 恢复网络原解析器。
 
@@ -806,7 +817,11 @@ Homebrew 等包管理器持有，则保留包管理器入口。DNSRivet 不会�
 连接最多 32 个并发在途查询。
 
 旧安装升级后，执行一次 `sudo dnsrivet stop` 再 `sudo dnsrivet start`，加载新的
-launchd 限制、启动恢复环境及带网络位置信息的备份。日志不自动轮转；需要归档时，
+launchd 限制和启动恢复环境，并创建 v3 备份。`restart` 保留已有备份。v1 和 v2
+仍按名称匹配服务，仅在记录了位置名称时核对位置。使用旧备份期间请避免改名或替换服务。
+降级前请用新版执行 `sudo dnsrivet stop` 并确认成功，旧版本无法恢复 v3 备份。
+
+日志不自动轮转。需要归档时，
 先 stop，再把日志移动为 `/var/log/dnsrivet.log.previous`，最后 start，避免进程
 继续向已改名的文件写入。
 
@@ -817,16 +832,17 @@ launchd 限制、启动恢复环境及带网络位置信息的备份。日志不
 `sudo networksetup -setdnsservers "Wi-Fi" Empty` 恢复自动 DNS；静态 DNS 则按备份
 恢复原地址。
 
-切换 macOS 网络位置前应先 stop。已经切换时，先回到备份所属位置再 stop；看门狗
-和恢复操作会拒绝把原位置的 DNS 设置写到别的位置。旧备份仍可读取，但需重新接管
-后才具备位置校验。
+新备份记录 macOS 网络位置 ID 和每个受管服务的 ID。切换网络位置前应先执行 `stop`。
+已经切换时，先回到原位置再执行 `stop`。即便位置同名，ID 不同时看门狗和恢复操作也会
+拒绝写入。服务改名后按新名称恢复，复用旧名的新服务不会继承原服务的 DNS。
+更新 DNS 期间请避免同时编辑网络服务。`networksetup` 按名称写入，前后两次 ID 校验
+无法与其他工具的操作组成原子事务。
 
 `start`、`stop`、`restart` 和 `uninstall` 使用跨进程锁串行执行。
 `stop` 恢复 DNS 并禁用服务，保留已安装的二进制、配置和 plist。回滚与 `stop` 都会
-核对仍在的同名网络服务，确认自动配置或手动 DNS 地址及顺序与备份一致。若校验失败，
-或改名、未记录的服务仍指向 DNSRivet，会保留备份并让守护进程继续运行。请先恢复
-受影响服务的原始 DNS 或原名称，再重试 `stop`。备份按名称识别服务，接管期间请避免
-给不同的服务复用同一名称。`uninstall` 还会删除已安装二进制与
+核对仍在的已备份服务，确认自动配置或手动 DNS 地址及顺序与备份一致。若校验失败，
+或未记录的服务仍指向 DNSRivet，会保留备份并让守护进程继续运行。请检查受影响的服务，
+恢复未记录服务的已知 DNS 设置，再重试 `stop`。`uninstall` 还会删除已安装二进制与
 `/Library/LaunchDaemons/io.github.wenliangcao.dnsrivet.plist`，用户配置仍保留。
 
 可以在一次命令中安装新配置并重启：
