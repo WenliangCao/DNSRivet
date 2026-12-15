@@ -634,10 +634,8 @@ fn wait_for_dns(addr: SocketAddr, timeout: Duration) -> Result<(), String> {
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
         .subsec_nanos() as u16;
-    let mut query = Vec::from(id.to_be_bytes());
-    query.extend_from_slice(&[0x01, 0x00, 0, 1, 0, 0, 0, 0, 0, 0]);
-    query.extend_from_slice(&[7, b'e', b'x', b'a', b'm', b'p', b'l', b'e']);
-    query.extend_from_slice(&[3, b'c', b'o', b'm', 0, 0, 1, 0, 1]);
+    let mut query = crate::probe::QUERY.to_vec();
+    query[..2].copy_from_slice(&id.to_be_bytes());
     let mut response = [0u8; 4096];
     let mut last_error = "no response".to_string();
     while Instant::now() < deadline {
@@ -659,14 +657,11 @@ fn wait_for_dns(addr: SocketAddr, timeout: Duration) -> Result<(), String> {
             socket.recv(&mut response)
         });
         match result {
-            Ok(n)
-                if n >= 12
-                    && response[..2] == id.to_be_bytes()
-                    && response[2] & 0x80 != 0
-                    && response[3] & 0x0f == 0
-                    && u16::from_be_bytes([response[6], response[7]]) != 0 =>
-            {
-                return Ok(());
+            Ok(n) if n >= 2 && response[..2] == id.to_be_bytes() => {
+                match crate::probe::check_response(&response[..n]) {
+                    Ok(()) => return Ok(()),
+                    Err(reason) => last_error = reason.into(),
+                }
             }
             Ok(_) => last_error = "invalid DNS probe response".into(),
             Err(err)
@@ -692,6 +687,47 @@ fn wait_for_dns(addr: SocketAddr, timeout: Duration) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn dns_probe_waits_for_a_matching_complete_answer() {
+        let socket = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let addr = socket.local_addr().unwrap();
+        socket
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .unwrap();
+        let server = std::thread::spawn(move || {
+            let mut query = [0; 512];
+            for case in [
+                "wrong question",
+                "truncated",
+                "unrelated",
+                "alias only",
+                "valid",
+            ] {
+                let (n, peer) = socket.recv_from(&mut query).unwrap();
+                let mut answer = query[..n].to_vec();
+                answer[2] |= 0x80;
+                answer[7] = 1;
+                match case {
+                    "wrong question" => answer[13] = b'x',
+                    "truncated" => answer[2] |= 0x02,
+                    _ => {}
+                }
+                if case == "alias only" {
+                    answer
+                        .extend_from_slice(&[0xc0, 12, 0, 5, 0, 1, 0, 0, 0, 60, 0, 3, 1, b'x', 0]);
+                } else {
+                    let owner = if case == "unrelated" { 20 } else { 12 };
+                    answer.extend_from_slice(&[
+                        0xc0, owner, 0, 1, 0, 1, 0, 0, 0, 3, 0, 4, 192, 0, 2, 1,
+                    ]);
+                }
+                socket.send_to(&answer, peer).unwrap();
+            }
+        });
+        wait_for_dns(addr, Duration::from_secs(4)).unwrap();
+        server.join().unwrap();
+    }
 
     #[test]
     fn dns_probe_accepts_a_late_answer_to_the_first_attempt() {

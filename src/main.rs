@@ -10,6 +10,7 @@ mod config;
 mod doctor;
 mod logger;
 mod osdns;
+mod probe;
 mod proxy;
 mod service;
 mod upstream;

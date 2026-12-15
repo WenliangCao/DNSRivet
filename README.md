@@ -267,7 +267,10 @@ sudo dnsrivet uninstall
 `start` validates the configuration and ports, installs the binary and config,
 loads `io.github.wenliangcao.dnsrivet` through `launchd`, probes the local DNS
 listener, then backs up and replaces DNS settings for each active network
-service. A partial failure rolls back services already changed.
+service. The listener must return a complete `example.com A` reply with an
+IN/A record for the name or the end of its CNAME chain. A system fallback
+can satisfy this probe. Use `doctor` to test each configured upstream directly.
+A partial failure rolls back services already changed.
 
 The first successful `start` installs a stable command at
 `/usr/local/bin/dnsrivet` unless that command is already the package-manager
@@ -725,7 +728,9 @@ sudo dnsrivet uninstall
 
 `start` 会验证配置和端口，安装二进制与配置，加载
 `io.github.wenliangcao.dnsrivet`，探测本地 DNS，再逐项备份并替换活动网络服务的
-DNS。中途失败会回滚已修改的服务。
+DNS。监听器必须为 `example.com A` 返回完整应答，且查询名或 CNAME 链末端有 IN/A
+记录。系统回退也可能满足这一条件，可用 `doctor` 单独检查各配置上游。中途失败会回滚
+已修改的服务。
 
 如果 macOS 报告了启动后新出现的启用网络服务，看门狗会先记录该服务原有的 DNS，
 再将它指向 DNSRivet；执行 `stop` 时会连同原有服务一起恢复。每次看门狗检查时，
