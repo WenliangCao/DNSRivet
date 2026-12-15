@@ -127,8 +127,17 @@ impl Cache {
         let Some(policy) = wire::cache_policy(response, meta.key.qtype) else {
             return;
         };
+        if policy.opt_offset.is_some() && !meta.key.edns {
+            return;
+        }
         let mut stored: Box<[u8]> = response.into();
         stored[..2].fill(0);
+        if let Some(offset) = policy.opt_offset {
+            // Every hit shares the same EDNS presence and DO bit. Replace the
+            // upstream OPT once without shifting any compression targets.
+            let opt = wire::minimal_opt(if meta.key.do_bit { 0x8000 } else { 0 });
+            stored[offset..offset + opt.len()].copy_from_slice(&opt);
+        }
         // RFC 2308 §§5–6: age the negative TTL, not the upstream SOA's
         // original TTL. Never rewrite SOA.MINIMUM or a positive SOA answer.
         let ttl = policy.ttl;
@@ -196,7 +205,9 @@ mod tests {
 
     #[test]
     fn fresh_cache_hits_preserve_every_byte_except_the_id() {
-        let meta = wire::parse_query_meta(&edns_query(1, 4096)).unwrap();
+        let mut client = edns_query(1, 4096);
+        client[26] = 0x80;
+        let meta = wire::parse_query_meta(&client).unwrap();
         let cache = Cache::new(true, 2);
         let mut original = response_with_records(1, 120, 32);
         original[11] = 1;
@@ -207,6 +218,26 @@ mod tests {
         let got = cache.get(&meta, request_id).unwrap();
         original[..2].copy_from_slice(&request_id);
         assert_eq!(got, original);
+    }
+
+    #[test]
+    fn cached_opt_uses_local_capacity_and_client_do_bit_only() {
+        let mut reply = response(1, 120);
+        reply[11] = 1;
+        reply.extend_from_slice(&[0, 0, 41, 2, 0, 0, 0, 0x80, 1, 0, 0]);
+        let cache = Cache::new(true, 3);
+        let plain = wire::parse_query_meta(&query(1)).unwrap();
+        cache.insert(&plain, &reply);
+        assert!(cache.get(&plain, [0, 2]).is_none());
+        for flags in [0, 0x80] {
+            let mut client = edns_query(1, 1232);
+            client[26] = flags;
+            let meta = wire::parse_query_meta(&client).unwrap();
+            cache.insert(&meta, &reply);
+            let hit = cache.get(&meta, [0, 2]).unwrap();
+            assert!(hit.ends_with(&[0, 0, 41, 16, 0, 0, 0, flags, 0, 0, 0]));
+        }
+        assert!(reply.ends_with(&[0, 0, 41, 2, 0, 0, 0, 0x80, 1, 0, 0]));
     }
 
     #[test]
@@ -454,7 +485,9 @@ mod tests {
 
     #[test]
     fn ages_shared_ttls_once_without_sharing_client_mutations() {
-        let meta = wire::parse_query_meta(&query(1)).unwrap();
+        let mut client = edns_query(1, 1232);
+        client[26] = 0x80;
+        let meta = wire::parse_query_meta(&client).unwrap();
         let mut original = response(1, 120);
         original[11] = 1;
         let opt = [0, 0, 41, 0x10, 0, 0, 0, 0x80, 0, 0, 0];

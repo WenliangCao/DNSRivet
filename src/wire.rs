@@ -5,7 +5,6 @@
 //! aging, and UDP response truncation.
 
 const HEADER_LEN: usize = 12;
-const TYPE_CNAME: u16 = 5;
 const TYPE_SOA: u16 = 6;
 const TYPE_OPT: u16 = 41;
 // Bound negative caching to ten minutes, even for long-lived zone SOAs.
@@ -90,6 +89,7 @@ fn parse_edns(message: &[u8], mut offset: usize) -> Option<EdnsMeta> {
         cacheable: true,
     };
     for _ in 0..read_u16(message, 10)? {
+        let owner = offset;
         let rr = parse_rr(message, offset)?;
         offset = rr.end;
         if rr.kind != TYPE_OPT {
@@ -102,7 +102,7 @@ fn parse_edns(message: &[u8], mut offset: usize) -> Option<EdnsMeta> {
         meta.present = true;
         meta.udp_size = usize::from(rr.class).clamp(512, 4096);
         meta.control = read_u32(message, rr.ttl_offset)?;
-        meta.cacheable &= rr.rdlen == 0 && message.get(rr.ttl_offset + 1).copied()? == 0;
+        meta.cacheable &= message[owner] == 0 && rr.rdlen == 0 && meta.control >> 16 == 0;
     }
     (offset == message.len()).then_some(meta)
 }
@@ -182,6 +182,8 @@ pub struct CachePolicy {
     // Keep offsets for cache normalization and the optional split TTL cap.
     // Normal positive responses need no heap allocation here.
     pub negative_soa_ttls: Vec<usize>,
+    /// Only a single empty, root-owned EDNS(0) OPT can be rebuilt in place.
+    pub opt_offset: Option<usize>,
 }
 
 #[cfg(test)]
@@ -191,29 +193,27 @@ pub fn cache_ttl(message: &[u8], query_type: u16) -> Option<u32> {
 
 /// Determine how long a successful response is safe to cache.
 ///
-/// Positive answers use the minimum answer TTL, capped at one day.
-/// NXDOMAIN/NODATA uses RFC 2308's min(SOA TTL, SOA.MINIMUM), capped at
-/// 600 seconds. A zero TTL is never cached, and short TTLs are not extended.
+/// The whole packet expires with its first ordinary record. Negative answers
+/// also obey RFC 2308, including SOA.MINIMUM, and the local ten-minute limit.
 pub fn cache_policy(message: &[u8], query_type: u16) -> Option<CachePolicy> {
     let records = response_ttls(message, query_type)?;
-    let ttl = match records.negative {
-        Some(soa) => soa
-            .min(records.answer.unwrap_or(u32::MAX))
-            .min(MAX_NEGATIVE_TTL),
-        None => records.answer?.min(86_400),
-    };
+    let limit = records
+        .negative
+        .map_or(86_400, |soa| soa.min(MAX_NEGATIVE_TTL));
+    let ttl = records.packet_ttl.min(limit);
     (ttl > 0).then_some(CachePolicy {
         ttl,
         negative_soa_ttls: records.soa_offsets,
+        opt_offset: records.opt_offset,
     })
 }
 
 struct ResponseTtls {
-    // For a negative response the alias chain can shorten cache lifetime
-    // without changing the authority SOA's own TTL on the first reply.
-    answer: Option<u32>,
+    // Packet expiry is independent of the first split reply's SOA cap.
+    packet_ttl: u32,
     negative: Option<u32>,
     soa_offsets: Vec<usize>,
+    opt_offset: Option<usize>,
 }
 
 /// Validate the complete message before exposing offsets for in-place edits.
@@ -230,16 +230,30 @@ fn response_ttls(message: &[u8], query_type: u16) -> Option<ResponseTtls> {
     let authorities = read_u16(message, 8)? as usize;
     let additionals = read_u16(message, 10)? as usize;
     let mut offset = questions_end(message)?;
-    let mut positive_min: Option<u32> = None;
+    let mut packet_ttl = u32::MAX;
+    let mut opt_offset = None;
     let mut soa_min: Option<u32> = None;
     let mut soa_offsets = Vec::new();
     let mut has_requested_answer = false;
-    let mut has_cname = false;
 
     for index in 0..answers + authorities + additionals {
         let rr = parse_rr(message, offset)?;
-        if rr.kind == TYPE_OPT && message.get(rr.ttl_offset).copied().unwrap_or(0) != 0 {
-            return None;
+        if rr.kind == TYPE_OPT {
+            if index < answers + authorities
+                || opt_offset.is_some()
+                || message[offset] != 0
+                || read_u16(message, rr.ttl_offset)? != 0
+            {
+                return None;
+            }
+            opt_offset = Some(offset);
+            // Options belong to this transaction. Still finish validation so
+            // the first split reply can have its negative SOA TTL capped.
+            if rr.rdlen != 0 {
+                packet_ttl = 0;
+            }
+        } else {
+            packet_ttl = packet_ttl.min(rr.ttl);
         }
         // Additional SIG(0) or TSIG authenticates the message, including TTLs.
         if index >= answers + authorities && matches!(rr.kind, 24 | 250) {
@@ -248,10 +262,8 @@ fn response_ttls(message: &[u8], query_type: u16) -> Option<ResponseTtls> {
         let in_answer = index < answers;
         let in_authority = index >= answers && index < answers + authorities;
 
-        if in_answer && rr.kind != TYPE_OPT {
-            positive_min = Some(positive_min.map_or(rr.ttl, |ttl| ttl.min(rr.ttl)));
+        if in_answer {
             has_requested_answer |= rr.kind == query_type;
-            has_cname |= rr.kind == TYPE_CNAME;
         }
         if in_authority && rr.kind == TYPE_SOA {
             let minimum = soa_minimum(message, &rr)?;
@@ -265,20 +277,21 @@ fn response_ttls(message: &[u8], query_type: u16) -> Option<ResponseTtls> {
         return None;
     }
 
-    let negative = rcode == 3 || (rcode == 0 && soa_min.is_some() && !has_requested_answer);
-    if negative {
-        Some(ResponseTtls {
-            answer: if has_cname { positive_min } else { None },
-            negative: Some(soa_min?),
-            soa_offsets,
-        })
+    let negative = if rcode == 3 || (soa_min.is_some() && !has_requested_answer) {
+        Some(soa_min?)
     } else {
-        Some(ResponseTtls {
-            answer: positive_min,
-            negative: None,
-            soa_offsets: Vec::new(),
-        })
-    }
+        if answers == 0 {
+            return None; // Empty responses and referrals have no answer to cache.
+        }
+        soa_offsets.clear();
+        None
+    };
+    Some(ResponseTtls {
+        packet_ttl,
+        negative,
+        soa_offsets,
+        opt_offset,
+    })
 }
 
 /// Cap the first split reply as well as future cache hits, preserving SOA.MINIMUM.
@@ -297,6 +310,13 @@ pub fn cap_negative_ttl(message: &mut [u8], cap: u32) {
             message[offset..offset + 4].copy_from_slice(&ttl);
         }
     }
+}
+
+/// Root owner, local 4096-byte receive capacity and no EDNS options.
+pub fn minimal_opt(control: u32) -> [u8; 11] {
+    let mut opt = [0, 0, TYPE_OPT as u8, 0x10, 0, 0, 0, 0, 0, 0, 0];
+    opt[5..9].copy_from_slice(&control.to_be_bytes());
+    opt
 }
 
 /// Set TC and retain the question and a minimal negotiated OPT (RFC 6891 §7).
@@ -330,11 +350,7 @@ pub fn truncate_to(message: &mut Vec<u8>, limit: usize, query: &[u8]) {
         && reserve != 0
     {
         message[11] = 1;
-        // Root owner, OPT type, local 4096-byte receive capacity, extended
-        // response code/version and flags, empty options.
-        message.extend_from_slice(&[0, 0, TYPE_OPT as u8, 0x10, 0]);
-        message.extend_from_slice(&control.to_be_bytes());
-        message.extend_from_slice(&[0, 0]);
+        message.extend_from_slice(&minimal_opt(control));
     }
 }
 
@@ -1322,13 +1338,45 @@ mod tests {
     }
 
     #[test]
-    fn cache_ttl_does_not_clamp_answer_ttl_with_authority_ns_ttl() {
+    fn whole_response_expires_with_the_shortest_ordinary_record() {
+        for (ttl, expected) in [(0u32, None), (1, Some(1)), (0x8000_0001, None)] {
+            for mut resp in [positive_response(1, 300, false), negative_response(90, 60)] {
+                let mut ns = resp.clone();
+                ns[9] += 1;
+                ns.extend_from_slice(&[0xc0, 12, 0, 2, 0, 1]);
+                ns.extend_from_slice(&ttl.to_be_bytes());
+                ns.extend_from_slice(&[0, 2, 0xc0, 12]);
+                assert_eq!(cache_ttl(&ns, 1), expected);
+
+                resp[11] = 1;
+                resp.extend_from_slice(&[0xc0, 12, 0, 1, 0, 1]);
+                resp.extend_from_slice(&ttl.to_be_bytes());
+                resp.extend_from_slice(&[0, 4, 192, 0, 2, 1]);
+                assert_eq!(cache_ttl(&resp, 1), expected);
+            }
+        }
+    }
+
+    #[test]
+    fn transaction_specific_edns_bypasses_cache_but_keeps_first_negative_cap() {
+        let ede = [0, 0, 41, 4, 208, 0, 0, 0, 0, 0, 7, 0, 15, 0, 3, 0, 0, b'a'];
+        let mut resp = negative_response(90, 60);
+        let soa = questions_end(&resp).unwrap() + 6;
+        resp[11] = 1;
+        resp.extend_from_slice(&ede);
+        cap_negative_ttl(&mut resp, 5);
+        assert_eq!(read_u32(&resp, soa), Some(5));
+        assert!(resp.ends_with(&ede));
+        assert_eq!(cache_ttl(&resp, 1), None);
+
         let mut resp = positive_response(1, 300, false);
-        resp[8..10].copy_from_slice(&1u16.to_be_bytes());
-        resp.extend_from_slice(&[0xc0, 0x0c, 0, 2, 0, 1]);
-        resp.extend_from_slice(&10u32.to_be_bytes());
-        resp.extend_from_slice(&[0, 2, 0xc0, 0x0c]);
-        assert_eq!(cache_ttl(&resp, 1), Some(300));
+        resp[11] = 1;
+        resp.extend_from_slice(&ede);
+        assert_eq!(cache_ttl(&resp, 1), None);
+        let mut duplicate = positive_response(1, 300, true);
+        duplicate[11] = 2;
+        duplicate.extend_from_within(duplicate.len() - 11..);
+        assert_eq!(cache_ttl(&duplicate, 1), None);
     }
 
     #[test]

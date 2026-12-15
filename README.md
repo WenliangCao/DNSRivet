@@ -419,8 +419,10 @@ upstreams you are equally willing to send queries to. Prefer `doh` before `doh3`
 for steadier first queries after idle periods; DoH3 peers may close idle QUIC
 connections after 30 seconds. QUIC keep-alive and 0-RTT are not enabled.
 
-`[split_dns]` (and `--split-dns`) routes queries by longest label-boundary
-domain suffix match to `"system"` (the captured pre-takeover system DNS servers),
+`[split_dns]` (and `--split-dns`) matches the longest suffix on DNS label
+boundaries. A literal dot inside a DNS-SD instance such as `Floor 3.2` leaves
+the parent domain eligible and never creates a new boundary.
+Targets include `"system"` (the captured pre-takeover system DNS servers),
 a configured upstream name or `"upstream.N"`, or a direct `IP[:PORT]` (default
 port 53; self-listener addresses are rejected). **Upgrading:** duplicate
 display names, IP-like names and `System` are still allowed without split
@@ -475,9 +477,15 @@ client's question casing, and stores responses up to 4,096 bytes. `cache_size`
 is limited to 16,384 entries. Queries with EDNS options, a non-zero EDNS version,
 `RD=0`, or answer/authority records bypass the cache. Unsupported encrypted
 query shapes are rejected locally as described below. Cache keys include the canonical name, record
-type, class, EDNS presence, and DNSSEC request bits. Negative answers expire at
-the shorter of SOA TTL and SOA.MINIMUM, capped at 600 seconds without extending
-short TTLs; a zero TTL is not cached.
+type, class, EDNS presence, and DNSSEC request bits.
+
+The cache stores complete responses. The shortest ordinary TTL across the
+answer, authority and additional sections limits reuse. A zero TTL in any of
+these sections prevents caching. Positive entries last at most one day.
+Negative entries also respect SOA.MINIMUM and a 600-second ceiling. Responses
+with EDNS options (including Extended DNS Errors) bypass the cache. For an
+empty EDNS(0) OPT, cached replies advertise the local 4,096-byte capacity
+and copy the client's DO bit.
 
 A QUERY carrying more than one question is answered locally with a
 header-only FORMERR and never forwarded (RFC 9619). Question-less queries
@@ -813,7 +821,8 @@ loopback 和自身监听地址会被过滤，避免形成递归自环。如果�
 `doh3` 前面，让空闲后的首个查询延迟更稳定；DoH3 对端可能在空闲 30 秒后关闭 QUIC 连接。
 不启用 QUIC 0-RTT。
 
-`[split_dns]`（及 `--split-dns`）按最长标签边界匹配域名后缀，可路由到 `system`
+`[split_dns]`（及 `--split-dns`）沿 DNS 标签边界匹配最长后缀。DNS-SD 实例名
+`Floor 3.2` 中的点属于标签内容，不会产生新的边界，父域仍可正常匹配。可路由到 `system`
 （接管前捕获的系统 DNS）、已配置上游名称或 `upstream.N`，或直连 `IP[:PORT]`
 （默认 53 端口，拒绝自环/自身监听地址）。**升级注意：** 未配置分流，或规则没有引用
 冲突名称时，重名、IP 形式的名称及 `System` 仍可用。旧版可能静默选择其中一个目标；
@@ -850,8 +859,12 @@ IP 目标冲突的名称时才报错。请改名或选用无歧义的 `upstream.
 缓存仅处理标准单问题递归查询，并还原每个客户端的问题段大小写。应答超过 4096
 字节不缓存，`cache_size` 最大为 16384。带 EDNS option、非零 EDNS 版本、`RD=0`
 或应答/授权记录的查询绕过缓存；不支持的加密查询形态在本地拒绝。缓存键包含规范化域名、记录类型、类别、
-是否使用 EDNS 和 DNSSEC 请求位。负缓存使用 SOA TTL 与 SOA.MINIMUM 中较小的值，
-最多缓存 600 秒，不延长短 TTL；TTL 为零时不缓存。
+是否使用 EDNS 和 DNSSEC 请求位。
+
+缓存保存整份应答，寿命取应答、权威和附加区所有普通记录中最短的 TTL，任一为零就跳过
+缓存。正向缓存最长一天，负缓存还受 SOA.MINIMUM 和 600 秒上限约束。带 EDNS 选项
+（包括扩展 DNS 错误）的应答不缓存。对于空的 EDNS(0) OPT，缓存命中时使用本地
+4096 字节接收上限和客户端的 DO 位。
 
 携带多个 question 的查询会在本地直接返回仅含报文头的 FORMERR，不会被转发
 （RFC 9619）。仅配置 `legacy` 上游时，不含 question 的查询仍可转发。配置含加密
