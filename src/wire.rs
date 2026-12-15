@@ -480,16 +480,18 @@ pub fn match_domain_suffix(query: &[u8], suffixes: &[impl AsRef<str>]) -> Option
     }
     let mut name = [0u8; 255];
     let mut len = 0;
-    let mut embedded_dot = false;
     walk_name(query, HEADER_LEN, |label| {
-        if label.len() > 1 {
-            embedded_dot |= label[1..].contains(&b'.');
+        if label[1..].contains(&b'.') {
+            // A configured suffix cannot include this label (e.g. a DNS-SD
+            // instance). Only whole labels to its right can still match.
+            len = 0;
+        } else if label.len() > 1 {
             name[len..len + label.len() - 1].copy_from_slice(&label[1..]);
             name[len + label.len() - 1] = b'.';
             len += label.len();
         }
     })?;
-    if embedded_dot || len == 0 {
+    if len == 0 {
         return None;
     }
     name[..len - 1].make_ascii_lowercase();
@@ -1355,6 +1357,32 @@ mod tests {
         }
         let binary = named_question(b"\x01\xff\x07EXAMPLE\0");
         assert_eq!(match_domain_suffix(&binary, &rules), Some(rules.len() - 1));
+    }
+
+    #[test]
+    fn literal_dots_preserve_real_parents_without_creating_label_boundaries() {
+        for size in [2, 16] {
+            let mut rules = vec!["corp.test".to_owned(), "test".to_owned()];
+            rules.extend((2..size).map(|i| format!("other{i}.test")));
+            rules.sort_by(|a, b| suffix_order(a.as_bytes(), b.as_bytes()));
+            let matched = |name: &[u8]| {
+                match_domain_suffix(&named_question(name), &rules).map(|i| rules[i].as_str())
+            };
+            assert_eq!(
+                matched(b"\x09Floor 3.2\x04_ipp\x04_tcp\x04CoRp\x04TeSt\0"),
+                Some("corp.test")
+            );
+            assert_eq!(
+                matched(b"\x03a.b\x03c.d\x04corp\x04test\0"),
+                Some("corp.test")
+            );
+            assert_eq!(matched(b"\x04corp\x06x.corp\x04test\0"), Some("test"));
+            assert_eq!(matched(b"\x09corp.test\0"), None);
+            assert_eq!(matched(b"\x03a.b\x04corp\x04test\x40"), None);
+            let compressed = compressed_question(b"\x03a.b\x04corp\x04test\0", 4);
+            let index = match_domain_suffix(&compressed, &rules).unwrap();
+            assert_eq!(rules[index], "corp.test");
+        }
     }
 
     #[test]

@@ -1521,7 +1521,7 @@ mod tests {
             Cache::new(true, 4),
             Arc::new(Semaphore::new(1)),
         );
-        let query = named_a_query(1, &[b"host", b"corp", b"test"]);
+        let query = named_a_query(1, &["Étage 3.2".as_bytes(), b"corp", b"test"]);
         let ask = || resolve_query(&r.manager, &r.cache, &[], &query, false);
         assert_eq!(ask().await[3] & 15, 3);
         let mut vpn_route = crate::osdns::ScopedRoute {
@@ -1655,7 +1655,7 @@ mod tests {
         let manager = Manager::new(loaded.config.upstreams, &[], vec![addr]).unwrap();
         let mut cache = Cache::new(true, 4);
         cache.split_negative_ttl = loaded.config.service.split_negative_ttl;
-        let corp = named_a_query(1, &[b"host", b"corp"]);
+        let corp = named_a_query(1, &[b"Floor 3.2", b"corp"]);
         let lan = named_a_query(2, &[b"host", b"lan"]);
         let public = named_a_query(3, &[b"example"]);
         for (query, expected) in [(&corp, 5u32), (&corp, 5), (&lan, 5), (&public, 3600)] {
