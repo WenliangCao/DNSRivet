@@ -312,32 +312,33 @@ async fn udp_loop(sock: Arc<UdpSocket>, resolver: Arc<Resolver>) {
         if !(12..=MAX_QUERY_SIZE).contains(&n) || buf[2] & 0x80 != 0 {
             continue;
         }
+        let query = &buf[..n];
+        let Resolver { cache, rules, .. } = &*resolver;
+        let miss = lookup(&resolver.manager, cache, rules, query, false, &mut response);
+        // Inline replies need no task or forwarding slot. A blocked send
+        // must take the same bounded path as a miss before we spawn it.
+        if miss.is_none() {
+            match sock.try_send_to(&response, peer) {
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {}
+                _ => continue,
+            }
+        }
         let Ok(permit) = resolver.inflight.clone().try_acquire_owned() else {
             if warning_due(&mut last_warning) {
                 log::warn!("dropping query: {MAX_INFLIGHT} already in flight");
             }
             continue;
         };
-        let query = &buf[..n];
-        let Resolver { cache, rules, .. } = &*resolver;
-        let Some(miss) = lookup(&resolver.manager, cache, rules, query, false, &mut response)
-        else {
-            // Tokio's recv_from still provides cooperative scheduling. Never
-            // let one blocked send stall reception or shed the global permit.
-            if let Err(e) = sock.try_send_to(&response, peer)
-                && e.kind() == std::io::ErrorKind::WouldBlock
-            {
-                let sock = sock.clone();
-                let reply = std::mem::take(&mut response);
-                tokio::spawn(async move {
-                    let _ = sock.send_to(&reply, peer).await;
-                    drop(permit);
-                });
-            }
+        let sock = sock.clone();
+        let Some(miss) = miss else {
+            let reply = std::mem::take(&mut response);
+            tokio::spawn(async move {
+                let _ = sock.send_to(&reply, peer).await;
+                drop(permit);
+            });
             continue;
         };
         let query = query.to_vec();
-        let sock = sock.clone();
         let resolver = resolver.clone();
         tokio::spawn(async move {
             let response = miss
@@ -772,13 +773,28 @@ mod tests {
         query[2] &= 0x7f;
         assert!(upstream.try_recv_from(&mut [0; 512]).is_err());
         let held = inflight.acquire().await.unwrap();
+        // Busy forwards must not block a synchronous cache hit. A different
+        // name still needs a permit before any work can reach the upstream.
+        query[1] = 43;
+        query[13] = b'A';
+        client.send(&query).await.unwrap();
+        let n = tokio::time::timeout(Duration::from_secs(1), client.recv(&mut response))
+            .await
+            .expect("a cache hit can be sent while all forwarding slots are occupied")
+            .unwrap();
+        assert_eq!(&response[..2], &query[..2]);
+        assert_eq!(&response[12..n], &query[12..]);
+        assert_ne!(response[2] & 2, 0);
+        query[13] = b'b';
         client.send(&query).await.unwrap();
         assert!(
-            tokio::time::timeout(Duration::from_millis(30), client.recv(&mut response))
+            tokio::time::timeout(Duration::from_millis(50), upstream.recv_from(&mut [0; 512]))
                 .await
                 .is_err()
         );
+        assert_eq!(inflight.available_permits(), 0);
         drop(held);
+        assert_eq!(inflight.available_permits(), 1);
         serving.abort();
         assert!(serving.await.unwrap_err().is_cancelled());
     }

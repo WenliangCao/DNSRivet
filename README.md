@@ -38,6 +38,8 @@ One binary. One runtime thread. No telemetry. No control plane.
   Responses carrying EDNS options are used only for the current exchange.
 - Cache a final SERVFAIL for one second when every upstream selected for
   the query returns a complete, reusable SERVFAIL.
+- Serve UDP cache hits even with all 512 forwarding slots occupied when
+  the socket can send immediately. Blocked sends still need a slot.
 - Require a complete matching A answer before takeover, verify DNS writes, and
   keep recovery data when a restore cannot be verified. See the
   [macOS lifecycle checks](scripts/macos-lifecycle.md).
@@ -590,6 +592,7 @@ DNSRivet 是一个以 Rust 编写的小型单进程 DNS 守护程序。它接收
 - DNS-SD 实例名中含有字面点号时，按真实父域分流，VPN 路由变化与缓存失效使用同一规则。
 - 各区段中最短的普通记录 TTL 决定整包缓存寿命。带 EDNS 选项的应答仅供当前请求使用。
 - 当前路由选中的配置上游全部返回完整、可复用的 SERVFAIL 时，缓存该失败一秒。
+- 512 个转发槽位全部占用时，UDP 缓存命中仍可直接应答。需要等待发送的报文仍受额度限制。
 - 接管前要求完整、匹配的 A 应答，写入 DNS 后读回核对。恢复无法确认时保留备份。
   详见 [macOS 服务验收](scripts/macos-lifecycle.md)。
 
