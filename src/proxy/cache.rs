@@ -36,14 +36,16 @@ impl Cache {
         self.generation.load(Ordering::Relaxed)
     }
 
-    /// The single reactor publishes route changes between queries. In-flight
-    /// misses compare generations before caching their replies.
+    /// On a detected network change retire even default-route failures. Leave
+    /// unrelated positive and RFC 2308 answers in place.
     pub fn invalidate(&self, rules: &[impl AsRef<str>]) {
-        if rules.is_empty() {
-            return;
-        }
         self.generation.fetch_add(1, Ordering::Relaxed);
-        self.evict(rules);
+        if let Some(entries) = &self.entries {
+            entries.lock().unwrap().retain(|_, entry| {
+                entry.response[3] & 15 != 2
+                    && wire::match_domain_suffix(&entry.response, rules).is_none()
+            });
+        }
     }
 
     /// Scoped requests track their effective route separately. Evict affected
@@ -127,15 +129,30 @@ impl Cache {
         let Some(policy) = wire::cache_policy(response, meta.key.qtype) else {
             return;
         };
+        if policy.opt_offset.is_some() && !meta.key.edns {
+            return;
+        }
         let mut stored: Box<[u8]> = response.into();
         stored[..2].fill(0);
+        if let Some(offset) = policy.opt_offset {
+            // Every hit shares the same EDNS presence and DO bit. Replace the
+            // upstream OPT once without shifting any compression targets.
+            let opt = wire::minimal_opt(if meta.key.do_bit { 0x8000 } else { 0 });
+            stored[offset..offset + opt.len()].copy_from_slice(&opt);
+        }
         // RFC 2308 §§5–6: age the negative TTL, not the upstream SOA's
         // original TTL. Never rewrite SOA.MINIMUM or a positive SOA answer.
         let ttl = policy.ttl;
         for offset in policy.negative_soa_ttls {
             stored[offset..offset + 4].copy_from_slice(&ttl.to_be_bytes());
         }
-        entries.lock().unwrap().put(
+        let mut entries = entries.lock().unwrap();
+        // A concurrent miss may already have succeeded. A late failure must
+        // neither replace that result nor refresh another failure's deadline.
+        if stored[3] & 15 == 2 && entries.contains(&meta.key) {
+            return;
+        }
+        entries.put(
             meta.key.clone(),
             Entry {
                 response: stored,
@@ -185,6 +202,40 @@ mod tests {
     }
 
     #[test]
+    fn servfail_expires_at_one_second_and_cannot_replace_a_better_answer() {
+        let cache = Cache::new(true, 2);
+        let q = query(1);
+        let meta = wire::parse_query_meta(&q).unwrap();
+        let failure = wire::servfail_response(&q);
+        cache.insert(&meta, &failure);
+        let start = cache
+            .entries
+            .as_ref()
+            .unwrap()
+            .lock()
+            .unwrap()
+            .peek(&meta.key)
+            .unwrap()
+            .aged_at;
+        let mut output = Vec::new();
+        assert!(cache.get_into_at(&meta, [0, 2], &mut output, || start
+            + Duration::from_millis(999)));
+        assert_eq!(output, wire::servfail_response(&query(2)));
+        cache.insert(&meta, &failure);
+        assert!(!cache.get_into_at(&meta, [0, 3], &mut output, || start
+            + Duration::from_secs(1)));
+
+        cache.insert(&meta, &failure);
+        let success = response(1, 60);
+        cache.insert(&meta, &success);
+        cache.insert(&meta, &failure);
+        assert_eq!(cache.get(&meta, [0, 1]).unwrap(), success);
+        let disabled = Cache::new(false, 2);
+        disabled.insert(&meta, &failure);
+        assert!(disabled.get(&meta, [0, 1]).is_none());
+    }
+
+    #[test]
     fn restores_each_clients_id() {
         let cache = Cache::new(true, 2);
         let first = query(1);
@@ -196,7 +247,9 @@ mod tests {
 
     #[test]
     fn fresh_cache_hits_preserve_every_byte_except_the_id() {
-        let meta = wire::parse_query_meta(&edns_query(1, 4096)).unwrap();
+        let mut client = edns_query(1, 4096);
+        client[26] = 0x80;
+        let meta = wire::parse_query_meta(&client).unwrap();
         let cache = Cache::new(true, 2);
         let mut original = response_with_records(1, 120, 32);
         original[11] = 1;
@@ -207,6 +260,26 @@ mod tests {
         let got = cache.get(&meta, request_id).unwrap();
         original[..2].copy_from_slice(&request_id);
         assert_eq!(got, original);
+    }
+
+    #[test]
+    fn cached_opt_uses_local_capacity_and_client_do_bit_only() {
+        let mut reply = response(1, 120);
+        reply[11] = 1;
+        reply.extend_from_slice(&[0, 0, 41, 2, 0, 0, 0, 0x80, 1, 0, 0]);
+        let cache = Cache::new(true, 3);
+        let plain = wire::parse_query_meta(&query(1)).unwrap();
+        cache.insert(&plain, &reply);
+        assert!(cache.get(&plain, [0, 2]).is_none());
+        for flags in [0, 0x80] {
+            let mut client = edns_query(1, 1232);
+            client[26] = flags;
+            let meta = wire::parse_query_meta(&client).unwrap();
+            cache.insert(&meta, &reply);
+            let hit = cache.get(&meta, [0, 2]).unwrap();
+            assert!(hit.ends_with(&[0, 0, 41, 16, 0, 0, 0, flags, 0, 0, 0]));
+        }
+        assert!(reply.ends_with(&[0, 0, 41, 2, 0, 0, 0, 0x80, 1, 0, 0]));
     }
 
     #[test]
@@ -454,7 +527,9 @@ mod tests {
 
     #[test]
     fn ages_shared_ttls_once_without_sharing_client_mutations() {
-        let meta = wire::parse_query_meta(&query(1)).unwrap();
+        let mut client = edns_query(1, 1232);
+        client[26] = 0x80;
+        let meta = wire::parse_query_meta(&client).unwrap();
         let mut original = response(1, 120);
         original[11] = 1;
         let opt = [0, 0, 41, 0x10, 0, 0, 0, 0x80, 0, 0, 0];

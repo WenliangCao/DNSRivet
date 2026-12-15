@@ -276,17 +276,21 @@ impl Resolver {
     }
 
     fn update_system(&self, servers: Vec<SocketAddr>) {
-        if self.manager.set_system_fallback(servers) && !self.rules.is_empty() {
-            // System requests observe the resolver list directly. A new list
-            // alone does not change an explicit upstream or direct target.
-            self.cache.evict(&self.rules);
+        if self.manager.set_system_fallback(servers)
+            && self
+                .rules
+                .iter()
+                .any(|rule| rule.target == SplitTarget::System)
+        {
+            // System answers bypass our cache. Only the OS can have cached
+            // them. Explicit upstreams have not changed on this route.
             self.flush.notify_one();
         }
     }
 
-    fn invalidate_split(&self) {
+    fn route_changed(&self) {
+        self.cache.invalidate(&self.rules);
         if !self.rules.is_empty() {
-            self.cache.invalidate(&self.rules);
             self.flush.notify_one();
         }
     }
@@ -312,32 +316,33 @@ async fn udp_loop(sock: Arc<UdpSocket>, resolver: Arc<Resolver>) {
         if !(12..=MAX_QUERY_SIZE).contains(&n) || buf[2] & 0x80 != 0 {
             continue;
         }
+        let query = &buf[..n];
+        let Resolver { cache, rules, .. } = &*resolver;
+        let miss = lookup(&resolver.manager, cache, rules, query, false, &mut response);
+        // Inline replies need no task or forwarding slot. A blocked send
+        // must take the same bounded path as a miss before we spawn it.
+        if miss.is_none() {
+            match sock.try_send_to(&response, peer) {
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {}
+                _ => continue,
+            }
+        }
         let Ok(permit) = resolver.inflight.clone().try_acquire_owned() else {
             if warning_due(&mut last_warning) {
                 log::warn!("dropping query: {MAX_INFLIGHT} already in flight");
             }
             continue;
         };
-        let query = &buf[..n];
-        let Resolver { cache, rules, .. } = &*resolver;
-        let Some(miss) = lookup(&resolver.manager, cache, rules, query, false, &mut response)
-        else {
-            // Tokio's recv_from still provides cooperative scheduling. Never
-            // let one blocked send stall reception or shed the global permit.
-            if let Err(e) = sock.try_send_to(&response, peer)
-                && e.kind() == std::io::ErrorKind::WouldBlock
-            {
-                let sock = sock.clone();
-                let reply = std::mem::take(&mut response);
-                tokio::spawn(async move {
-                    let _ = sock.send_to(&reply, peer).await;
-                    drop(permit);
-                });
-            }
+        let sock = sock.clone();
+        let Some(miss) = miss else {
+            let reply = std::mem::take(&mut response);
+            tokio::spawn(async move {
+                let _ = sock.send_to(&reply, peer).await;
+                drop(permit);
+            });
             continue;
         };
         let query = query.to_vec();
-        let sock = sock.clone();
         let resolver = resolver.clone();
         tokio::spawn(async move {
             let response = miss
@@ -552,6 +557,18 @@ fn lookup(
     })
 }
 
+#[cfg(test)]
+pub(crate) async fn resolve_twice(manager: &Manager, query: &[u8]) -> [Vec<u8>; 2] {
+    let cache = Cache::new(true, 4);
+    let first = resolve_query(manager, &cache, &[], query, false).await;
+    let mut other = query.to_vec();
+    other[1] ^= 1;
+    let second = resolve_query(manager, &cache, &[], &other, false).await;
+    assert_eq!(&first[..2], &query[..2]);
+    assert_eq!(&second[..2], &other[..2]);
+    [first, second]
+}
+
 async fn resolve_query(
     manager: &Manager,
     cache: &Cache,
@@ -620,6 +637,7 @@ impl Miss {
         }
         if answer.cacheable
             && let Some(meta) = &self.meta
+            && (answer.bytes[3] & 15 != 2 || self.generation == cache.generation())
         {
             cache.insert(meta, &answer.bytes);
         }
@@ -771,13 +789,28 @@ mod tests {
         query[2] &= 0x7f;
         assert!(upstream.try_recv_from(&mut [0; 512]).is_err());
         let held = inflight.acquire().await.unwrap();
+        // Busy forwards must not block a synchronous cache hit. A different
+        // name still needs a permit before any work can reach the upstream.
+        query[1] = 43;
+        query[13] = b'A';
+        client.send(&query).await.unwrap();
+        let n = tokio::time::timeout(Duration::from_secs(1), client.recv(&mut response))
+            .await
+            .expect("a cache hit can be sent while all forwarding slots are occupied")
+            .unwrap();
+        assert_eq!(&response[..2], &query[..2]);
+        assert_eq!(&response[12..n], &query[12..]);
+        assert_ne!(response[2] & 2, 0);
+        query[13] = b'b';
         client.send(&query).await.unwrap();
         assert!(
-            tokio::time::timeout(Duration::from_millis(30), client.recv(&mut response))
+            tokio::time::timeout(Duration::from_millis(50), upstream.recv_from(&mut [0; 512]))
                 .await
                 .is_err()
         );
+        assert_eq!(inflight.available_permits(), 0);
         drop(held);
+        assert_eq!(inflight.available_permits(), 1);
         serving.abort();
         assert!(serving.await.unwrap_err().is_cancelled());
     }
@@ -1228,6 +1261,53 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn final_servfail_is_reused_only_until_route_change_and_never_skips_failover() {
+        use std::sync::atomic::AtomicUsize;
+        let server = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let addr = server.local_addr().unwrap();
+        let config = crate::config::load_text(&format!(
+            "[upstream.0]\nendpoint='{addr}'\n[upstream.1]\nendpoint='{addr}'"
+        ))
+        .unwrap()
+        .config;
+        let manager = Manager::new(config.upstreams, &[], vec![]).unwrap();
+        let r = test_resolver(
+            Arc::new(manager),
+            Cache::new(true, 4),
+            Arc::new(Semaphore::new(1)),
+        );
+        let hits = Arc::new(AtomicUsize::new(0));
+        let count = hits.clone();
+        let task = tokio::spawn(async move {
+            let mut buf = [0; 512];
+            while let Ok((n, peer)) = server.recv_from(&mut buf).await {
+                let attempt = count.fetch_add(1, Ordering::Relaxed) + 1;
+                let mut reply = wire::servfail_response(&buf[..n]);
+                if attempt == 4 {
+                    reply[3] = 0x80;
+                    reply[7] = 1;
+                    reply.extend_from_slice(&[
+                        0xc0, 12, 0, 1, 0, 1, 0, 0, 0, 60, 0, 4, 192, 0, 2, 1,
+                    ]);
+                }
+                server.send_to(&reply, peer).await.unwrap();
+            }
+        });
+        for (id, expected, attempts) in [(1, 2, 2), (2, 2, 2), (3, 0, 4), (4, 0, 4)] {
+            if id == 3 {
+                r.route_changed();
+            }
+            let q = named_a_query(id, &[if id == 2 { b"EXAMPLE" } else { b"example" }]);
+            let answer = resolve_query(&r.manager, &r.cache, &[], &q, false).await;
+            assert_eq!(&answer[..2], &q[..2]);
+            assert_eq!(&answer[12..q.len()], &q[12..]);
+            assert_eq!(answer[3] & 15, expected);
+            assert_eq!(hits.load(Ordering::Relaxed), attempts);
+        }
+        task.abort();
+    }
+
+    #[tokio::test]
     async fn servfail_strips_edns_cookie_and_trailing_records() {
         let mut query = vec![
             0x42, 0x42, 0x01, 0x00, 0x00, 0x01, 0, 0, 0, 0, 0, 1, 1, b'a', 0, 0, 1, 0, 1,
@@ -1521,7 +1601,7 @@ mod tests {
             Cache::new(true, 4),
             Arc::new(Semaphore::new(1)),
         );
-        let query = named_a_query(1, &[b"host", b"corp", b"test"]);
+        let query = named_a_query(1, &["Étage 3.2".as_bytes(), b"corp", b"test"]);
         let ask = || resolve_query(&r.manager, &r.cache, &[], &query, false);
         assert_eq!(ask().await[3] & 15, 3);
         let mut vpn_route = crate::osdns::ScopedRoute {
@@ -1640,6 +1720,53 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn same_route_system_refresh_keeps_explicit_upstream_cache() {
+        let server = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
+        let addr = server.local_addr().unwrap();
+        let config = crate::config::load_text(&format!(
+            "[upstream.0]\nendpoint='{addr}'\n[split_dns]\n'corp'='upstream.0'"
+        ))
+        .unwrap()
+        .config;
+        let mut resolver = Resolver {
+            flush: tokio::sync::Notify::new(),
+            manager: Arc::new(Manager::new(config.upstreams, &[], vec![]).unwrap()),
+            cache: Cache::new(true, 4),
+            rules: config.split_dns,
+            inflight: Arc::new(Semaphore::new(1)),
+        };
+        let hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let task = tokio::spawn(counting_responder(server, 0, 60, hits.clone()));
+        let query = named_a_query(1, &[b"Floor 3.2", b"corp"]);
+        let ask =
+            async |r: &Resolver| resolve_query(&r.manager, &r.cache, &r.rules, &query, false).await;
+        assert_eq!(ask(&resolver).await[3] & 15, 0);
+        resolver.update_system(vec![addr]);
+        assert_eq!(ask(&resolver).await[3] & 15, 0);
+        assert_eq!(hits.load(Ordering::Relaxed), 1);
+        assert!(
+            tokio::time::timeout(Duration::ZERO, resolver.flush.notified())
+                .await
+                .is_err()
+        );
+
+        resolver.rules.push(SplitRule {
+            suffix: "lan".into(),
+            target: SplitTarget::System,
+        });
+        resolver.update_system(vec![]);
+        tokio::time::timeout(Duration::from_secs(1), resolver.flush.notified())
+            .await
+            .unwrap();
+        assert_eq!(ask(&resolver).await[3] & 15, 0);
+        assert_eq!(hits.load(Ordering::Relaxed), 1);
+        resolver.route_changed();
+        assert_eq!(ask(&resolver).await[3] & 15, 0);
+        assert_eq!(hits.load(Ordering::Relaxed), 2);
+        task.abort();
+    }
+
+    #[tokio::test]
     async fn split_ttl_applies_on_first_reply_and_invalidation_keeps_default_entries() {
         let sock = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
         let addr = sock.local_addr().unwrap();
@@ -1655,7 +1782,7 @@ mod tests {
         let manager = Manager::new(loaded.config.upstreams, &[], vec![addr]).unwrap();
         let mut cache = Cache::new(true, 4);
         cache.split_negative_ttl = loaded.config.service.split_negative_ttl;
-        let corp = named_a_query(1, &[b"host", b"corp"]);
+        let corp = named_a_query(1, &[b"Floor 3.2", b"corp"]);
         let lan = named_a_query(2, &[b"host", b"lan"]);
         let public = named_a_query(3, &[b"example"]);
         for (query, expected) in [(&corp, 5u32), (&corp, 5), (&lan, 5), (&public, 3600)] {

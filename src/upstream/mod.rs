@@ -118,6 +118,9 @@ pub struct Answer {
 
 enum ConfiguredOutcome {
     Answered(Vec<u8>),
+    // A SERVFAIL still rules out system fallback, even if some attempts
+    // timed out, ran out of budget, or returned transaction-specific data.
+    PartialServfail(Vec<u8>),
     AllFailed,
     BudgetExhausted,
 }
@@ -229,6 +232,10 @@ impl Manager {
                 bytes,
                 cacheable: true,
             }),
+            ConfiguredOutcome::PartialServfail(bytes) => Some(Answer {
+                bytes,
+                cacheable: false,
+            }),
             // Overload on configured upstreams must fail closed, never via plaintext DNS.
             ConfiguredOutcome::BudgetExhausted => None,
             ConfiguredOutcome::AllFailed => self
@@ -296,6 +303,13 @@ impl Manager {
         let mut hedged = Vec::new();
         let mut next = 0;
         let mut servfail = None;
+        let mut reusable_failures = 0;
+        let mut record_failure = |response: Vec<u8>| {
+            if crate::wire::servfail_policy(&response).is_some() {
+                reusable_failures += 1;
+            }
+            servfail = Some(response);
+        };
         // When to start the next upstream while earlier ones are pending.
         let mut hedge_at = None;
 
@@ -357,7 +371,7 @@ impl Manager {
                             if response[3] & 0x0f != 2 {
                                 return ConfiguredOutcome::Answered(response);
                             }
-                            servfail = Some(response);
+                            record_failure(response);
                         }
                         continue;
                     }
@@ -385,7 +399,7 @@ impl Manager {
                 continue;
             };
             if response[3] & 0x0f == 2 {
-                servfail = Some(response);
+                record_failure(response);
                 continue;
             }
             for (attempt, pioneer) in hedged {
@@ -397,7 +411,11 @@ impl Manager {
             return ConfiguredOutcome::Answered(response);
         }
         if let Some(response) = servfail {
-            ConfiguredOutcome::Answered(response)
+            if reusable_failures == self.entries.len() {
+                ConfiguredOutcome::Answered(response)
+            } else {
+                ConfiguredOutcome::PartialServfail(response)
+            }
         } else if next == self.entries.len() {
             ConfiguredOutcome::AllFailed
         } else {
@@ -1283,6 +1301,45 @@ mod tests {
             let response = manager.forward(&labeled_query(7), false).await.unwrap();
             assert_eq!(response[3] & 15, 2);
             assert!(!manager.fallback_active.load(Ordering::Relaxed));
+            assert!(fallback.try_recv_from(&mut [0; 512]).is_err());
+            responder.await.unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn partial_servfail_cannot_be_cached_or_trigger_system_fallback() {
+        for silent in [false, true] {
+            let first = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+            let last = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+            let fallback = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+            let manager = Manager::new(
+                vec![
+                    test_upstream("first", first.local_addr().unwrap(), 100),
+                    test_upstream("last", last.local_addr().unwrap(), 500),
+                ],
+                &[],
+                vec![fallback.local_addr().unwrap()],
+            )
+            .unwrap();
+            let responder = tokio::spawn(async move {
+                let mut buf = [0; 512];
+                let (n, peer) = first.recv_from(&mut buf).await.unwrap();
+                if !silent {
+                    let mut reply = crate::wire::servfail_response(&buf[..n]);
+                    reply[2] |= 2; // A truncated error is not reusable.
+                    first.send_to(&reply, peer).await.unwrap();
+                }
+                let (n, peer) = last.recv_from(&mut buf).await.unwrap();
+                last.send_to(&crate::wire::servfail_response(&buf[..n]), peer)
+                    .await
+                    .unwrap();
+            });
+            let answer = manager
+                .forward_answer(&labeled_query(7), false)
+                .await
+                .unwrap();
+            assert_eq!(answer.bytes[3] & 15, 2);
+            assert!(!answer.cacheable);
             assert!(fallback.try_recv_from(&mut [0; 512]).is_err());
             responder.await.unwrap();
         }
