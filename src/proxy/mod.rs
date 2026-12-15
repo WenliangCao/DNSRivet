@@ -284,9 +284,9 @@ impl Resolver {
         }
     }
 
-    fn invalidate_split(&self) {
+    fn route_changed(&self) {
+        self.cache.invalidate(&self.rules);
         if !self.rules.is_empty() {
-            self.cache.invalidate(&self.rules);
             self.flush.notify_one();
         }
     }
@@ -620,6 +620,7 @@ impl Miss {
         }
         if answer.cacheable
             && let Some(meta) = &self.meta
+            && (answer.bytes[3] & 15 != 2 || self.generation == cache.generation())
         {
             cache.insert(meta, &answer.bytes);
         }
@@ -1225,6 +1226,53 @@ mod tests {
         }
         serving.await.unwrap().unwrap();
         responder.abort();
+    }
+
+    #[tokio::test]
+    async fn final_servfail_is_reused_only_until_route_change_and_never_skips_failover() {
+        use std::sync::atomic::AtomicUsize;
+        let server = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let addr = server.local_addr().unwrap();
+        let config = crate::config::load_text(&format!(
+            "[upstream.0]\nendpoint='{addr}'\n[upstream.1]\nendpoint='{addr}'"
+        ))
+        .unwrap()
+        .config;
+        let manager = Manager::new(config.upstreams, &[], vec![]).unwrap();
+        let r = test_resolver(
+            Arc::new(manager),
+            Cache::new(true, 4),
+            Arc::new(Semaphore::new(1)),
+        );
+        let hits = Arc::new(AtomicUsize::new(0));
+        let count = hits.clone();
+        let task = tokio::spawn(async move {
+            let mut buf = [0; 512];
+            while let Ok((n, peer)) = server.recv_from(&mut buf).await {
+                let attempt = count.fetch_add(1, Ordering::Relaxed) + 1;
+                let mut reply = wire::servfail_response(&buf[..n]);
+                if attempt == 4 {
+                    reply[3] = 0x80;
+                    reply[7] = 1;
+                    reply.extend_from_slice(&[
+                        0xc0, 12, 0, 1, 0, 1, 0, 0, 0, 60, 0, 4, 192, 0, 2, 1,
+                    ]);
+                }
+                server.send_to(&reply, peer).await.unwrap();
+            }
+        });
+        for (id, expected, attempts) in [(1, 2, 2), (2, 2, 2), (3, 0, 4), (4, 0, 4)] {
+            if id == 3 {
+                r.route_changed();
+            }
+            let q = named_a_query(id, &[if id == 2 { b"EXAMPLE" } else { b"example" }]);
+            let answer = resolve_query(&r.manager, &r.cache, &[], &q, false).await;
+            assert_eq!(&answer[..2], &q[..2]);
+            assert_eq!(&answer[12..q.len()], &q[12..]);
+            assert_eq!(answer[3] & 15, expected);
+            assert_eq!(hits.load(Ordering::Relaxed), attempts);
+        }
+        task.abort();
     }
 
     #[tokio::test]

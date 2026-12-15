@@ -191,11 +191,33 @@ pub fn cache_ttl(message: &[u8], query_type: u16) -> Option<u32> {
     cache_policy(message, query_type).map(|policy| policy.ttl)
 }
 
-/// Determine how long a successful response is safe to cache.
+/// Reuse only a complete SERVFAIL with a question and at most an empty OPT.
+/// Never replay diagnostic options, signed messages or partial answers.
+pub fn servfail_policy(message: &[u8]) -> Option<CachePolicy> {
+    if message.len() < HEADER_LEN
+        || message[2] & 0xfa != 0x80 // QR, standard QUERY, no TC
+        || message[3] & 0x0f != 2
+        || message[4..10] != [0, 1, 0, 0, 0, 0]
+    {
+        return None;
+    }
+    let offset = questions_end(message)?;
+    let edns = parse_edns(message, offset)?;
+    edns.cacheable.then_some(CachePolicy {
+        ttl: 1, // RFC 9520 §3.2 minimum, independent of negative SOA TTLs.
+        negative_soa_ttls: Vec::new(),
+        opt_offset: edns.present.then_some(offset),
+    })
+}
+
+/// Determine how long a final configured-upstream response is safe to cache.
 ///
 /// The whole packet expires with its first ordinary record. Negative answers
 /// also obey RFC 2308, including SOA.MINIMUM, and the local ten-minute limit.
 pub fn cache_policy(message: &[u8], query_type: u16) -> Option<CachePolicy> {
+    if message.get(3)? & 0x0f == 2 {
+        return servfail_policy(message);
+    }
     let records = response_ttls(message, query_type)?;
     let limit = records
         .negative
@@ -1355,6 +1377,34 @@ mod tests {
                 assert_eq!(cache_ttl(&resp, 1), expected);
             }
         }
+    }
+
+    #[test]
+    fn servfail_requires_a_complete_question_and_no_transaction_data() {
+        let mut reply = servfail_response(&question(1, false));
+        assert_eq!(cache_ttl(&reply, 1), Some(1));
+        for end in 0..reply.len() {
+            assert_eq!(cache_ttl(&reply[..end], 1), None);
+        }
+        for (index, value) in [(2, 0x83), (2, 0x01), (5, 0), (7, 1), (9, 1), (11, 1)] {
+            let mut invalid = reply.clone();
+            invalid[index] = value;
+            assert_eq!(cache_ttl(&invalid, 1), None);
+        }
+        reply[11] = 1;
+        let mut opt = minimal_opt(0x8000);
+        let end = reply.len();
+        reply.extend_from_slice(&opt);
+        assert_eq!(cache_ttl(&reply, 1), Some(1));
+        for index in [5, 6] {
+            reply[end + index] = 1;
+            assert_eq!(cache_ttl(&reply, 1), None);
+            reply[end + index] = 0;
+        }
+        opt[10] = 6;
+        reply[end..].copy_from_slice(&opt);
+        reply.extend_from_slice(&[0, 15, 0, 2, 0, 0]);
+        assert_eq!(cache_ttl(&reply, 1), None);
     }
 
     #[test]

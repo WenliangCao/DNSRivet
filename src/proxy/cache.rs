@@ -36,14 +36,16 @@ impl Cache {
         self.generation.load(Ordering::Relaxed)
     }
 
-    /// The single reactor publishes route changes between queries. In-flight
-    /// misses compare generations before caching their replies.
+    /// On a detected network change retire even default-route failures. Leave
+    /// unrelated positive and RFC 2308 answers in place.
     pub fn invalidate(&self, rules: &[impl AsRef<str>]) {
-        if rules.is_empty() {
-            return;
-        }
         self.generation.fetch_add(1, Ordering::Relaxed);
-        self.evict(rules);
+        if let Some(entries) = &self.entries {
+            entries.lock().unwrap().retain(|_, entry| {
+                entry.response[3] & 15 != 2
+                    && wire::match_domain_suffix(&entry.response, rules).is_none()
+            });
+        }
     }
 
     /// Scoped requests track their effective route separately. Evict affected
@@ -144,7 +146,13 @@ impl Cache {
         for offset in policy.negative_soa_ttls {
             stored[offset..offset + 4].copy_from_slice(&ttl.to_be_bytes());
         }
-        entries.lock().unwrap().put(
+        let mut entries = entries.lock().unwrap();
+        // A concurrent miss may already have succeeded. A late failure must
+        // neither replace that result nor refresh another failure's deadline.
+        if stored[3] & 15 == 2 && entries.contains(&meta.key) {
+            return;
+        }
+        entries.put(
             meta.key.clone(),
             Entry {
                 response: stored,
@@ -191,6 +199,40 @@ mod tests {
         message.extend_from_slice(&udp_size.to_be_bytes());
         message.extend_from_slice(&[0; 6]);
         message
+    }
+
+    #[test]
+    fn servfail_expires_at_one_second_and_cannot_replace_a_better_answer() {
+        let cache = Cache::new(true, 2);
+        let q = query(1);
+        let meta = wire::parse_query_meta(&q).unwrap();
+        let failure = wire::servfail_response(&q);
+        cache.insert(&meta, &failure);
+        let start = cache
+            .entries
+            .as_ref()
+            .unwrap()
+            .lock()
+            .unwrap()
+            .peek(&meta.key)
+            .unwrap()
+            .aged_at;
+        let mut output = Vec::new();
+        assert!(cache.get_into_at(&meta, [0, 2], &mut output, || start
+            + Duration::from_millis(999)));
+        assert_eq!(output, wire::servfail_response(&query(2)));
+        cache.insert(&meta, &failure);
+        assert!(!cache.get_into_at(&meta, [0, 3], &mut output, || start
+            + Duration::from_secs(1)));
+
+        cache.insert(&meta, &failure);
+        let success = response(1, 60);
+        cache.insert(&meta, &success);
+        cache.insert(&meta, &failure);
+        assert_eq!(cache.get(&meta, [0, 1]).unwrap(), success);
+        let disabled = Cache::new(false, 2);
+        disabled.insert(&meta, &failure);
+        assert!(disabled.get(&meta, [0, 1]).is_none());
     }
 
     #[test]

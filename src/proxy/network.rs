@@ -202,7 +202,7 @@ pub(super) async fn refresh_loop(
         let moved = discovery.observe(route);
         if moved {
             resolver.manager.set_system_fallback(Vec::new());
-            resolver.invalidate_split();
+            resolver.route_changed();
             log::info!("route changed; previous system DNS retired");
         }
         let current_links = tunnel_links();
