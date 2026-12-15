@@ -62,6 +62,17 @@ the expected path. A DNS snapshot alone cannot establish reachability or
 detect a cached answer. Save the macOS build, binary digest, command results,
 snapshots and observed outage intervals for each run.
 
+Repeat the cycle with the disabled service set first to automatic DNS and
+then to two ordered manual addresses. On macOS, `networksetup -getdnsservers`
+can print a disabled-service notice before either result. In both runs
+`status` must verify takeover and `stop` must leave the disabled service
+unchanged and remove the backup and marker.
+
+Measure a restart immediately after start and another after the job has
+passed the minimum runtime reported by `launchctl print`. Record the longest
+native lookup as well as failed lookups. A successful answer can arrive
+several seconds after the query.
+
 ## Repeat from a clean baseline for each case
 
 Start each case with a fresh version 3 backup. For a deliberate rename,
@@ -85,7 +96,7 @@ IDs changed.
 | Delete and recreate a secondary service with the same name and different DNS | Stop once before watchdog adoption and repeat after adoption. The replacement keeps or recovers its own DNS in both runs. Check that every remaining original ID recovers its own list. |
 | Rename a service and reuse its name for a new service | Wait for the watchdog to take over both, restart, then stop. The original ID under its new name and the new ID under the old name each regain their own DNS. |
 | Add an enabled service already using the listener | The watchdog cannot infer its original DNS. Stop fails with the backup retained. Restore the new service's known settings, retry stop and verify the other services. |
-| Change network location, then stop | Stop refuses to restore into the other location. Switch back and retry, then compare with the original snapshot. |
+| Change network location, then stop | Snapshot the other location before and after the rejected stop. Its DNS and the original backup must remain unchanged. Switch back, retry and compare with the original snapshot. Repeat the location switches with DNSRivet stopped to measure disruptions from the switches alone. |
 | Interrupt the CLI during restoration with the backup still present | The next stop completes recovery. Verify the snapshot and that launchd is no longer serving DNSRivet. |
 | Sleep, wake, change networks, connect or disconnect a VPN, reboot, or upgrade macOS | Measure the first correct native answer and confirm the expected resolver for public and private names. Return to the original network before the final comparison. Record intentional service, DHCP and route changes separately. |
 
@@ -94,3 +105,21 @@ location unchanged. Upgrade and restart. Verify that the original backup
 version and service settings survive, then stop and compare with the original
 snapshot. Start with the new binary, check that the backup now has version 3
 and matching IDs, and verify a second stop before testing a downgrade.
+
+## VPN discovery and explicit rules
+
+Use distinct answers and query logs for the default resolver, a controlled
+tunnel resolver and an explicit split rule below the tunnel suffix. Enable
+`vpn_split_dns` and confirm the suffix and tunnel index in `scutil --dns`.
+Use test names safe to send to any of the three resolvers.
+
+1. Query the listener directly over UDP and TCP as well as through the native
+   resolver. macOS can send native queries straight to a supplemental resolver.
+   Repeat a name with a positive TTL through the listener and check that each
+   request reaches the tunnel peer.
+2. Withdraw the suffix and disconnect the tunnel. Confirm that fresh names
+   under the withdrawn suffix resume default routing. Reconnect and measure
+   the time to the first tunnel answer, including the path of earlier queries.
+3. Throughout both transitions, send fresh names under the explicit rule
+   directly to the listener. Verify that only the configured upstream receives
+   them. Remove the test tunnel, stop DNSRivet and verify the original snapshot.
