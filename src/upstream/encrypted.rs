@@ -948,6 +948,7 @@ mod tests {
                 std::mem::size_of_val(&manager.entries[0].run(&request, false, None)),
             ),
         ] {
+            eprintln!("{name} future: {size} bytes");
             assert!(size < 3072, "{name} future grew to {size} bytes");
         }
     }
@@ -1136,6 +1137,41 @@ mod tests {
             super::super::MAX_ATTEMPTS
         );
         background.abort();
+    }
+
+    #[tokio::test]
+    #[ignore = "manual encrypted failover benchmark"]
+    async fn benchmark_encrypted_failover() {
+        use std::hint::black_box;
+        for padding in [0, 1024] {
+            let (mut manager, first) = test_manager(TestTransport {
+                wrong_question: true,
+                ..TestTransport::default()
+            })
+            .await;
+            let (mut backup, second) = test_manager(TestTransport::default()).await;
+            manager.entries.append(&mut backup.entries);
+            tokio::spawn(async move {
+                let query = encrypted_test_query(padding).to_vec().unwrap();
+                let mut times = [0.; 7];
+                for time in &mut times {
+                    let start = Instant::now();
+                    for _ in 0..5_000 {
+                        black_box(manager.forward(black_box(&query), false).await.unwrap());
+                    }
+                    *time = start.elapsed().as_nanos() as f64 / 5000.;
+                }
+                times.sort_by(f64::total_cmp);
+                println!(
+                    "encrypted failover padding={padding} median={:.1} ns",
+                    times[3]
+                );
+            })
+            .await
+            .unwrap();
+            first.await.unwrap();
+            second.await.unwrap();
+        }
     }
 
     /// Measures local parsing/dispatch/transport work, not network or TLS latency.
