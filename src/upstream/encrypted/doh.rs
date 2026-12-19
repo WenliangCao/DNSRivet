@@ -231,6 +231,57 @@ fn age_seconds(headers: &HeaderMap) -> u64 {
 mod tests {
     use super::*;
 
+    struct OneFrame(Option<Bytes>);
+
+    impl Stream for OneFrame {
+        type Item = Result<Bytes, NetError>;
+
+        fn poll_next(mut self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+            Poll::Ready(self.0.take().map(Ok))
+        }
+    }
+
+    #[tokio::test]
+    #[ignore = "manual local DoH body and DNS decoding benchmark"]
+    async fn benchmark_doh_body() {
+        use std::hint::black_box;
+        use std::time::Instant;
+
+        for size in [0u16, 4096, 48000] {
+            let mut dns = crate::probe::QUERY.to_vec();
+            dns[2] |= 0x80;
+            if size > 0 {
+                dns[11] = 1;
+                dns.extend_from_slice(&wire::minimal_opt(0)[..9]);
+                dns.extend_from_slice(&(size + 4).to_be_bytes());
+                dns.extend_from_slice(&12u16.to_be_bytes());
+                dns.extend_from_slice(&size.to_be_bytes());
+                dns.resize(dns.len() + usize::from(size), 0);
+            }
+            let frame = Bytes::from(dns);
+            let iterations = if size > 4096 { 400 } else { 10000 };
+            let mut times = [0.; 7];
+            for time in &mut times {
+                let start = Instant::now();
+                for _ in 0..iterations {
+                    let (parts, _) = http::Response::new(()).into_parts();
+                    let stream = OneFrame(Some(black_box(frame.clone())));
+                    let answer = response(parts, stream).await.unwrap();
+                    black_box(answer.into_buffer());
+                }
+                *time = start.elapsed().as_nanos() as f64 / f64::from(iterations);
+            }
+            times.sort_by(f64::total_cmp);
+            println!(
+                "DoH body bytes={} median={:.1} ns min={:.1} max={:.1}",
+                frame.len(),
+                times[3],
+                times[0],
+                times[6]
+            );
+        }
+    }
+
     #[test]
     fn age_uses_the_first_value_and_never_wraps() {
         let mut headers = HeaderMap::new();
