@@ -12,7 +12,8 @@ use crate::wire;
 use cache::Cache;
 use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+#[cfg(test)]
+use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream, UdpSocket};
@@ -393,82 +394,126 @@ fn warning_due(last: &mut Option<Instant>) -> bool {
     true
 }
 
-/// RFC 7766: length-prefixed messages, several per connection.
-async fn tcp_conn(stream: TcpStream, resolver: Arc<Resolver>) -> std::io::Result<()> {
-    let (mut reader, writer) = stream.into_split();
-    let writer = Arc::new(tokio::sync::Mutex::new(Some(writer)));
-    let writer_failed = Arc::new(AtomicBool::new(false));
-    let conn_inflight = Arc::new(Semaphore::new(MAX_TCP_INFLIGHT_PER_CONN));
-    let mut pending = tokio::task::JoinSet::new();
+/// Read exactly one frame and acquire its budget. This future must survive
+/// every intervening write, including between the two length octets.
+async fn read_query(
+    reader: &mut (impl tokio::io::AsyncRead + Unpin),
+    query: &mut Vec<u8>,
+    inflight: &Arc<Semaphore>,
+) -> std::io::Result<Option<tokio::sync::OwnedSemaphorePermit>> {
     loop {
-        while let Some(result) = pending.try_join_next() {
-            result.map_err(std::io::Error::other)??;
-        }
-        if writer_failed.load(Ordering::Acquire) {
-            break;
-        }
         let Ok(Ok(size)) = tokio::time::timeout(TCP_IDLE_TIMEOUT, reader.read_u16()).await else {
-            break;
+            return Ok(None); // Half-close or idle. Drain outstanding replies.
         };
         let n = usize::from(size);
         if !(12..=MAX_QUERY_SIZE).contains(&n) {
-            return Ok(());
+            return Err(std::io::ErrorKind::InvalidData.into());
         }
-        let mut query = vec![0; n];
-        match tokio::time::timeout(TCP_IDLE_TIMEOUT, reader.read_exact(&mut query)).await {
-            Err(_) | Ok(Err(_)) => return Ok(()),
-            Ok(Ok(_)) => {}
+        query.resize(n, 0);
+        tokio::time::timeout(TCP_IDLE_TIMEOUT, reader.read_exact(query)).await??;
+        if query[2] & 0x80 == 0 {
+            return Ok(
+                tokio::time::timeout(TCP_IDLE_TIMEOUT, inflight.clone().acquire_owned())
+                    .await
+                    .ok()
+                    .and_then(Result::ok),
+            );
         }
-        if query[2] & 0x80 != 0 {
-            continue;
-        }
-        let Ok(permits) = tokio::time::timeout(TCP_IDLE_TIMEOUT, async {
-            (
-                conn_inflight.clone().acquire_owned().await.unwrap(),
-                resolver.inflight.clone().acquire_owned().await.unwrap(),
-            )
-        })
-        .await
-        else {
-            break;
-        };
-        if writer_failed.load(Ordering::Acquire) {
-            break;
-        }
-        let resolver = resolver.clone();
-        let writer = writer.clone();
-        let writer_failed = writer_failed.clone();
-        pending.spawn(async move {
-            let _permits = permits;
-            let Resolver {
-                manager,
-                cache,
-                rules,
-                ..
-            } = &*resolver;
-            let response = resolve_query(manager, cache, rules, &query, true).await;
-            let frame = tcp_frame(&query, response);
-            // Answers may finish out of order; serialize only the complete frame writes.
-            let mut guard = writer.lock().await;
-            let Some(mut stream_writer) = guard.take() else {
-                return Err(std::io::Error::from(std::io::ErrorKind::BrokenPipe));
-            };
-            let result = tokio::time::timeout(TCP_IDLE_TIMEOUT, stream_writer.write_all(&frame))
-                .await
-                .unwrap_or_else(|_| Err(std::io::Error::from(std::io::ErrorKind::TimedOut)));
-            if result.is_ok() {
-                *guard = Some(stream_writer);
-            } else {
-                writer_failed.store(true, Ordering::Release);
-            }
-            result
-        });
     }
-    // A client can finish sending while still waiting for outstanding answers.
-    while let Some(result) = pending.join_next().await {
-        result.map_err(std::io::Error::other)??;
+}
+
+/// RFC 7766. Only this task can write. Never resume a connection after a
+/// partial write fails. Each queued answer owns its permit until written.
+async fn tcp_conn(mut stream: TcpStream, resolver: Arc<Resolver>) -> std::io::Result<()> {
+    let (reader, mut writer) = stream.split();
+    let mut reader = tokio::io::BufReader::with_capacity(MAX_QUERY_SIZE + 2, reader);
+    let mut pending = tokio::task::JoinSet::<(Vec<u8>, tokio::sync::OwnedSemaphorePermit)>::new();
+    let mut query = Vec::new();
+    let mut response = Vec::new();
+    let mut frame = Vec::new();
+    let lookup_tcp = |query: &[u8], response: &mut Vec<u8>| {
+        lookup(
+            &resolver.manager,
+            &resolver.cache,
+            &resolver.rules,
+            query,
+            true,
+            response,
+        )
+    };
+    let mut reading = true;
+    while reading || !pending.is_empty() {
+        // read_exact and read_u16 aren't cancellation safe. Keep the *same*
+        // read/permit future pinned while completed requests release slots.
+        let next = {
+            let read = read_query(&mut reader, &mut query, &resolver.inflight);
+            tokio::pin!(read);
+            loop {
+                if pending.is_empty() {
+                    break if reading { read.await? } else { None };
+                }
+                tokio::select! {
+                    biased;
+                    Some(result) = pending.join_next() => {
+                        let (reply, _permit) = result.map_err(std::io::Error::other)?;
+                        tokio::time::timeout(TCP_IDLE_TIMEOUT, writer.write_all(&reply)).await??;
+                    }
+                    next = &mut read, if reading && pending.len() < MAX_TCP_INFLIGHT_PER_CONN => break next?,
+                }
+            }
+        };
+        let Some(mut permit) = next else {
+            reading = false;
+            continue;
+        };
+        if let Some(miss) = lookup_tcp(&query, &mut response) {
+            let resolver = resolver.clone();
+            let query = std::mem::take(&mut query);
+            pending.spawn(async move {
+                let reply = miss
+                    .forward(&resolver.manager, &resolver.cache, &query, true)
+                    .await;
+                (tcp_frame(&query, reply), permit)
+            });
+        } else {
+            frame.clear();
+            append_frame(&mut frame, &response);
+            // Each spawned miss owns one slot, as does every inline frame.
+            // Batch complete, already-buffered hits only. Never delay a write
+            // for another byte, a permit, or an upstream response.
+            while pending.len() + permit.num_permits() < MAX_TCP_INFLIGHT_PER_CONN
+                && frame.len() < 2 * MAX_QUERY_SIZE
+                && let Some(next) = buffered_query(reader.buffer())
+                && let Ok(extra) = resolver.inflight.clone().try_acquire_owned()
+            {
+                if lookup_tcp(next, &mut response).is_some() {
+                    break;
+                }
+                permit.merge(extra);
+                append_frame(&mut frame, &response);
+                let n = 2 + next.len();
+                tokio::io::AsyncBufReadExt::consume(&mut reader, n);
+            }
+            tokio::time::timeout(TCP_IDLE_TIMEOUT, writer.write_all(&frame)).await??;
+        }
     }
     Ok(())
+}
+
+fn buffered_query(input: &[u8]) -> Option<&[u8]> {
+    let (len, rest) = input.split_first_chunk::<2>()?;
+    let size = usize::from(u16::from_be_bytes(*len));
+    let payload = rest.get(..size)?;
+    ((12..=MAX_QUERY_SIZE).contains(&size) && payload[2] & 0x80 == 0).then_some(payload)
+}
+
+fn append_frame(frame: &mut Vec<u8>, response: &[u8]) {
+    frame.extend_from_slice(
+        &u16::try_from(response.len())
+            .expect("bounded DNS reply")
+            .to_be_bytes(),
+    );
+    frame.extend_from_slice(response);
 }
 
 fn tcp_frame(query: &[u8], mut response: Vec<u8>) -> Vec<u8> {
@@ -476,8 +521,7 @@ fn tcp_frame(query: &[u8], mut response: Vec<u8>) -> Vec<u8> {
         response = wire::servfail_response(query);
     }
     let mut framed = Vec::with_capacity(response.len() + 2);
-    framed.extend_from_slice(&(response.len() as u16).to_be_bytes());
-    framed.extend_from_slice(&response);
+    append_frame(&mut framed, &response);
     framed
 }
 
@@ -585,6 +629,7 @@ pub(crate) async fn resolve_twice(manager: &Manager, query: &[u8]) -> [Vec<u8>; 
     [first, second]
 }
 
+#[cfg(test)]
 async fn resolve_query(
     manager: &Manager,
     cache: &Cache,
@@ -931,6 +976,83 @@ mod tests {
         assert!(lookup(&manager, &cache, &[], &query, false, &mut response).is_none());
         assert_eq!(response[13], b'a');
     }
+    #[test]
+    fn verify_buffered_query_boundaries() {
+        // Every length field, both QR values, exact, short and surplus input.
+        let mut data = vec![0; 2 + u16::MAX as usize + 1];
+        assert!(buffered_query(&[]).is_none());
+        assert!(buffered_query(&[0]).is_none());
+        let mut accepted = 0;
+        for len in 0..=u16::MAX {
+            data[..2].copy_from_slice(&len.to_be_bytes());
+            let n = usize::from(len);
+            for qr in [0, 0x80] {
+                data[4] = qr;
+                for available in [n + 1, n + 2, n + 3] {
+                    let query = buffered_query(&data[..available]);
+                    let ok = qr == 0 && (12..=MAX_QUERY_SIZE).contains(&n) && available >= n + 2;
+                    assert_eq!(query.is_some(), ok, "len={n} qr={qr} bytes={available}");
+                    if let Some(payload) = query {
+                        assert_eq!(payload, &data[2..2 + n]);
+                        accepted += 1;
+                    }
+                }
+            }
+        }
+        assert_eq!(accepted, 2 * (MAX_QUERY_SIZE - 11));
+    }
+
+    #[tokio::test]
+    async fn verify_interleaved_tcp_reads() {
+        let upstream = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let config = crate::config::load_text(&format!(
+            "[upstream.0]\nendpoint = '{}'\ntimeout = 500\n",
+            upstream.local_addr().unwrap()
+        ))
+        .unwrap()
+        .config;
+        let manager = Arc::new(Manager::new(config.upstreams, &[], vec![]).unwrap());
+        let inflight = Arc::new(Semaphore::new(1));
+        let resolver = test_resolver(manager, Cache::new(false, 1), inflight.clone());
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let query = named_a_query(1, &[b"next"]);
+        let frame = tcp_frame(&query, query.clone());
+        // The first reply must make progress with any prefix of the second
+        // frame pending, including while the second waits for the only slot.
+        tokio::time::timeout(Duration::from_secs(5), async {
+            for prefix in 0..=frame.len() {
+                let mut client = TcpStream::connect(listener.local_addr().unwrap())
+                    .await
+                    .unwrap();
+                let (stream, _) = listener.accept().await.unwrap();
+                let server = tokio::spawn(tcp_conn(stream, resolver.clone()));
+                let mut first = frame.clone();
+                first[3] = 0;
+                first.extend_from_slice(&frame[..prefix]);
+                client.write_all(&first).await.unwrap();
+                for id in 0..=1 {
+                    if id == 1 {
+                        client.write_all(&frame[prefix..]).await.unwrap();
+                        client.shutdown().await.unwrap();
+                    }
+                    let mut buf = [0u8; 64];
+                    let (n, peer) = upstream.recv_from(&mut buf).await.unwrap();
+                    buf[2] |= 0x80;
+                    upstream.send_to(&buf[..n], peer).await.unwrap();
+                    let len = client.read_u16().await.unwrap();
+                    assert_eq!(usize::from(len), query.len());
+                    client.read_exact(&mut buf[..n]).await.unwrap();
+                    assert_eq!(&buf[..2], &[0, id]);
+                    assert_eq!(&buf[3..n], &query[3..]);
+                }
+                server.await.unwrap().unwrap();
+                assert_eq!(inflight.available_permits(), 1);
+            }
+        })
+        .await
+        .unwrap();
+    }
+
     #[tokio::test]
     async fn tcp_pipelining_returns_fast_answers_without_waiting_for_slow_queries() {
         tokio::time::timeout(Duration::from_secs(2), async {
