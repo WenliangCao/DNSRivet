@@ -293,7 +293,7 @@ impl Resolver {
     }
 
     fn route_changed(&self) {
-        self.cache.invalidate(&self.rules);
+        self.cache.invalidate();
         if !self.rules.is_empty() {
             self.flush.notify_one();
         }
@@ -727,7 +727,7 @@ impl Miss {
             && let Some(meta) = &self.meta
             && (answer.bytes[3] & 15 != 2 || self.generation == cache.generation())
         {
-            cache.insert(meta, &answer.bytes);
+            cache.store(meta, &answer.bytes, self.target != Destination::Default);
         }
         if client_tcp {
             answer.bytes
@@ -1621,7 +1621,7 @@ mod tests {
                     );
                     if changed {
                         if manual {
-                            cache.invalidate(&rules);
+                            cache.invalidate();
                         } else {
                             manager
                                 .scoped
@@ -2049,10 +2049,10 @@ mod tests {
             );
         }
         assert_eq!(hits.load(Ordering::Relaxed), 3);
-        cache.invalidate(&rules);
+        cache.invalidate();
         assert!(lookup(&manager, &cache, &rules, &public, false, &mut Vec::new()).is_none());
         let stale = lookup(&manager, &cache, &rules, &corp, false, &mut Vec::new()).unwrap();
-        cache.invalidate(&rules);
+        cache.invalidate();
         assert_eq!(
             stale.forward(&manager, &cache, &corp, false).await[3] & 15,
             2

@@ -13,6 +13,14 @@ struct Entry {
     /// TTLs in response and ttl are relative to this whole-second boundary.
     aged_at: Duration,
     ttl: u32,
+    route_dependent: bool,
+}
+
+struct Entries {
+    lru: LruCache<Box<[u8]>, Entry>,
+    // Conservative after replacement, expiry or scoped eviction. False
+    // means no entry depends on the route, so a scan would do nothing.
+    may_depend_on_route: bool,
 }
 
 // A leader never publishes wire data to waiters. Dropping its guard closes
@@ -35,14 +43,17 @@ pub struct Cache {
     pending: Pending,
     pub split_negative_ttl: Option<u32>,
     generation: AtomicU64,
-    entries: Option<Mutex<LruCache<Box<[u8]>, Entry>>>,
+    entries: Option<Mutex<Entries>>,
 }
 
 impl Cache {
     pub fn new(enabled: bool, capacity: usize) -> Self {
         let entries = enabled.then(|| {
             let capacity = NonZeroUsize::new(capacity.max(1)).expect("capacity is at least one");
-            Mutex::new(LruCache::new(capacity))
+            Mutex::new(Entries {
+                lru: LruCache::new(capacity),
+                may_depend_on_route: false,
+            })
         });
         Self {
             pending: Pending::default(),
@@ -76,13 +87,13 @@ impl Cache {
 
     /// On a detected network change retire even default-route failures. Leave
     /// unrelated positive and RFC 2308 answers in place.
-    pub fn invalidate(&self, rules: &[impl AsRef<str>]) {
+    pub fn invalidate(&self) {
         self.generation.fetch_add(1, Ordering::Relaxed);
         if let Some(entries) = &self.entries {
-            entries.lock().unwrap().retain(|_, entry| {
-                entry.response[3] & 15 != 2
-                    && wire::match_domain_suffix(&entry.response, rules).is_none()
-            });
+            let mut entries = entries.lock().unwrap();
+            if std::mem::take(&mut entries.may_depend_on_route) {
+                entries.lru.retain(|_, entry| !entry.route_dependent);
+            }
         }
     }
 
@@ -96,6 +107,7 @@ impl Cache {
             entries
                 .lock()
                 .unwrap()
+                .lru
                 .retain(|_, entry| wire::match_domain_suffix(&entry.response, rules).is_none());
         }
     }
@@ -121,19 +133,19 @@ impl Cache {
             return false;
         };
         let mut entries = entries.lock().unwrap();
-        let Some(entry) = entries.get_mut(meta.key()) else {
+        let Some(entry) = entries.lru.get_mut(meta.key()) else {
             return false;
         };
         let elapsed = now().saturating_sub(entry.aged_at).as_secs();
         if elapsed >= u64::from(entry.ttl) {
-            entries.pop(meta.key());
+            entries.lru.pop(meta.key());
             return false;
         }
         // Age the canonical entry once per whole second, not every client copy.
         // Preserve the fractional second; resetting to now would extend TTLs.
         if elapsed > 0 {
             if !wire::adjust_ttls(&mut entry.response, elapsed) {
-                entries.pop(meta.key());
+                entries.lru.pop(meta.key());
                 return false;
             }
             entry.ttl -= elapsed as u32; // elapsed < ttl above
@@ -153,7 +165,12 @@ impl Cache {
             .then_some(response)
     }
 
+    #[cfg(test)]
     pub fn insert(&self, meta: &QueryMeta, response: &[u8]) {
+        self.store(meta, response, false);
+    }
+
+    pub fn store(&self, meta: &QueryMeta, response: &[u8], split: bool) {
         if response.len() > 4096
             || !response
                 .get(12..12 + meta.qname().len())
@@ -187,12 +204,18 @@ impl Cache {
         let mut entries = entries.lock().unwrap();
         // A concurrent miss may already have succeeded. A late failure must
         // neither replace that result nor refresh another failure's deadline.
-        if stored[3] & 15 == 2 && entries.contains(meta.key()) {
+        let failure = stored[3] & 15 == 2;
+        if failure && entries.lru.contains(meta.key()) {
             return;
         }
-        entries.put(
+        // Manual rules are immutable for the lifetime of a resolver. A
+        // configured split answer or a cached failure dies with this route.
+        let route_dependent = split || failure;
+        entries.may_depend_on_route |= route_dependent;
+        entries.lru.put(
             meta.key().into(),
             Entry {
+                route_dependent,
                 response: stored,
                 aged_at: ttl_now(),
                 ttl,
@@ -252,6 +275,7 @@ mod tests {
             .unwrap()
             .lock()
             .unwrap()
+            .lru
             .peek(meta.key())
             .unwrap()
             .aged_at;
@@ -408,6 +432,115 @@ mod tests {
     }
 
     #[test]
+    fn verify_route_cache() {
+        // Induction over all ordered LRU states (capacity 2, domains a/b/c,
+        // success or SERVFAIL). Only c is a configured split. The oracle
+        // filters a plain vector, without consulting any invalidation hints.
+        let rows = (*b"abc").map(|name| {
+            let mut q = query(1);
+            q[13] = name;
+            let mut answer = response(1, 60);
+            answer[13] = name;
+            (
+                wire::parse_query_meta(&q).unwrap(),
+                [answer, wire::servfail_response(&q)],
+            )
+        });
+        let mut states = vec![vec![]];
+        for key in 0..3 {
+            for failure in [false, true] {
+                let row = (key, failure);
+                states.push(vec![row]);
+                for other in (0..3).filter(|&other| other != key) {
+                    for second in [false, true] {
+                        states.push(vec![row, (other, second)]);
+                    }
+                }
+            }
+        }
+        let mut transitions = 0;
+        for state in &states {
+            for dirty in [false, true] {
+                if !dirty && state.iter().any(|&(key, fail)| key == 2 || fail) {
+                    continue;
+                }
+                for action in 0..16 {
+                    let cache = Cache::new(true, 2);
+                    let entries = cache.entries.as_ref().unwrap();
+                    let store = |index: usize, fail: bool| {
+                        let (meta, answers) = &rows[index];
+                        cache.store(meta, &answers[usize::from(fail)], index == 2);
+                    };
+                    if dirty {
+                        store(2, false);
+                        cache.evict(&["c"]);
+                    }
+                    for &(idx, fail) in state.iter().rev() {
+                        store(idx, fail);
+                    }
+                    assert_eq!(entries.lock().unwrap().may_depend_on_route, dirty);
+                    let mut expected = state.clone();
+                    let idx = action % 3;
+                    let remove = |v: &mut Vec<(usize, bool)>| v.retain(|&(k, _)| k != idx);
+                    match action {
+                        0..=5 => {
+                            let fail = action >= 3;
+                            store(idx, fail);
+                            if !fail || !expected.iter().any(|&(k, _)| k == idx) {
+                                remove(&mut expected);
+                                expected.insert(0, (idx, fail));
+                                expected.truncate(2);
+                            }
+                        }
+                        6..=11 => {
+                            let expire = action >= 9;
+                            let mut answer = Vec::new();
+                            let hit = cache.get_into_at(&rows[idx].0, [0, 1], &mut answer, || {
+                                if expire {
+                                    Duration::MAX
+                                } else {
+                                    Duration::ZERO
+                                }
+                            });
+                            let row = expected.iter().find(|&&(k, _)| k == idx).copied();
+                            assert_eq!(hit, row.is_some() && !expire);
+                            remove(&mut expected);
+                            if let Some(row) = row.filter(|_| hit) {
+                                assert_eq!(answer, rows[idx].1[usize::from(row.1)]);
+                                expected.insert(0, row);
+                            }
+                        }
+                        12..=14 => {
+                            cache.evict(&[["a", "b", "c"][idx]]);
+                            remove(&mut expected);
+                        }
+                        _ => {
+                            cache.invalidate();
+                            expected.retain(|&(k, fail)| k != 2 && !fail);
+                            assert_eq!(cache.generation(), 1);
+                        }
+                    }
+                    let entries = entries.lock().unwrap();
+                    let actual: Vec<_> = entries
+                        .lru
+                        .iter()
+                        .map(|(key, entry)| {
+                            let k = usize::from(key[1] - b'a');
+                            let fail = entry.response[3] & 15 == 2;
+                            assert_eq!(entry.route_dependent, k == 2 || fail);
+                            assert!(!entry.route_dependent || entries.may_depend_on_route);
+                            (k, fail)
+                        })
+                        .collect();
+                    assert_eq!(actual, expected, "{state:?} {dirty} {action}");
+                    transitions += 1;
+                }
+            }
+        }
+        assert_eq!(transitions, (31 + 5) * 16);
+    }
+
+    #[test]
     fn verify_cache_age() {
         // The oracle always ages from insertion, never from the previous hit.
         let meta = wire::parse_query_meta(&edns_query(1, 1232)).unwrap();
@@ -438,7 +571,13 @@ mod tests {
             let entries = cache.entries.as_ref().unwrap();
             for sequence in 0..gaps.len().pow(3) {
                 cache.insert(&meta, &answer);
-                let start = entries.lock().unwrap().peek(meta.key()).unwrap().aged_at;
+                let start = entries
+                    .lock()
+                    .unwrap()
+                    .lru
+                    .peek(meta.key())
+                    .unwrap()
+                    .aged_at;
                 let mut elapsed = Duration::ZERO;
                 let mut output = vec![0xab];
                 for step in 0..3 {
@@ -449,7 +588,7 @@ mod tests {
                     assert_eq!(hit, elapsed < lifetime, "{ttl} {sequence} {step}");
                     if !hit {
                         assert_eq!(output, before);
-                        assert!(entries.lock().unwrap().is_empty());
+                        assert!(entries.lock().unwrap().lru.is_empty());
                         expired += 1;
                         continue;
                     }
@@ -460,7 +599,7 @@ mod tests {
                     }
                     assert_eq!(output, expected);
                     let entries = entries.lock().unwrap();
-                    let entry = entries.peek(meta.key()).unwrap();
+                    let entry = entries.lru.peek(meta.key()).unwrap();
                     assert_eq!(
                         entry.aged_at + Duration::from_secs(entry.ttl.into()),
                         start + lifetime
@@ -580,6 +719,7 @@ mod tests {
                 .unwrap()
                 .lock()
                 .unwrap()
+                .lru
                 .peek(meta.key())
                 .unwrap()
                 .aged_at;
@@ -619,6 +759,7 @@ mod tests {
                     .unwrap()
                     .lock()
                     .unwrap()
+                    .lru
                     .get_mut(meta.key())
                     .unwrap()
                     .aged_at = ttl_now() - Duration::from_secs(1);
@@ -647,6 +788,7 @@ mod tests {
                 .unwrap()
                 .lock()
                 .unwrap()
+                .lru
                 .get_mut(meta.key())
                 .unwrap()
                 .aged_at = aged_at;
@@ -658,7 +800,7 @@ mod tests {
             assert_eq!(&again[2..], &got[2..], "must not age twice in one second");
             got.fill(0);
             let mut entries = cache.entries.as_ref().unwrap().lock().unwrap();
-            let entry = entries.get(meta.key()).unwrap();
+            let entry = entries.lru.get(meta.key()).unwrap();
             assert_eq!(&entry.response[..2], &[0, 0]);
             assert_eq!(&entry.response[2..], &again[2..]);
             assert_eq!(entry.aged_at, aged_at + Duration::from_secs(20));
@@ -693,7 +835,7 @@ mod tests {
                 let mut answer = response(1, 60);
                 answer.splice(12..14, name);
                 let meta = cache.query_meta(&q).unwrap();
-                cache.insert(&meta, &answer);
+                cache.store(&meta, &answer, i < split);
                 if i < split {
                     rows.push((meta, answer));
                 }
@@ -701,14 +843,14 @@ mod tests {
             let mut samples = [0u128; 51];
             for time in &mut samples {
                 let start = Instant::now();
-                black_box(&cache).invalidate(black_box(rules));
+                black_box(&cache).invalidate();
                 *time = start.elapsed().as_nanos();
                 assert_eq!(
-                    cache.entries.as_ref().unwrap().lock().unwrap().len(),
+                    cache.entries.as_ref().unwrap().lock().unwrap().lru.len(),
                     N - split
                 );
                 for (meta, answer) in &rows {
-                    cache.insert(meta, answer);
+                    cache.store(meta, answer, true);
                 }
             }
             samples.sort_unstable();
@@ -778,6 +920,7 @@ mod tests {
                         .unwrap()
                         .lock()
                         .unwrap()
+                        .lru
                         .get_mut(meta.key())
                         .unwrap()
                         .aged_at = ttl_now() - Duration::from_secs(age);
