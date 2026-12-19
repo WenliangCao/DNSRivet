@@ -441,26 +441,34 @@ pub fn validate_response(query: &[u8], response: &[u8]) -> Result<(), Validation
 
 /// Compare expanded QNAME/QTYPE/QCLASS without allocating canonical names.
 fn questions_match(query: &[u8], response: &[u8]) -> Option<bool> {
-    // walk_name bounds the expanded wire name, including the root, to 255 bytes.
-    // Keep the query on the stack and compare response labels as they are walked.
-    let mut name = [0u8; 255];
-    let mut name_len = 0;
-    let query_end = walk_name(query, HEADER_LEN, |label| {
-        name[name_len..name_len + label.len()].copy_from_slice(label);
-        name_len += label.len();
-    })?;
+    // A plain question can be compared in place. Identical wire bytes also
+    // certify the echoed label boundaries and the full four binary fields.
+    let mut expanded = [0u8; 255];
+    let (name, query_end) = if let Some(name) = plain_name(query) {
+        let end = HEADER_LEN + name.len() + 4;
+        if response.get(HEADER_LEN..end) == Some(query.get(HEADER_LEN..end)?) {
+            return Some(true);
+        }
+        (name, end - 4)
+    } else {
+        let mut n = 0;
+        let end = walk_name(query, HEADER_LEN, |label| {
+            expanded[n..n + label.len()].copy_from_slice(label);
+            n += label.len();
+        })?;
+        (&expanded[..n], end)
+    };
     let sent_fields = query.get(query_end..query_end + 4)?;
-
     let mut echoed_len = 0;
     let mut matches = true;
     let response_end = walk_name(response, HEADER_LEN, |label| {
-        matches &= name[..name_len]
+        matches &= name
             .get(echoed_len..echoed_len + label.len())
-            .is_some_and(|sent| sent.eq_ignore_ascii_case(label));
+            .is_some_and(|sent| sent == label || sent.eq_ignore_ascii_case(label));
         echoed_len += label.len();
     })?;
     let echoed_fields = response.get(response_end..response_end + 4)?;
-    Some(matches && name_len == echoed_len && sent_fields == echoed_fields)
+    Some(matches && name.len() == echoed_len && sent_fields == echoed_fields)
 }
 
 /// Classify RFC 7050 independently of cache eligibility. An unsupported
@@ -1044,6 +1052,55 @@ mod tests {
         message.extend_from_slice(&[0, 1, 0, 1]);
         message.extend_from_slice(&name[prefix_len..]);
         message
+    }
+
+    #[test]
+    fn verify_question_comparison() {
+        // The reference expands both names, folds ASCII, then compares binary
+        // fields. It never uses plain_name or the verbatim echo shortcut.
+        fn canonical(packet: &[u8]) -> Option<Vec<u8>> {
+            let (mut name, end) = read_name(packet, HEADER_LEN)?;
+            name.extend_from_slice(packet.get(end..end + 4)?);
+            Some(name)
+        }
+        let name = b"\x03A.\xff\x01Z\0";
+        let encodings = [
+            named_question(name),
+            compressed_question(name, 0),
+            compressed_question(name, 4),
+        ];
+        let mut checked = 0;
+        let mut accepted = 0;
+        for mut input in encodings.clone() {
+            // Every one-byte replacement, including length/pointer and binary
+            // type/class octets. Check identical mutations on BOTH sides too.
+            for at in HEADER_LEN..input.len() {
+                let original = input[at];
+                for byte in 0..=u8::MAX {
+                    input[at] = byte;
+                    let decoded = canonical(&input);
+                    for other in encodings.iter().chain([&input]) {
+                        let expected = decoded.is_some() && decoded == canonical(other);
+                        for (a, b) in [(&input, other), (other, &input)] {
+                            assert_eq!(
+                                questions_match(a, b) == Some(true),
+                                expected,
+                                "{a:?} {b:?}"
+                            );
+                            checked += 1;
+                            accepted += usize::from(expected);
+                        }
+                    }
+                }
+                input[at] = original;
+            }
+            for n in HEADER_LEN..input.len() {
+                let cut = &input[..n];
+                assert_ne!(questions_match(cut, cut), Some(true));
+            }
+        }
+        assert_eq!(checked, (11 + 13 + 13) * 256 * 8);
+        assert!(accepted > 0 && accepted < checked);
     }
 
     #[test]
