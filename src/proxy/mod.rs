@@ -394,8 +394,9 @@ fn warning_due(last: &mut Option<Instant>) -> bool {
     true
 }
 
-/// Read exactly one frame and acquire its budget. This future must survive
-/// every intervening write, including between the two length octets.
+/// Read a frame and reserve the global budget. The connection task owns
+/// its local budget via pending.len() and the batch permit count. Keep this
+/// future pinned across writes, even between the two length octets.
 async fn read_query(
     reader: &mut (impl tokio::io::AsyncRead + Unpin),
     query: &mut Vec<u8>,

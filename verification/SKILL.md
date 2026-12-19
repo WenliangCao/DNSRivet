@@ -1,0 +1,73 @@
+---
+name: verify-dnsrivet-proxy-state
+description: Run when changing DNSRivet cache fill coalescing, TCP frame parsing, or bounded request ownership.
+---
+
+# DNSRivet proxy state verification
+
+## Target and harm
+
+The target is src/proxy/cache.rs Cache::begin_fill and Fill::drop, plus
+src/proxy/mod.rs read_query, buffered_query, and tcp_conn. A violation can
+let two upstream requests fill one cache key, leave a waiter asleep after its
+leader is cancelled, reuse a response under a new route, or consume a partial
+TCP frame as a complete DNS query.
+
+## Check
+
+Run this from the repository root.
+
+    scripts/verify-proxy-fill.sh
+
+The script checks the cargo toolchain identity and runs the verify_* tests in
+the production binary. The current run is intentionally independent of the
+ordinary example tests.
+
+## What the executable checks cover
+
+* proxy::cache::tests::verify_fill_lifetimes calls Cache::begin_fill and drops
+  the real Fill guards for every 720 legal orderings of three clients entering
+  and leaving, across every assignment of those clients to two keys. It
+  asserts one leader per key, exact pending-map cardinality, and closure of
+  every follower receiver when its leader drops.
+* proxy::tests::verify_duplicate_reuse_requires_a_cacheable_reply runs the real
+  resolver with two case variants and checks that only a cacheable answer is
+  reused. Zero-TTL, disabled-cache, and normal-cache cases are included.
+* proxy::tests::verify_waiter_rechecks_route_after_fill_or_timeout changes the
+  route or generation while a follower waits and checks that the follower
+  returns SERVFAIL instead of using an answer from the old route.
+* proxy::tests::verify_buffered_query_boundaries exhausts all 65,536 TCP length
+  fields, both QR values, and short, exact, and surplus buffers against
+  buffered_query.
+* proxy::tests::verify_interleaved_tcp_reads sends every prefix of a second
+  frame while the first request is in flight and checks that the real TCP loop
+  returns complete replies and releases its permit.
+* osdns::macos::tests::verify_restore_inventories enumerates five service
+  inventories before, during, and after restoration, four write or location
+  faults, and checks that the real restore_at function either removes a fully
+  verified backup or retains the original bytes.
+
+## Scope and assumptions
+
+This is bounded model checking by exhaustive execution of production Rust
+functions. It covers two cache keys, three clients, one TCP connection, one
+global permit, five service inventories, and a maximum DNS frame of 4,096
+bytes. Tokio's scheduler is used by the integration properties, with paused
+time where a deadline matters. The tests do not prove arbitrary client counts,
+arbitrary route-table sizes, the operating system socket implementation,
+upstream transport internals, or memory safety beyond Rust's compiler checks.
+No Kani, Verus, Loom, or TLC binary is present in this repository, so an
+unbounded theorem is not claimed.
+
+## Negative check and maintenance
+
+The check must be able to fail. On a scratch copy, remove the call that
+removes self.key from the pending map in Fill::drop. The
+verify_fill_lifetimes property then fails on a leader release because the
+pending map remains occupied. Restore the line and rerun the script before
+committing.
+
+The coverage was last synchronized with commit c048316. If a change touches
+the listed functions, rerun the script, inspect the state space and bounds,
+and move this commit reference forward only after the coverage still describes
+the code. Read this file before modifying the verification itself.
