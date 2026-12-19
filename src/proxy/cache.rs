@@ -666,6 +666,62 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "manual cache invalidation benchmark"]
+    fn benchmark_route_change() {
+        use std::hint::black_box;
+        use std::time::Instant;
+
+        const N: usize = 4096;
+        let rules = (0..512)
+            .map(|i| format!("r{i:03}.test"))
+            .collect::<Vec<_>>();
+        for (with_rules, split) in [(false, 0), (true, 0), (true, N / 16)] {
+            let rules = &rules[..if with_rules { rules.len() } else { 0 }];
+            let cache = Cache::new(true, N);
+            let mut rows = Vec::new();
+            for i in 0..N {
+                let mut name = format!("n{i:04}").into_bytes();
+                name.insert(0, 5);
+                name.extend_from_slice(if i < split {
+                    b"\x04r123\x04test"
+                } else {
+                    b"\x04host\x04test"
+                });
+                let mut q = query(1);
+                q.splice(12..14, name.iter().copied());
+                assert_eq!(wire::match_domain_suffix(&q, rules).is_some(), i < split);
+                let mut answer = response(1, 60);
+                answer.splice(12..14, name);
+                let meta = cache.query_meta(&q).unwrap();
+                cache.insert(&meta, &answer);
+                if i < split {
+                    rows.push((meta, answer));
+                }
+            }
+            let mut samples = [0u128; 51];
+            for time in &mut samples {
+                let start = Instant::now();
+                black_box(&cache).invalidate(black_box(rules));
+                *time = start.elapsed().as_nanos();
+                assert_eq!(
+                    cache.entries.as_ref().unwrap().lock().unwrap().len(),
+                    N - split
+                );
+                for (meta, answer) in &rows {
+                    cache.insert(meta, answer);
+                }
+            }
+            samples.sort_unstable();
+            println!(
+                "invalidate entries={N} rules={} split={split} median={} ns p95={} ns",
+                rules.len(),
+                samples[25],
+                samples[48]
+            );
+        }
+    }
+
+    #[test]
     #[ignore = "manual lookup benchmark including query parsing and output reuse"]
     fn benchmark_cache_lookup() {
         use std::hint::black_box;
