@@ -84,25 +84,39 @@ pub(super) async fn query_udp_with_retry(
     exchange_udp(addr, query, retry_udp, None).await
 }
 
+// Connecting an unbound UDP socket selects a new ephemeral port and
+// filters replies by peer. Never share the socket across transactions.
+fn connected_udp(addr: SocketAddr, interface: Option<NonZeroU32>) -> std::io::Result<UdpSocket> {
+    let socket = socket2::Socket::new(
+        socket2::Domain::for_address(addr),
+        socket2::Type::DGRAM,
+        Some(socket2::Protocol::UDP),
+    )?;
+    socket.set_nonblocking(true)?;
+    if let Some(index) = interface {
+        bind_interface(&socket, addr, index).map_err(std::io::Error::other)?;
+    }
+    socket.connect(&addr.into())?;
+    UdpSocket::from_std(socket.into())
+}
+
 async fn exchange_udp(
     addr: SocketAddr,
     query: &[u8],
     retry_udp: bool,
     interface: Option<NonZeroU32>,
 ) -> Result<Vec<u8>, String> {
-    let bind = if addr.is_ipv4() {
-        SocketAddr::from(([0; 4], 0))
-    } else {
-        SocketAddr::from(([0; 8], 0))
-    };
-    let sock = UdpSocket::bind(bind).await.map_err(|e| e.to_string())?;
-    if let Some(index) = interface {
-        bind_interface(&sock, addr, index)?;
-    }
-    sock.connect(addr).await.map_err(|e| e.to_string())?;
+    let sock = connected_udp(addr, interface).map_err(|e| e.to_string())?;
     let mut outbound = query.to_vec();
     randomize_id(&mut outbound)?;
-    sock.send(&outbound).await.map_err(|e| e.to_string())?;
+    // Newly created sockets normally accept a datagram immediately. Keep
+    // the asynchronous path for backpressure, including all retries.
+    if let Err(err) = SockRef::from(&sock).send(&outbound) {
+        if err.kind() != std::io::ErrorKind::WouldBlock {
+            return Err(err.to_string());
+        }
+        sock.send(&outbound).await.map_err(|e| e.to_string())?;
+    }
     let retry = tokio::time::sleep(Duration::from_secs(1));
     tokio::pin!(retry);
     let mut resent = !retry_udp;
@@ -187,6 +201,57 @@ mod tests {
         message[11] = 1;
         message.extend_from_slice(&[0, 0, 41, 0x04, 0xd0, 0, 0, 0, 0, 0, 6, 0, 12, 0, 2, 0, 0]);
         message
+    }
+
+    #[tokio::test]
+    async fn verify_udp_transactions() {
+        // Hold both replies back until both requests are on the wire. Every
+        // combination must keep two live ports and restore the correct ID.
+        let mut runs = 0;
+        for local in ["127.0.0.1:0", "[::1]:0"] {
+            let server = UdpSocket::bind(local).await.unwrap();
+            let addr = server.local_addr().unwrap();
+            let lo = NonZeroU32::new(nix::net::if_::if_nametoindex("lo0").unwrap()).unwrap();
+            for scope in [None, Some(lo)] {
+                for reverse in [false, true] {
+                    let a = query_bytes(17);
+                    let mut b = query_bytes(18);
+                    b[13] = b'b';
+                    let reply = async {
+                        let mut packets = Vec::new();
+                        for _ in 0..2 {
+                            let mut buf = [0; 64];
+                            let (n, source) = server.recv_from(&mut buf).await.unwrap();
+                            buf[2] |= 0x80;
+                            packets.push((buf[..n].to_vec(), source));
+                        }
+                        assert_ne!(packets[0].1.port(), packets[1].1.port());
+                        packets.sort_by_key(|(packet, _)| packet[13]);
+                        if reverse {
+                            packets.reverse();
+                        }
+                        for (bytes, peer) in packets {
+                            server.send_to(&bytes, peer).await.unwrap();
+                        }
+                    };
+                    let (x, y, ()) = tokio::time::timeout(Duration::from_secs(2), async {
+                        tokio::join!(
+                            exchange_udp(addr, &a, false, scope),
+                            exchange_udp(addr, &b, false, scope),
+                            reply
+                        )
+                    })
+                    .await
+                    .unwrap();
+                    for (mut expected, actual) in [(a, x), (b, y)] {
+                        expected[2] |= 0x80;
+                        assert_eq!(actual.unwrap(), expected);
+                    }
+                    runs += 1;
+                }
+            }
+        }
+        assert_eq!(runs, 8);
     }
 
     #[tokio::test]
