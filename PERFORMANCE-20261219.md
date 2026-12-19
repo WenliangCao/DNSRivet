@@ -5,7 +5,7 @@ This record compares the optimization branch with its starting point. It is kept
 ## Reproduction
 
 - Baseline: `a2f37e8fa94d5e54bebd6549195b6dc039bde62e` (the parent of this work)
-- Candidate: `0ed3cee`
+- Candidate: `8038ffb`
 - Host: Apple MacBook Air M5, arm64, macOS 27.4
 - Toolchain: `cargo 1.102.0 ... (huacnlee/cargo 0.103.0-3)`
 - Workload: loopback DNS responder, 12,000 queries per case, five alternating process runs, one and 32 concurrent clients.
@@ -38,9 +38,9 @@ The 32-client two-upstream case has high scheduling variance on this single-thre
 
 A duplicate-wave stress case used 128 clients and 4,096 queries with five alternating runs. The baseline forwarded 4,096 upstream requests. The candidate forwarded 32 requests because duplicate fills are coalesced. Candidate median throughput was 8,383 QPS versus 7,789 QPS, CPU was 26.52 versus 54.41 us/query, and RSS was 7,312 versus 7,920 KiB. The 128x reduction is an upstream request count property of that duplicate workload, not a claim that every DNS query is 128 times faster.
 
-With 512 independent requests held at the local responder, candidate RSS grew 1,888 KiB versus 4,208 KiB for the baseline. The benchmark mode is `inflight` in `scripts/benchmark-local.py` and does not count a request until its reply is released.
+With 128 and 512 independent requests held at the local responder, candidate RSS grew 480 KiB and 1,888 KiB, versus 1,056 KiB and 4,208 KiB for the baseline. The benchmark mode is `inflight` in `scripts/benchmark-local.py` and does not count a request until its reply is released.
 
-Release microbenchmarks on the candidate measured cache hit metadata at 53.9 ns for a short query and 256.0 ns for a long query. A warm bootstrap hit measured 72.7 ns for 64 addresses. These are component measurements and are not end to end service latency.
+Release microbenchmarks on the candidate measured cache hit metadata at 53.9 ns for a short query and 256.0 ns for a long query. A warm bootstrap hit measured 72.7 ns for 64 addresses. These are component measurements and are not end to end service latency. The encrypted failover benchmark also measured 3.3 us for a normal in-memory failover and 2.1 us when the first channel was already in cooldown after the route lookup was deferred.
 
 ## Correctness and formal checks
 
