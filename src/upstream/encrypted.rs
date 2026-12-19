@@ -471,20 +471,13 @@ impl Channel {
         if let Some(lease) = self.reuse(Stamp::now()) {
             return Ok(lease);
         }
-        let default_ip = match self.up.ip_stack {
-            IpStack::V6 => IpAddr::from([0x2606, 0x4700, 0x4700, 0, 0, 0, 0, 0x1111]),
-            _ => IpAddr::from([1, 1, 1, 1]),
-        };
-        let peer = SocketAddr::new(self.up.bootstrap_ip.unwrap_or(default_ip), self.up.port);
-        let source = route_source(peer);
         let need_invalidate = {
-            let mut state = self.state.lock().unwrap();
+            let state = self.state.lock().unwrap();
             if let Some(until) = state.cooldown_until
                 && let Some(wait) = until.checked_duration_since(Instant::now())
             {
                 return Err(format!("in cooldown for {:.1}s", wait.as_secs_f32()));
             }
-            state.record_path(peer, source);
             state.connect_failures > 0
         };
 
@@ -492,6 +485,15 @@ impl Channel {
         let ips: &[IpAddr] = match &self.up.bootstrap_ip {
             Some(ip) => std::slice::from_ref(ip),
             None => {
+                // While bootstrapping we have no candidate address yet. Record a
+                // route for recovery even if name resolution itself fails.
+                let default_ip = match self.up.ip_stack {
+                    IpStack::V6 => IpAddr::from([0x2606, 0x4700, 0x4700, 0, 0, 0, 0, 0x1111]),
+                    _ => IpAddr::from([1, 1, 1, 1]),
+                };
+                let peer = SocketAddr::new(default_ip, self.up.port);
+                let source = route_source(peer);
+                self.state.lock().unwrap().record_path(peer, source);
                 if need_invalidate {
                     self.bootstrap.invalidate(&self.up.host);
                 }
