@@ -569,6 +569,32 @@ mod tests {
     }
 
     #[tokio::test]
+    #[ignore = "manual warm hostname resolution benchmark"]
+    async fn benchmark_bootstrap_hit() {
+        use std::hint::black_box;
+        for n in [1, 8, 64] {
+            let boot = Arc::new(Bootstrap::with_servers(vec![]));
+            let ips = vec![IpAddr::V4(V4); n];
+            boot.seed_test_ips("dns.example", IpStack::V4, &ips);
+            let mut times = [0.; 7];
+            for time in &mut times {
+                let start = std::time::Instant::now();
+                for _ in 0..100_000 {
+                    let hit = boot
+                        .resolve(black_box("dns.example"), IpStack::V4)
+                        .await
+                        .unwrap();
+                    assert_eq!(hit.len(), n);
+                    black_box(hit);
+                }
+                *time = start.elapsed().as_nanos() as f64 / 100_000.;
+            }
+            times.sort_by(f64::total_cmp);
+            println!("cached bootstrap addresses={n} median={:.1} ns", times[3]);
+        }
+    }
+
+    #[tokio::test]
     async fn stale_callers_do_not_wait_for_an_inflight_refresh() {
         let (server, queries) = counting_blackhole_server().await;
         let boot = Arc::new(Bootstrap::with_servers(vec![server]));
