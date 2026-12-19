@@ -536,23 +536,47 @@ pub fn match_domain_suffix(query: &[u8], suffixes: &[impl AsRef<str>]) -> Option
         return None;
     }
     let mut name = [0u8; 255];
-    let mut len = 0;
-    walk_name(query, HEADER_LEN, |label| {
-        if label[1..].contains(&b'.') {
-            // A configured suffix cannot include this label (e.g. a DNS-SD
-            // instance). Only whole labels to its right can still match.
-            len = 0;
-        } else if label.len() > 1 {
-            name[len..len + label.len() - 1].copy_from_slice(&label[1..]);
-            name[len + label.len() - 1] = b'.';
+    let len = if let Some(plain) = plain_name(query) {
+        name[..plain.len()].copy_from_slice(plain);
+        plain.len()
+    } else {
+        let mut len = 0;
+        walk_name(query, HEADER_LEN, |label| {
+            name[len..len + label.len()].copy_from_slice(label);
             len += label.len();
+        })?;
+        len
+    };
+    let labels = &mut name[..len - 1];
+    labels.make_ascii_lowercase();
+    match_suffix(dotted(labels)?, suffixes)
+}
+
+/// Replace length bytes with separators, excluding the root. A literal dot
+/// within a label (e.g. DNS-SD) cannot be a configured boundary. Only whole
+/// labels to its right can match. Both callers supply validated wire names.
+fn dotted(labels: &mut [u8]) -> Option<&[u8]> {
+    let mut start = 1;
+    let mut offset = 0;
+    while offset < labels.len() {
+        let end = offset + 1 + usize::from(labels[offset]);
+        if labels.get(offset + 1..end)?.contains(&b'.') {
+            start = end + 1;
         }
-    })?;
-    if len == 0 {
-        return None;
+        labels[offset] = b'.';
+        offset = end;
     }
-    name[..len - 1].make_ascii_lowercase();
-    match_suffix(&name[..len - 1], suffixes)
+    labels.get(start..)
+}
+
+/// QueryMeta keys are lowercase and uncompressed. Strip the root and the
+/// five trailing question/flag bytes without parsing the stored reply.
+pub fn match_key_suffix(key: &[u8], rules: &[impl AsRef<str>]) -> Option<usize> {
+    let len = key.len().checked_sub(6)?;
+    let mut buf = [0; 255];
+    let labels = buf.get_mut(..len)?;
+    labels.copy_from_slice(&key[..len]);
+    match_suffix(dotted(labels)?, rules)
 }
 
 /// Match a normalized lower-case name using the same ordering as wire lookups.
@@ -1530,6 +1554,91 @@ mod tests {
         duplicate[11] = 2;
         duplicate.extend_from_within(duplicate.len() - 11..);
         assert_eq!(cache_ttl(&duplicate, 1), None);
+    }
+
+    #[test]
+    fn verify_suffix_boundaries() {
+        // Reference compares whole labels, never a dotted candidate. Include
+        // the scan/binary search crossover and a label containing a dot.
+        let alphabet: [&[u8]; 6] = [b"a", b"A", b"b", b"a.b", b".", b"\xff"];
+        let mut cases = 0;
+        for size in [1, 8, 9] {
+            let mut rules = [
+                "b", "a", "a.b", "a.a", "b.b", "b.a", "b.a.b", "a.b.a", "a.b.a.b",
+            ][..size]
+                .to_vec();
+            rules.sort_by(|a, b| suffix_order(a.as_bytes(), b.as_bytes()));
+            for depth in 0..=4 {
+                for mut index in 0..alphabet.len().pow(depth) {
+                    let mut labels = Vec::new();
+                    let mut name = Vec::new();
+                    for _ in 0..depth {
+                        let label = alphabet[index % alphabet.len()];
+                        index /= alphabet.len();
+                        labels.push(label);
+                        name.push(label.len() as u8);
+                        name.extend_from_slice(label);
+                    }
+                    name.push(0);
+                    let expected = rules.iter().position(|rule| {
+                        let mut actual = labels.iter().rev();
+                        rule.rsplit('.').all(|part| {
+                            actual
+                                .next()
+                                .is_some_and(|a| a.eq_ignore_ascii_case(part.as_bytes()))
+                        })
+                    });
+                    let query = named_question(&name);
+                    let meta = parse_query_meta(&query).unwrap();
+                    assert_eq!(match_key_suffix(meta.key(), &rules), expected, "{labels:?}");
+                    assert_eq!(match_domain_suffix(&query, &rules), expected);
+                    let mut offset = 0;
+                    for label in labels {
+                        let compressed = compressed_question(&name, offset);
+                        assert_eq!(match_domain_suffix(&compressed, &rules), expected);
+                        offset += 1 + label.len();
+                    }
+                    cases += 1;
+                }
+            }
+        }
+        assert_eq!(cases, 4665);
+    }
+
+    #[test]
+    #[ignore = "manual suffix selection benchmark"]
+    fn benchmark_route_lookup() {
+        use std::hint::black_box;
+        let rules = (0..512)
+            .map(|i| format!("r{i:03}.test"))
+            .collect::<Vec<_>>();
+        for size in [1, 512] {
+            let rules = &rules[..size];
+            for compressed in [false, true] {
+                let name = b"\x04HOST\x04R000\x04TeSt\0";
+                let q = if compressed {
+                    compressed_question(name, 5)
+                } else {
+                    named_question(name)
+                };
+                let mut samples = [0.0; 9];
+                for sample in &mut samples {
+                    let start = std::time::Instant::now();
+                    for _ in 0..100_000 {
+                        assert_eq!(
+                            match_domain_suffix(black_box(&q), black_box(rules)),
+                            Some(0)
+                        );
+                    }
+                    *sample = start.elapsed().as_nanos() as f64 / 100_000.;
+                }
+                samples.sort_by(f64::total_cmp);
+                println!(
+                    "rules={size} compressed={compressed} median={:.1} ns",
+                    samples[4]
+                );
+            }
+        }
     }
 
     #[test]

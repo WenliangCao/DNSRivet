@@ -108,7 +108,7 @@ impl Cache {
                 .lock()
                 .unwrap()
                 .lru
-                .retain(|_, entry| wire::match_domain_suffix(&entry.response, rules).is_none());
+                .retain(|key, _| wire::match_key_suffix(key, rules).is_none());
         }
     }
 
