@@ -50,6 +50,9 @@ ordinary example tests.
 * upstream::legacy::tests::verify_udp_transactions exercises IPv4 and IPv6,
   default and interface-bound sockets, reversed reply order, unique source
   ports, and client-ID restoration.
+* upstream::bootstrap::tests::verify_candidate_order exhausts 21,845 short
+  address lists and checks IPv4 preference, stable within-family order, and
+  removal of every repeated address, including non-adjacent repeats.
 * osdns::macos::tests::verify_restore_inventories enumerates five service
   inventories before, during, and after restoration, four write or location
   faults, and checks that the real restore_at function either removes a fully
@@ -75,7 +78,7 @@ verify_fill_lifetimes property then fails on a leader release because the
 pending map remains occupied. Restore the line and rerun the script before
 committing.
 
-The coverage was last synchronized with commit 09a4632. If a change touches
+The coverage was last synchronized with commit c577c93. If a change touches
 the listed functions, rerun the script, inspect the state space and bounds,
 and move this commit reference forward only after the coverage still describes
 the code. Read this file before modifying the verification itself.
