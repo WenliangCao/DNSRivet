@@ -1,6 +1,6 @@
 ---
 name: verify-dnsrivet-proxy-state
-description: Run when changing DNSRivet cache fill coalescing, TCP frame parsing, or bounded request ownership.
+description: Run when changing DNSRivet cache fill coalescing, TCP frame parsing, suffix routing, or bounded request ownership.
 ---
 
 # DNSRivet proxy state verification
@@ -8,10 +8,11 @@ description: Run when changing DNSRivet cache fill coalescing, TCP frame parsing
 ## Target and harm
 
 The target is src/proxy/cache.rs Cache::begin_fill and Fill::drop, plus
-src/proxy/mod.rs read_query, buffered_query, and tcp_conn. A violation can
+src/proxy/mod.rs read_query, buffered_query, tcp_conn, and route-aware Miss::forward, plus src/wire.rs suffix matching and src/upstream/legacy.rs connected UDP transactions. A violation can
 let two upstream requests fill one cache key, leave a waiter asleep after its
-leader is cancelled, reuse a response under a new route, or consume a partial
-TCP frame as a complete DNS query.
+leader is cancelled, reuse a response under a new route, or consume a partial TCP frame as a complete DNS query. A mismatch in suffix
+matching can route a DNS-SD name to the wrong resolver, and a reused UDP
+transaction can accept a response for a different request.
 
 ## Check
 
@@ -42,6 +43,13 @@ ordinary example tests.
 * proxy::tests::verify_interleaved_tcp_reads sends every prefix of a second
   frame while the first request is in flight and checks that the real TCP loop
   returns complete replies and releases its permit.
+* wire::tests::verify_suffix_boundaries exhausts 4,665 generated label trees
+  across the scan/binary-search crossover, case folding, compressed names,
+  non-UTF-8 bytes, and literal dots, and compares production matchers with an
+  independent whole-label oracle.
+* upstream::legacy::tests::verify_udp_transactions exercises IPv4 and IPv6,
+  default and interface-bound sockets, reversed reply order, unique source
+  ports, and client-ID restoration.
 * osdns::macos::tests::verify_restore_inventories enumerates five service
   inventories before, during, and after restoration, four write or location
   faults, and checks that the real restore_at function either removes a fully
@@ -67,7 +75,7 @@ verify_fill_lifetimes property then fails on a leader release because the
 pending map remains occupied. Restore the line and rerun the script before
 committing.
 
-The coverage was last synchronized with commit c048316. If a change touches
+The coverage was last synchronized with commit 09a4632. If a change touches
 the listed functions, rerun the script, inspect the state space and bounds,
 and move this commit reference forward only after the coverage still describes
 the code. Read this file before modifying the verification itself.
