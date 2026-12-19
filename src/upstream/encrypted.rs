@@ -1145,12 +1145,26 @@ mod tests {
     #[ignore = "manual encrypted failover benchmark"]
     async fn benchmark_encrypted_failover() {
         use std::hint::black_box;
-        for padding in [0, 1024] {
+        for (padding, cooling) in [(0, false), (1024, false), (0, true)] {
             let (mut manager, first) = test_manager(TestTransport {
                 wrong_question: true,
                 ..TestTransport::default()
             })
             .await;
+            if cooling {
+                let Backend::Encrypted(channel) =
+                    &mut Arc::get_mut(&mut manager.entries[0]).unwrap().backend
+                else {
+                    unreachable!()
+                };
+                // Probe loopback only, even if a route check falls inside a sample.
+                channel.up.bootstrap_ip = Some(Ipv4Addr::LOCALHOST.into());
+                let mut state = channel.state.lock().unwrap();
+                state.exchange = None;
+                state.connect_failures = MAX_BACKOFF_SHIFT;
+                state.backoff();
+                state.record_path("127.0.0.1:443".parse().unwrap(), channel.up.bootstrap_ip);
+            }
             let (mut backup, second) = test_manager(TestTransport::default()).await;
             manager.entries.append(&mut backup.entries);
             tokio::spawn(async move {
@@ -1165,7 +1179,7 @@ mod tests {
                 }
                 times.sort_by(f64::total_cmp);
                 println!(
-                    "encrypted failover padding={padding} median={:.1} ns",
+                    "encrypted failover cooling={cooling} padding={padding} median={:.1} ns",
                     times[3]
                 );
             })
