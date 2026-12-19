@@ -1,10 +1,12 @@
 use crate::ttl_now;
 use crate::wire::{self, QueryMeta};
 use lru::LruCache;
+use std::collections::HashMap;
 use std::num::NonZeroUsize;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
+use tokio::sync::watch;
 
 struct Entry {
     response: Box<[u8]>,
@@ -13,7 +15,24 @@ struct Entry {
     ttl: u32,
 }
 
+// A leader never publishes wire data to waiters. Dropping its guard closes
+// the channel and asks them to retry the normal cache, even on cancellation.
+// Only a contended name needs a channel. The listener permits bound the map.
+type Pending = Mutex<HashMap<Box<[u8]>, Option<watch::Sender<()>>>>;
+
+pub(super) struct Fill<'a> {
+    pending: &'a Pending,
+    key: &'a [u8],
+}
+
+impl Drop for Fill<'_> {
+    fn drop(&mut self) {
+        self.pending.lock().unwrap().remove(self.key);
+    }
+}
+
 pub struct Cache {
+    pending: Pending,
     pub split_negative_ttl: Option<u32>,
     generation: AtomicU64,
     entries: Option<Mutex<LruCache<Box<[u8]>, Entry>>>,
@@ -26,10 +45,29 @@ impl Cache {
             Mutex::new(LruCache::new(capacity))
         });
         Self {
+            pending: Pending::default(),
             entries,
             split_negative_ttl: None,
             generation: AtomicU64::new(0),
         }
+    }
+
+    pub(super) fn begin_fill<'a>(
+        &'a self,
+        meta: &'a QueryMeta,
+    ) -> Result<Fill<'a>, watch::Receiver<()>> {
+        let key = meta.key();
+        let mut pending = self.pending.lock().unwrap();
+        if let Some(signal) = pending.get_mut(key) {
+            return Err(signal
+                .get_or_insert_with(|| watch::Sender::new(()))
+                .subscribe());
+        }
+        pending.insert(key.into(), None);
+        Ok(Fill {
+            pending: &self.pending,
+            key,
+        })
     }
 
     pub fn generation(&self) -> u64 {
@@ -233,6 +271,76 @@ mod tests {
         let disabled = Cache::new(false, 2);
         disabled.insert(&meta, &failure);
         assert!(disabled.get(&meta, [0, 1]).is_none());
+    }
+
+    #[test]
+    fn verify_fill_lifetimes() {
+        // All orderings of enter/drop for three clients, each on one of
+        // two keys. Re-entering a freed key must never reopen old waiters.
+        let mut other = query(1);
+        other[13] = b'b';
+        let keys = [
+            wire::parse_query_meta(&query(1)).unwrap(),
+            wire::parse_query_meta(&other).unwrap(),
+        ];
+        let mut traces = 0;
+        for mut order in 0..6usize.pow(6) {
+            let actions: [usize; 6] = std::array::from_fn(|_| {
+                let a = order % 6;
+                order /= 6;
+                a
+            });
+            let mut seen = 0;
+            if !actions.iter().all(|&a| {
+                let valid = seen & (1 << a) == 0 && (a < 3 || seen & (1 << (a - 3)) != 0);
+                seen |= 1 << a;
+                valid
+            }) {
+                continue;
+            }
+            for assignment in 0..8usize {
+                let cache = Cache::new(true, 2);
+                let mut clients = [None, None, None];
+                let mut owner = [None; 2];
+                let mut waiting_for = [None; 3];
+                for action in actions {
+                    let id = action % 3;
+                    let k = (assignment >> id) & 1;
+                    if action < 3 {
+                        let result = cache.begin_fill(&keys[k]);
+                        assert_eq!(
+                            result.is_ok(),
+                            owner[k].is_none(),
+                            "{actions:?} keys={assignment}"
+                        );
+                        waiting_for[id] = owner[k];
+                        owner[k].get_or_insert(id);
+                        clients[id] = Some(result);
+                    } else {
+                        drop(clients[id].take());
+                        if owner[k] == Some(id) {
+                            owner[k] = None;
+                        }
+                    }
+                    for (i, client) in clients.iter().enumerate() {
+                        if let Some(Err(rx)) = client {
+                            let leader = waiting_for[i].unwrap();
+                            assert_eq!(
+                                rx.has_changed().is_err(),
+                                clients[leader].is_none(),
+                                "{actions:?} keys={assignment}"
+                            );
+                        }
+                    }
+                    assert_eq!(
+                        cache.pending.lock().unwrap().len(),
+                        owner.iter().flatten().count()
+                    );
+                }
+                traces += 1;
+            }
+        }
+        assert_eq!(traces, 720);
     }
 
     #[test]

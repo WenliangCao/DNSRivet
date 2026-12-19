@@ -22,6 +22,9 @@ use tokio::sync::Semaphore;
 const MAX_INFLIGHT: usize = 512;
 const MAX_TCP_CONNECTIONS: usize = 64;
 const MAX_TCP_INFLIGHT_PER_CONN: usize = 32;
+// One grace period for a duplicate. Uncacheable answers and unbounded
+// upstream timeouts must not serialize the entire queue behind one leader.
+const FILL_WAIT: Duration = Duration::from_millis(50);
 const MAX_QUERY_SIZE: usize = 4096;
 const TCP_IDLE_TIMEOUT: Duration = Duration::from_secs(10);
 
@@ -540,14 +543,8 @@ fn lookup(
         _ => None,
     };
     if let Some(parsed) = &meta
-        && cache.get_into(parsed, [query[0], query[1]], response)
+        && cached_reply(cache, parsed, query, client_tcp, response)
     {
-        let end = 12 + parsed.qname().len();
-        response[12..end].copy_from_slice(&query[12..end]);
-        log::debug!("cache hit");
-        if !client_tcp && response.len() > 512 {
-            *response = udp_response(query, meta, std::mem::take(response));
-        }
         return None;
     }
     Some(Miss {
@@ -555,6 +552,25 @@ fn lookup(
         target,
         meta,
     })
+}
+
+fn cached_reply(
+    cache: &Cache,
+    meta: &wire::QueryMeta,
+    query: &[u8],
+    tcp: bool,
+    response: &mut Vec<u8>,
+) -> bool {
+    if !cache.get_into(meta, [query[0], query[1]], response) {
+        return false;
+    }
+    let end = 12 + meta.qname().len();
+    response[12..end].copy_from_slice(&query[12..end]);
+    if !tcp && response.len() > meta.udp_size {
+        wire::truncate_to(response, meta.udp_size, query);
+    }
+    log::debug!("cache hit");
+    true
 }
 
 #[cfg(test)]
@@ -591,6 +607,32 @@ impl Miss {
         query: &[u8],
         client_tcp: bool,
     ) -> Vec<u8> {
+        let _fill = match self.meta.as_ref().map(|meta| cache.begin_fill(meta)) {
+            Some(Err(mut wait)) => {
+                let _ = tokio::time::timeout(FILL_WAIT, wait.changed()).await;
+                // A route may have changed while this query was asleep. Only
+                // use an ordinary cache hit after rechecking the destination.
+                let current = match &self.target {
+                    Destination::Manual(_) => self.generation == cache.generation(),
+                    Destination::Default => manager
+                        .scoped
+                        .as_ref()
+                        .is_none_or(|routes| scoped_route(query, &routes.borrow()) == Ok(None)),
+                    Destination::Scoped(_) => false,
+                };
+                if !current {
+                    return wire::servfail_response(query);
+                }
+                let mut reply = Vec::new();
+                if let Some(meta) = &self.meta
+                    && cached_reply(cache, meta, query, client_tcp, &mut reply)
+                {
+                    return reply;
+                }
+                None
+            }
+            other => other.and_then(Result::ok),
+        };
         let answer = match &self.target {
             Destination::Manual(target) => {
                 if self.generation != cache.generation() {
@@ -644,17 +686,15 @@ impl Miss {
         if client_tcp {
             answer.bytes
         } else {
-            udp_response(query, self.meta, answer.bytes)
+            udp_response(query, self.meta.as_ref(), answer.bytes)
         }
     }
 }
 
-fn udp_response(query: &[u8], meta: Option<wire::QueryMeta>, mut response: Vec<u8>) -> Vec<u8> {
+fn udp_response(query: &[u8], meta: Option<&wire::QueryMeta>, mut response: Vec<u8>) -> Vec<u8> {
     // All clients may receive at least 512 bytes, even without EDNS.
     if response.len() > 512 {
-        let max_payload = meta
-            .as_ref()
-            .map_or_else(|| wire::udp_payload_size(query), |meta| meta.udp_size);
+        let max_payload = meta.map_or_else(|| wire::udp_payload_size(query), |meta| meta.udp_size);
         wire::truncate_to(&mut response, max_payload, query);
     }
     response
@@ -1394,6 +1434,98 @@ mod tests {
                 resp.extend_from_slice(&ttl.to_be_bytes());
             }
             let _ = sock.send_to(&resp, peer).await;
+        }
+    }
+
+    #[tokio::test]
+    async fn verify_duplicate_reuse_requires_a_cacheable_reply() {
+        let socket = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
+        let config = crate::config::load_text(&format!(
+            "[upstream.0]\nendpoint = '{}'\ntimeout = 500\n",
+            socket.local_addr().unwrap()
+        ))
+        .unwrap()
+        .config;
+        let manager = Manager::new(config.upstreams, &[], vec![]).unwrap();
+        let a = named_a_query(1, &[b"Host", b"test"]);
+        let b = named_a_query(2, &[b"HOST", b"test"]);
+        for (enabled, ttl, forwarded) in [(true, 60, 1), (true, 0, 2), (false, 60, 2)] {
+            let cache = Cache::new(enabled, 2);
+            let count: Arc<std::sync::atomic::AtomicUsize> = Arc::default();
+            let task = tokio::spawn(counting_responder(socket.clone(), 0, ttl, count.clone()));
+            let (first, second) = tokio::join!(biased;
+                resolve_query(&manager, &cache, &[], &a, true),
+                resolve_query(&manager, &cache, &[], &b, false),
+            );
+            task.abort();
+            let _ = task.await;
+            assert_eq!(count.load(Ordering::Relaxed), forwarded);
+            for (query, answer) in [(&a, first), (&b, second)] {
+                assert_eq!(&answer[..2], &query[..2]);
+                assert_eq!(&answer[12..query.len()], &query[12..]);
+                assert_eq!(answer[3] & 15, 0);
+            }
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn verify_waiter_rechecks_route_after_fill_or_timeout() {
+        // Poll the follower until it subscribes, then change the routing
+        // table before it can see a cache hit. No wall-clock races.
+        let query = named_a_query(1, &[b"Host", b"corp"]);
+        let meta = wire::parse_query_meta(&query).unwrap();
+        for manual in [false, true] {
+            for changed in [false, true] {
+                for cancel in [false, true] {
+                    let mut manager = Manager::new(vec![], &[], vec![]).unwrap();
+                    manager.scoped = Some(tokio::sync::watch::Sender::new(Vec::new()));
+                    let rules = if manual {
+                        vec![SplitRule {
+                            suffix: "corp".into(),
+                            target: SplitTarget::Upstream(0),
+                        }]
+                    } else {
+                        vec![]
+                    };
+                    let cache = Cache::new(true, 2);
+                    let leader = cache.begin_fill(&meta).unwrap();
+                    let mut wait =
+                        std::pin::pin!(resolve_query(&manager, &cache, &rules, &query, false));
+                    assert!(
+                        wait.as_mut()
+                            .poll(&mut std::task::Context::from_waker(std::task::Waker::noop()))
+                            .is_pending()
+                    );
+                    if changed {
+                        if manual {
+                            cache.invalidate(&rules);
+                        } else {
+                            manager
+                                .scoped
+                                .as_ref()
+                                .unwrap()
+                                .send_replace(vec![ScopedRoute {
+                                    suffix: "corp".into(),
+                                    interface: None,
+                                    servers: vec![],
+                                }]);
+                        }
+                    }
+                    let mut answer = query.clone();
+                    answer[2] |= 0x80;
+                    answer[7] = 1;
+                    answer
+                        .extend_from_slice(&[192, 12, 0, 1, 0, 1, 0, 0, 0, 60, 0, 4, 192, 0, 2, 1]);
+                    cache.insert(&meta, &answer);
+                    let start = tokio::time::Instant::now();
+                    if cancel {
+                        drop(leader);
+                    }
+                    let result = tokio::time::timeout(FILL_WAIT * 2, wait).await.unwrap();
+                    assert_eq!(result[3] & 15, if changed { 2 } else { 0 });
+                    assert_eq!(start.elapsed() < FILL_WAIT, cancel);
+                }
+            }
         }
     }
 
