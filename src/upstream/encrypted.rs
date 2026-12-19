@@ -488,13 +488,14 @@ impl Channel {
             state.connect_failures > 0
         };
 
-        let ips = match self.up.bootstrap_ip {
-            Some(ip) => vec![ip],
+        let resolved;
+        let ips: &[IpAddr] = match &self.up.bootstrap_ip {
+            Some(ip) => std::slice::from_ref(ip),
             None => {
                 if need_invalidate {
                     self.bootstrap.invalidate(&self.up.host);
                 }
-                within(
+                resolved = within(
                     deadline,
                     self.bootstrap.resolve(&self.up.host, self.up.ip_stack),
                 )
@@ -502,13 +503,14 @@ impl Channel {
                 .map_err(|err| {
                     self.state.lock().unwrap().backoff();
                     format!("{err}; backing off after bootstrap failure")
-                })?
+                })?;
+                &resolved
             }
         };
 
         let mut last_err = String::from("no candidate addresses");
         let count = ips.len();
-        for (index, ip) in ips.into_iter().enumerate() {
+        for (index, &ip) in ips.iter().enumerate() {
             let addr = SocketAddr::new(ip, self.up.port);
             if super::is_self_address(addr, &self.deny) {
                 last_err = format!("{addr} points back at our own listener");

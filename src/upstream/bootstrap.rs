@@ -45,7 +45,8 @@ const RETRY_AFTER_FAILURE: Duration = Duration::from_secs(30);
 type Key = (String, IpStack);
 
 struct Entry {
-    ips: Vec<IpAddr>,
+    // Readers keep their dial order even when a refresh replaces the entry.
+    ips: Arc<[IpAddr]>,
     expires: Duration,
 }
 
@@ -78,10 +79,10 @@ struct Slot {
 }
 
 enum Plan {
-    Answer(Result<Vec<IpAddr>, String>),
+    Answer(Result<Arc<[IpAddr]>, String>),
     Refresh {
         refresh: Arc<tokio::sync::Mutex<()>>,
-        stale: Option<Vec<IpAddr>>,
+        stale: Option<Arc<[IpAddr]>>,
     },
 }
 
@@ -111,9 +112,10 @@ impl Slot {
         &mut self,
         result: Result<(Vec<IpAddr>, u64), String>,
         now: Duration,
-    ) -> Result<Vec<IpAddr>, String> {
+    ) -> Result<Arc<[IpAddr]>, String> {
         match result {
             Ok((ips, ttl)) => {
+                let ips: Arc<[IpAddr]> = ips.into();
                 self.failure = None;
                 self.entry = Some(Entry {
                     ips: ips.clone(),
@@ -175,7 +177,7 @@ impl Bootstrap {
         self: &Arc<Self>,
         host: &str,
         stack: IpStack,
-    ) -> Result<Vec<IpAddr>, String> {
+    ) -> Result<Arc<[IpAddr]>, String> {
         let key = (host.to_ascii_lowercase(), stack);
         let (refresh, stale) = match self.plan(&key) {
             Plan::Answer(result) => return result,
@@ -251,7 +253,11 @@ impl Bootstrap {
 
     fn plan(&self, key: &Key) -> Plan {
         let mut slots = self.slots.lock().unwrap();
-        slots.entry(key.clone()).or_default().plan(ttl_now())
+        match slots.get_mut(key) {
+            Some(slot) => slot,
+            None => slots.entry(key.clone()).or_default(),
+        }
+        .plan(ttl_now())
     }
 
     /// Queries bootstrap servers in order; under `IpStack::Both`, queries
@@ -420,7 +426,7 @@ mod tests {
                 .entry((host.to_ascii_lowercase(), stack))
                 .or_default()
                 .entry = Some(Entry {
-                ips: ips.to_vec(),
+                ips: ips.into(),
                 expires: ttl_now() + Duration::from_secs(300),
             });
         }
@@ -506,7 +512,7 @@ mod tests {
             .entry(("dns.example".into(), IpStack::V4))
             .or_default()
             .entry = Some(Entry {
-            ips: ips.to_vec(),
+            ips: ips.into(),
             expires,
         });
     }
@@ -536,7 +542,7 @@ mod tests {
         let boot = Arc::new(Bootstrap::with_servers(vec![udp_blackhole_server().await]));
         let started = std::time::Instant::now();
         let ips = boot.resolve("dns.example", IpStack::Both).await.unwrap();
-        assert_eq!(ips, [IpAddr::V4(V4), IpAddr::V6(V6)]);
+        assert_eq!(&*ips, [IpAddr::V4(V4), IpAddr::V6(V6)]);
         // Sequential A then AAAA would spend two full UDP timeouts.
         assert!(
             started.elapsed() < UDP_TIMEOUT * 2,
@@ -559,7 +565,7 @@ mod tests {
         };
         assert!(expired, "invalidate must expire the entry, not delete it");
         let ips = boot.resolve("dns.example", IpStack::V4).await.unwrap();
-        assert_eq!(ips, cached);
+        assert_eq!(&*ips, cached);
     }
 
     #[tokio::test]
@@ -583,6 +589,32 @@ mod tests {
             started.elapsed()
         );
         assert_eq!(queries.load(Ordering::Relaxed), 1);
+    }
+
+    #[tokio::test]
+    async fn verify_bootstrap_snapshots() {
+        let boot = Arc::new(Bootstrap::with_servers(vec![]));
+        let v4 = IpAddr::V4(V4);
+        let v6 = IpAddr::V6(V6);
+        let both = [v4, v6];
+        let stacks = [
+            (IpStack::V4, &[v4][..]),
+            (IpStack::V6, &[v6][..]),
+            (IpStack::Both, &both[..]),
+        ];
+        for (stack, ips) in stacks {
+            boot.seed_test_ips("dns.example", stack, ips);
+        }
+        for (stack, ips) in stacks {
+            let first = boot.resolve("DNS.example", stack).await.unwrap();
+            let second = boot.resolve("dns.EXAMPLE", stack).await.unwrap();
+            assert!(Arc::ptr_eq(&first, &second));
+            boot.seed_test_ips("dns.example", stack, &[IpAddr::from([192, 0, 2, 2])]);
+            let replacement = boot.resolve("dns.example", stack).await.unwrap();
+            assert_eq!(first.as_ref(), ips);
+            assert_eq!(replacement.as_ref(), [IpAddr::from([192, 0, 2, 2])]);
+        }
+        assert_eq!(boot.slots.lock().unwrap().len(), 3);
     }
 
     #[tokio::test]
@@ -625,8 +657,8 @@ mod tests {
             let ips = boot.resolve("dns.example", IpStack::V4).await;
             (ips, started.elapsed())
         });
-        assert_eq!(refreshing.unwrap(), cached);
-        assert_eq!(waiting.0.unwrap(), cached);
+        assert_eq!(&*refreshing.unwrap(), cached);
+        assert_eq!(&*waiting.0.unwrap(), cached);
         assert!(waiting.1 < UDP_TIMEOUT / 2, "{:?}", waiting.1);
         assert_eq!(queries.load(Ordering::Relaxed), 1);
     }
@@ -649,7 +681,7 @@ mod tests {
 
         let started = std::time::Instant::now();
         let ips = boot.resolve("dns.example", IpStack::V4).await.unwrap();
-        assert_eq!(ips, cached);
+        assert_eq!(&*ips, cached);
         assert!(
             started.elapsed() < UDP_TIMEOUT / 2,
             "{:?}",
@@ -731,7 +763,7 @@ mod tests {
     fn stale_entry_is_servable_for_one_day_after_expiry() {
         let expires = ttl_now();
         let entry = Entry {
-            ips: vec![IpAddr::V4(V4)],
+            ips: Arc::from([IpAddr::V4(V4)]),
             expires,
         };
         assert!(!entry.is_fresh(expires));
@@ -848,7 +880,11 @@ mod tests {
 
         let failover = Arc::new(Bootstrap::with_servers(vec![servfail_srv, healthy_srv]));
         assert_eq!(
-            failover.resolve("dns.example", IpStack::V4).await.unwrap(),
+            failover
+                .resolve("dns.example", IpStack::V4)
+                .await
+                .unwrap()
+                .as_ref(),
             [IpAddr::V4(V4)]
         );
     }
@@ -873,7 +909,7 @@ mod tests {
 
         let boot = Arc::new(Bootstrap::with_servers(vec![srv0, srv1]));
         let ips = boot.resolve("dns.example", IpStack::Both).await.unwrap();
-        assert_eq!(ips, [IpAddr::V4(V4), IpAddr::V6(V6)]);
+        assert_eq!(&*ips, [IpAddr::V4(V4), IpAddr::V6(V6)]);
         assert_eq!(
             srv1_a_queries.load(Ordering::Relaxed),
             0,
@@ -901,7 +937,10 @@ mod tests {
         .await;
         let boot = Arc::new(Bootstrap::with_servers(vec![srv]));
         assert_eq!(
-            boot.resolve("dns.example", IpStack::V4).await.unwrap(),
+            boot.resolve("dns.example", IpStack::V4)
+                .await
+                .unwrap()
+                .as_ref(),
             [IpAddr::V4(V4)]
         );
         let slots = boot.slots.lock().unwrap();
@@ -923,7 +962,7 @@ mod tests {
         .await;
         let boot = Arc::new(Bootstrap::with_servers(vec![srv0]));
         let ips = boot.resolve("dns.example", IpStack::Both).await.unwrap();
-        assert_eq!(ips, [IpAddr::V4(V4)]);
+        assert_eq!(&*ips, [IpAddr::V4(V4)]);
         let slots = boot.slots.lock().unwrap();
         let ttl = slots[&("dns.example".into(), IpStack::Both)]
             .entry

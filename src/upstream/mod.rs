@@ -596,7 +596,7 @@ impl Entry {
                 let ips = bootstrap.resolve(host, *stack).await?;
                 let count = ips.len();
                 let mut last_err = None;
-                for (index, ip) in ips.into_iter().enumerate() {
+                for (index, &ip) in ips.iter().enumerate() {
                     let addr = SocketAddr::new(ip, *port);
                     if is_self_address(addr, deny) {
                         last_err = Some(format!("{addr} points back at our own listener"));
