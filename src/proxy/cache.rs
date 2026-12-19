@@ -817,8 +817,15 @@ mod tests {
         let rules = (0..512)
             .map(|i| format!("r{i:03}.test"))
             .collect::<Vec<_>>();
-        for (with_rules, split) in [(false, 0), (true, 0), (true, N / 16)] {
-            let rules = &rules[..if with_rules { rules.len() } else { 0 }];
+        for (size, split, scoped) in [
+            (0, 0, false),
+            (512, 0, false),
+            (512, N / 16, false),
+            (1, 0, true),
+            (512, 0, true),
+            (512, N / 16, true),
+        ] {
+            let rules = &rules[..size];
             let cache = Cache::new(true, N);
             let mut rows = Vec::new();
             for i in 0..N {
@@ -843,7 +850,11 @@ mod tests {
             let mut samples = [0u128; 51];
             for time in &mut samples {
                 let start = Instant::now();
-                black_box(&cache).invalidate();
+                if scoped {
+                    black_box(&cache).evict(rules);
+                } else {
+                    black_box(&cache).invalidate();
+                }
                 *time = start.elapsed().as_nanos();
                 assert_eq!(
                     cache.entries.as_ref().unwrap().lock().unwrap().lru.len(),
@@ -855,7 +866,7 @@ mod tests {
             }
             samples.sort_unstable();
             println!(
-                "invalidate entries={N} rules={} split={split} median={} ns p95={} ns",
+                "invalidate scoped={scoped} entries={N} rules={} split={split} median={} ns p95={} ns",
                 rules.len(),
                 samples[25],
                 samples[48]
