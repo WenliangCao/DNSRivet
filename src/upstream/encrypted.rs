@@ -1469,34 +1469,168 @@ mod tests {
         .expect("queries without retry budget must finish");
     }
 
-    #[test]
-    fn store_bumps_generation_and_clears_backoff_state() {
-        let mut slot = Slot::<u8> {
-            connect_failures: 3,
-            cooldown_until: Some(Instant::now()),
-            ..Slot::default()
+    #[tokio::test]
+    async fn verify_cooldown_route() {
+        let (mut manager, background) = test_manager(TestTransport::default()).await;
+        let Backend::Encrypted(channel) =
+            &mut Arc::get_mut(&mut manager.entries[0]).unwrap().backend
+        else {
+            unreachable!()
         };
-        let generation = store_live(&mut slot, 1);
-        assert_eq!(generation, 1);
-        assert_eq!(slot.connect_failures, 0);
-        assert!(slot.cooldown_until.is_none());
-        let (ex, g) = slot.lease().unwrap();
-        assert_eq!((ex, g), (1, 1));
+        let source = IpAddr::from(Ipv4Addr::LOCALHOST);
+        channel.up.bootstrap_ip = Some(source);
+        let peer = SocketAddr::new(source, channel.up.port);
+        for due in [false, true] {
+            for moved in [false, true] {
+                let (checked, expires) = {
+                    let mut slot = channel.state.lock().unwrap();
+                    slot.exchange = None;
+                    slot.backoff();
+                    slot.record_path(peer, (!moved).then_some(source));
+                    let path = slot.path.as_mut().unwrap();
+                    if due {
+                        path.checked -= ROUTE_CHECK_INTERVAL;
+                    }
+                    (path.checked, slot.cooldown_until)
+                };
+                if due && moved {
+                    // Stop before a real dial. A changed route should lift the
+                    // cooldown and allow a dial attempt, even without a lease.
+                    let _hold = channel.dial_lock.lock().await;
+                    let acquire = channel.acquire(None);
+                    let mut acquire = std::pin::pin!(acquire);
+                    assert!(
+                        acquire
+                            .as_mut()
+                            .poll(&mut Context::from_waker(std::task::Waker::noop()))
+                            .is_pending()
+                    );
+                    let slot = channel.state.lock().unwrap();
+                    assert_eq!(slot.cooldown_until, None);
+                    assert!(slot.path.is_none());
+                } else {
+                    let Err(error) = channel.acquire(None).await else {
+                        panic!("reused dead channel")
+                    };
+                    assert!(error.contains("in cooldown"));
+                    let slot = channel.state.lock().unwrap();
+                    assert_eq!(slot.cooldown_until, expires);
+                    assert_eq!(slot.path.unwrap().checked > checked, due);
+                }
+            }
+        }
+        drop(manager);
+        background.await.unwrap();
     }
 
-    /// The core race: a failure from a superseded lease must not tear down
-    /// the connection a concurrent query just established.
     #[test]
-    fn invalidate_ignores_stale_generations() {
-        let mut slot: Slot<u8> = Slot::default();
-        let old = store_live(&mut slot, 1);
-        let new = store_live(&mut slot, 2);
-        assert!(!slot.invalidate(old), "stale generation must be a no-op");
-        let (ex, g) = slot.lease().unwrap();
-        assert_eq!((ex, g), (2, new));
-        assert!(slot.invalidate(new));
-        assert!(slot.lease().is_none());
-        assert!(!slot.invalidate(new), "second invalidation is a no-op");
+    fn verify_probe_ownership() {
+        // Two attempts, either claiming generation 0/1 or dropping the guard.
+        // A new claim after drop creates a new guard for that client.
+        for trace in 0..6u32.pow(6) {
+            let slot = AtomicU64::new(NO_PIONEER);
+            let flags = [AtomicBool::new(false), AtomicBool::new(false)];
+            let mut guards = [None, None];
+            let mut owner = None;
+            let mut actions = trace;
+            for _ in 0..6 {
+                let id = actions as usize % 2;
+                let op = (actions / 2) % 3;
+                actions /= 6;
+                if op == 2 {
+                    drop(guards[id].take());
+                    if owner.is_some_and(|(i, _)| i == id) {
+                        owner = None;
+                    }
+                } else {
+                    let generation = u64::from(op);
+                    let guard = guards[id].get_or_insert(Pioneer {
+                        slot: &slot,
+                        flag: Some(&flags[id]),
+                        claimed: NO_PIONEER,
+                    });
+                    guard.claim(generation);
+                    if owner.is_none_or(|(i, _)| i == id) {
+                        owner = Some((id, generation));
+                    }
+                }
+                assert_eq!(
+                    slot.load(Ordering::SeqCst),
+                    owner.map_or(NO_PIONEER, |(_, gen_id)| gen_id)
+                );
+                for (i, flag) in flags.iter().enumerate() {
+                    assert_eq!(
+                        flag.load(Ordering::Acquire),
+                        owner.is_some_and(|(j, _)| j == i),
+                        "{trace}"
+                    );
+                }
+            }
+            drop(guards);
+            assert_eq!(slot.load(Ordering::SeqCst), NO_PIONEER);
+        }
+    }
+
+    // Replay all short sequences against the actual slot. The oracle tracks
+    // a connection identity and a failure count, independently of timestamps.
+    #[test]
+    fn verify_connection_generations() {
+        let mut stale_while_live = 0;
+        for trace in 0..6u32.pow(6) {
+            let mut slot = Slot::<u8>::default();
+            let mut generation = 0;
+            let mut live = false;
+            let mut failures = 0;
+            let mut actions = trace;
+            for _ in 0..6 {
+                let op = actions % 6;
+                actions /= 6;
+                let old_until = slot.cooldown_until;
+                match op {
+                    0 => {
+                        generation += 1;
+                        store_live(&mut slot, generation as u8);
+                        live = true;
+                        failures = 0;
+                    }
+                    1 => {
+                        slot.fail(generation, true);
+                        failures += u32::from(live);
+                        live = false;
+                    }
+                    2 => {
+                        if generation >= 2 && live {
+                            stale_while_live += 1;
+                        }
+                        slot.fail(generation.wrapping_sub(1), true);
+                        assert_eq!(slot.cooldown_until, old_until);
+                    }
+                    3 => {
+                        assert_eq!(slot.invalidate(generation), live);
+                        live = false;
+                    }
+                    4 => {
+                        slot.alive.store(false, Ordering::Release);
+                        live = false;
+                    }
+                    _ if !live => {
+                        failures += 1;
+                        let seconds = 2u64.pow(failures).min(32);
+                        assert_eq!(slot.backoff(), Duration::from_secs(seconds));
+                    }
+                    _ => {}
+                }
+                assert_eq!(
+                    slot.lease(),
+                    live.then_some((generation as u8, generation)),
+                    "{trace}"
+                );
+                assert_eq!(slot.generation, generation);
+                assert_eq!(slot.connect_failures, failures);
+                assert_eq!(slot.cooldown_until.is_some(), failures > 0);
+            }
+        }
+        assert!(stale_while_live > 0);
     }
 
     #[test]
@@ -1621,17 +1755,6 @@ mod tests {
         };
         assert_eq!(slot.drop_if_slept(stepped), None);
         assert!(slot.lease().is_some());
-    }
-
-    #[test]
-    fn backoff_grows_exponentially_and_caps() {
-        let mut slot: Slot<u8> = Slot::default();
-        assert_eq!(slot.backoff(), Duration::from_secs(2));
-        assert_eq!(slot.backoff(), Duration::from_secs(4));
-        for _ in 0..10 {
-            slot.backoff();
-        }
-        assert_eq!(slot.backoff(), Duration::from_secs(32));
     }
 
     #[test]
