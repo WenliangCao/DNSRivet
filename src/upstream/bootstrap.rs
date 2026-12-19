@@ -72,6 +72,9 @@ struct Slot {
     failure: Option<Failure>,
     /// Held for the whole lookup so one refresh runs per key at a time.
     refresh: Arc<tokio::sync::Mutex<()>>,
+    // Only the owner of refresh can register a lookup. Reset drops its
+    // sender to retire both the pending I/O and the right to publish.
+    active: Option<tokio::sync::oneshot::Sender<()>>,
 }
 
 enum Plan {
@@ -193,6 +196,8 @@ impl Bootstrap {
                 guard
             }
         };
+        let (active, retired) = tokio::sync::oneshot::channel();
+        self.slots.lock().unwrap().get_mut(&key).unwrap().active = Some(active);
         // A full failed lookup outlasts typical upstream timeouts. Run it as
         // its own task so a cancelled caller still records the outcome, which
         // is what lets later callers use stale addresses and the retry pause.
@@ -200,9 +205,18 @@ impl Bootstrap {
         let host = host.to_owned();
         tokio::spawn(async move {
             let _refreshing = refreshing;
-            let result = this.lookup(&host, stack).await;
+            const RETIRED: &str = "network changed during bootstrap";
+            let result = tokio::select! {
+                biased;
+                _ = retired => return Err(RETIRED.into()),
+                result = this.lookup(&host, stack) => result,
+            };
             let mut slots = this.slots.lock().unwrap();
-            slots.entry(key).or_default().record(result, ttl_now())
+            let slot = slots.get_mut(&key).unwrap();
+            // Reset may have raced with the final poll. The refresh guard
+            // excludes another registration until this task returns.
+            slot.active.take().ok_or(RETIRED)?;
+            slot.record(result, ttl_now())
         })
         .await
         .unwrap_or_else(|err| Err(format!("bootstrap refresh aborted: {err}")))
@@ -211,23 +225,26 @@ impl Bootstrap {
     /// Force re-resolution after connect failures (host may have moved).
     /// The old addresses stay cached as a fallback if re-resolution fails.
     pub fn invalidate(&self, host: &str) {
-        let host = host.to_ascii_lowercase();
-        let now = ttl_now();
-        for ((name, _), slot) in self.slots.lock().unwrap().iter_mut() {
-            if *name == host
-                && let Some(entry) = &mut slot.entry
-            {
-                entry.expires = entry.expires.min(now);
-            }
-        }
+        self.expire(host, false);
     }
 
     /// A new network should not inherit the old network's failure pause.
     pub fn reset(&self, host: &str) {
-        self.invalidate(host);
+        self.expire(host, true);
+    }
+
+    fn expire(&self, host: &str, network_changed: bool) {
+        let now = ttl_now();
         for ((name, _), slot) in self.slots.lock().unwrap().iter_mut() {
-            if name.eq_ignore_ascii_case(host) {
+            if !name.eq_ignore_ascii_case(host) {
+                continue;
+            }
+            if let Some(entry) = &mut slot.entry {
+                entry.expires = entry.expires.min(now);
+            }
+            if network_changed {
                 slot.failure = None;
+                slot.active = None;
             }
         }
     }
@@ -763,6 +780,57 @@ mod tests {
         msg.metadata.message_type = MessageType::Response;
         msg.metadata.response_code = rcode;
         msg.to_vec().unwrap()
+    }
+
+    #[tokio::test]
+    async fn verify_bootstrap_reset() {
+        // An old-network packet may be waiting on the socket when reset
+        // runs. A later success must not publish stale addresses, nor may a
+        // later failure delay the first refresh on the new network.
+        for fail in [false, true] {
+            for delivered in [false, true] {
+                let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+                let boot = Arc::new(Bootstrap::with_servers(vec![socket.local_addr().unwrap()]));
+                let client = boot.clone();
+                let first =
+                    tokio::spawn(async move { client.resolve("dns.example", IpStack::V4).await });
+                let mut packet = [0u8; 512];
+                let (n, peer) = tokio::time::timeout(UDP_TIMEOUT, socket.recv_from(&mut packet))
+                    .await
+                    .unwrap()
+                    .unwrap();
+                let old = if fail {
+                    rcode_answer(&packet[..n], ResponseCode::ServFail)
+                } else {
+                    answer(&packet[..n])
+                };
+                // No scheduler yield between the old reply and the reset.
+                socket.writable().await.unwrap();
+                if delivered {
+                    socket.try_send_to(&old, peer).unwrap();
+                }
+                boot.reset("DNS.EXAMPLE");
+                if !delivered {
+                    socket.try_send_to(&old, peer).unwrap();
+                }
+                let result = tokio::time::timeout(UDP_TIMEOUT / 2, first)
+                    .await
+                    .unwrap()
+                    .unwrap();
+                assert!(result.is_err(), "old answer escaped {result:?}");
+                assert!(!boot.has_active_failure("dns.example", IpStack::V4));
+                let fresh = async {
+                    let (n, peer) = socket.recv_from(&mut packet).await.unwrap();
+                    socket.send_to(&answer(&packet[..n]), peer).await.unwrap();
+                };
+                let (ips, ()) = tokio::time::timeout(UDP_TIMEOUT, async {
+                    tokio::join!(boot.resolve("dns.example", IpStack::V4), fresh)
+                })
+                .await
+                .unwrap();
+                assert_eq!(&ips.unwrap()[..], &[IpAddr::V4(V4)]);
+            }
+        }
     }
 
     #[tokio::test]
