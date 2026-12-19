@@ -8,7 +8,7 @@ description: Run when changing DNSRivet cache fill coalescing, TCP frame parsing
 ## Target and harm
 
 The target is src/proxy/cache.rs Cache::begin_fill and Fill::drop, plus
-src/proxy/mod.rs read_query, buffered_query, tcp_conn, and route-aware Miss::forward, plus src/wire.rs suffix matching and src/upstream/legacy.rs connected UDP transactions. A violation can
+src/proxy/mod.rs read_query, buffered_query, tcp_conn, and route-aware Miss::forward, plus src/wire.rs suffix matching, src/upstream/legacy.rs connected UDP transactions, and src/upstream/encrypted.rs Slot and Pioneer state. A violation can
 let two upstream requests fill one cache key, leave a waiter asleep after its
 leader is cancelled, reuse a response under a new route, or consume a partial TCP frame as a complete DNS query. A mismatch in suffix
 matching can route a DNS-SD name to the wrong resolver, and a reused UDP
@@ -53,6 +53,7 @@ ordinary example tests.
 * upstream::bootstrap::tests::verify_candidate_order exhausts 21,845 short
   address lists and checks IPv4 preference, stable within-family order, and
   removal of every repeated address, including non-adjacent repeats.
+* upstream::encrypted::tests::verify_connection_generations exhausts 46,656 six-step slot traces, while verify_probe_ownership exhausts 46,656 probe claim and release traces. verify_cooldown_route checks all four due or not-due and moved or stable route cases.
 * osdns::macos::tests::verify_restore_inventories enumerates five service
   inventories before, during, and after restoration, four write or location
   faults, and checks that the real restore_at function either removes a fully
@@ -72,13 +73,15 @@ unbounded theorem is not claimed.
 
 ## Negative check and maintenance
 
-The check must be able to fail. On a scratch copy, remove the call that
-removes self.key from the pending map in Fill::drop. The
-verify_fill_lifetimes property then fails on a leader release because the
-pending map remains occupied. Restore the line and rerun the script before
-committing.
+The check must be able to fail. In a detached worktree, replace the call that
+removes self.key from the pending map in Fill::drop with a held lock that does
+not mutate the map. The real production run then fails
+verify_fill_lifetimes and verify_waiter_rechecks_route_after_fill_or_timeout
+because the pending entry survives leader release. Restore the line, remove
+the detached worktree, and rerun the script before committing. The
+2026-12-19 negative run produced those two counterexamples.
 
-The coverage was last synchronized with commit 0ed3cee. If a change touches
+The coverage was last synchronized with commit 5d29800. If a change touches
 the listed functions, rerun the script, inspect the state space and bounds,
 and move this commit reference forward only after the coverage still describes
 the code. Read this file before modifying the verification itself.
