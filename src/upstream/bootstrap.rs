@@ -305,8 +305,7 @@ impl Bootstrap {
             }
         }
         if !ips.is_empty() {
-            ips.sort_by_key(|ip| ip.is_ipv6()); // prefer v4 dial order
-            ips.dedup();
+            order_candidates(&mut ips);
             let max_ttl = if a_errored || aaaa_errored {
                 PARTIAL_TTL_SECS
             } else {
@@ -318,6 +317,20 @@ impl Bootstrap {
         }
         Err(format!("bootstrap failed: {last_err}"))
     }
+}
+
+fn order_candidates(ips: &mut Vec<IpAddr>) {
+    // Prefer IPv4 while preserving the resolver's order within each family.
+    // Even non-adjacent repeats must consume just one share of the deadline.
+    ips.sort_by_key(IpAddr::is_ipv6);
+    let mut unique = 0;
+    for index in 0..ips.len() {
+        if !ips[..unique].contains(&ips[index]) {
+            ips.swap(unique, index);
+            unique += 1;
+        }
+    }
+    ips.truncate(unique);
 }
 
 fn ordered_servers(servers: &[SocketAddr], stack: IpStack) -> Vec<SocketAddr> {
@@ -521,6 +534,41 @@ mod tests {
     async fn dead_server() -> SocketAddr {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         listener.local_addr().unwrap()
+    }
+
+    #[test]
+    fn verify_candidate_order() {
+        // Every word of length 0..=7 over two IPv4 and two IPv6 addresses.
+        let addresses = [
+            IpAddr::V4(V4),
+            IpAddr::from([192, 0, 2, 2]),
+            IpAddr::V6(V6),
+            IpAddr::V6(Ipv6Addr::LOCALHOST),
+        ];
+        let mut cases = 0;
+        for n in 0..=7 {
+            for mut word in 0..4usize.pow(n) {
+                let mut ips: Vec<_> = (0..n)
+                    .map(|_| {
+                        let ip = addresses[word % 4];
+                        word /= 4;
+                        ip
+                    })
+                    .collect();
+                let mut expected = Vec::new();
+                for ipv6 in [false, true] {
+                    for &ip in &ips {
+                        if ip.is_ipv6() == ipv6 && !expected.contains(&ip) {
+                            expected.push(ip);
+                        }
+                    }
+                }
+                order_candidates(&mut ips);
+                assert_eq!(ips, expected);
+                cases += 1;
+            }
+        }
+        assert_eq!(cases, 21845);
     }
 
     #[test]
