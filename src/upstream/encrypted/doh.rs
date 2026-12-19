@@ -211,7 +211,7 @@ async fn response<E: Into<NetError>>(
             return Err(NetError::Message("invalid aged DNS response"));
         }
     }
-    Ok(DnsResponse::from_buffer(bytes.to_vec())?)
+    Ok(DnsResponse::from_buffer(bytes.into())?)
 }
 
 /// RFC 9111 §§1.2.2, 5.1. Use the first value, ignore invalid syntax and
