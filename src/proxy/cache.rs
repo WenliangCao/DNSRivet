@@ -408,60 +408,69 @@ mod tests {
     }
 
     #[test]
-    fn sleep_advances_the_ttl_even_without_intermediate_queries() {
-        let meta = wire::parse_query_meta(&query(1)).unwrap();
-        let cache = Cache::new(true, 1);
-        cache.insert(&meta, &response(1, 60));
-        let inserted = cache
-            .entries
-            .as_ref()
-            .unwrap()
-            .lock()
-            .unwrap()
-            .peek(meta.key())
-            .unwrap()
-            .aged_at;
-        let mut output = Vec::new();
-        let awake = inserted + Duration::from_secs(10);
-        assert!(cache.get_into_at(&meta, [0, 1], &mut output, || awake));
-        assert_eq!(wire::cache_ttl(&output, 1), Some(50));
-        assert!(cache.get_into_at(&meta, [0, 1], &mut output, || awake
-            + Duration::from_secs(5)));
-        assert_eq!(wire::cache_ttl(&output, 1), Some(45));
-        assert!(!cache.get_into_at(&meta, [0, 1], &mut output, || awake
-            + Duration::from_secs(3600)));
-        assert!(cache.get(&meta, [0, 2]).is_none());
-    }
-
-    #[test]
-    fn repeated_aging_never_extends_the_original_expiry() {
-        let meta = wire::parse_query_meta(&query(1)).unwrap();
-        let cache = Cache::new(true, 1);
-        cache.insert(&meta, &response(1, 2));
-        let initial = ttl_now() - Duration::from_millis(1500);
-        cache
-            .entries
-            .as_ref()
-            .unwrap()
-            .lock()
-            .unwrap()
-            .get_mut(meta.key())
-            .unwrap()
-            .aged_at = initial;
-        assert_eq!(
-            wire::cache_ttl(&cache.get(&meta, [0, 1]).unwrap(), 1),
-            Some(1)
-        );
-        {
-            let mut entries = cache.entries.as_ref().unwrap().lock().unwrap();
-            let entry = entries.get_mut(meta.key()).unwrap();
-            assert_eq!(
-                entry.aged_at + Duration::from_secs(u64::from(entry.ttl)),
-                initial + Duration::from_secs(2)
-            );
-            entry.aged_at -= Duration::from_millis(600);
+    fn verify_cache_age() {
+        // The oracle always ages from insertion, never from the previous hit.
+        let meta = wire::parse_query_meta(&edns_query(1, 1232)).unwrap();
+        let opt = wire::minimal_opt(0);
+        let mut hits = 0;
+        let mut expired = 0;
+        let gaps = [
+            0,
+            1,
+            499_999_999,
+            500_000_000,
+            999_999_999,
+            1_000_000_000,
+            1_000_000_001,
+            1_500_000_000,
+            10_000_000_000,
+            3_600_000_000_000,
+            86_400_000_000_000,
+        ];
+        for ttl in [1, 2, 3, 60, 86_400, i32::MAX as u32] {
+            let lifetime = Duration::from_secs(ttl.min(86_400).into());
+            let mut answer = response_with_records(1, ttl, 2);
+            let second = answer.len() - 10;
+            answer[second..second + 4].copy_from_slice(&(i32::MAX as u32).to_be_bytes());
+            answer[11] = 1;
+            answer.extend_from_slice(&opt);
+            let cache = Cache::new(true, 1);
+            let entries = cache.entries.as_ref().unwrap();
+            for sequence in 0..gaps.len().pow(3) {
+                cache.insert(&meta, &answer);
+                let start = entries.lock().unwrap().peek(meta.key()).unwrap().aged_at;
+                let mut elapsed = Duration::ZERO;
+                let mut output = vec![0xab];
+                for step in 0..3 {
+                    let gap = gaps[sequence / gaps.len().pow(step) % gaps.len()];
+                    elapsed += Duration::from_nanos(gap);
+                    let before = output.clone();
+                    let hit = cache.get_into_at(&meta, [0, 1], &mut output, || start + elapsed);
+                    assert_eq!(hit, elapsed < lifetime, "{ttl} {sequence} {step}");
+                    if !hit {
+                        assert_eq!(output, before);
+                        assert!(entries.lock().unwrap().is_empty());
+                        expired += 1;
+                        continue;
+                    }
+                    let mut expected = answer.clone();
+                    for (at, initial) in [(second - 16, ttl), (second, i32::MAX as u32)] {
+                        let remaining = initial - elapsed.as_secs() as u32;
+                        expected[at..at + 4].copy_from_slice(&remaining.to_be_bytes());
+                    }
+                    assert_eq!(output, expected);
+                    let entries = entries.lock().unwrap();
+                    let entry = entries.peek(meta.key()).unwrap();
+                    assert_eq!(
+                        entry.aged_at + Duration::from_secs(entry.ttl.into()),
+                        start + lifetime
+                    );
+                    hits += 1;
+                }
+            }
         }
-        assert!(cache.get(&meta, [0, 2]).is_none());
+        assert_eq!(hits + expired, 6 * 11usize.pow(3) * 3);
+        assert!(hits > 0 && expired > 0);
     }
 
     #[test]
@@ -482,21 +491,6 @@ mod tests {
             cache.insert(&meta, &complete[..end]);
             assert!(cache.get(&meta, [0, 1]).is_none());
         }
-    }
-
-    #[test]
-    fn expired_entries_are_removed() {
-        let cache = Cache::new(true, 2);
-        let query = query(1);
-        let meta = wire::parse_query_meta(&query).unwrap();
-        cache.insert(&meta, &response(1, 60));
-        let mut entries = cache.entries.as_ref().unwrap().lock().unwrap();
-        let entry = entries.get_mut(meta.key()).unwrap();
-        entry.ttl = 1;
-        entry.aged_at = ttl_now() - Duration::from_secs(2);
-        drop(entries);
-        assert!(cache.get(&meta, [0, 1]).is_none());
-        assert!(cache.entries.as_ref().unwrap().lock().unwrap().is_empty());
     }
 
     #[test]
