@@ -43,13 +43,16 @@ class Responder(asyncio.DatagramProtocol):
         self.transport = transport
         self.queries = 0
         self.delay = 0
+        self.held = None
 
     def datagram_received(self, packet, peer):
         if packet[2:13] != QUERY[2:13] or packet[18:] != QUERY[18:]:
             raise ValueError("unexpected benchmark query")
         self.queries += 1
         reply = packet[:2] + ANSWER[2:12] + packet[12:] + ANSWER[len(QUERY):]
-        if self.delay:
+        if self.held is not None:
+            self.held.put_nowait((reply, peer))
+        elif self.delay:
             asyncio.get_running_loop().call_later(self.delay, self.transport.sendto, reply, peer)
         else:
             self.transport.sendto(reply, peer)
@@ -113,7 +116,49 @@ async def daemon(binary, upstreams, cached, directory):
                 result["peak_rss_kib"] = usage.ru_maxrss / 1024 if os.uname().sysname == "Darwin" else usage.ru_maxrss
 
 
+def rss_kib(pid):
+    return int(subprocess.check_output(["ps", "-o", "rss=", "-p", str(pid)], text=True))
+
+
+async def inflight(binary, concurrency, responder, client, directory):
+    """Measure resident growth with exactly N transactions awaiting replies."""
+    upstream = responder.transport.get_extra_info("sockname")[1]
+    async with daemon(binary, [upstream], False, directory) as (pid, port, _):
+        await asyncio.wait_for(client.exchange(port, 0), 5)
+        idle = rss_kib(pid)
+        responder.held = asyncio.Queue()
+        replies = []
+        requests = []
+        try:
+            # Wait for each group to reach the upstream so kernel queue sizes
+            # don't become the limiting factor. Release before the 1 s retry.
+            async with asyncio.timeout(0.9):
+                for start in range(0, concurrency, 32):
+                    for i in range(start, min(start + 32, concurrency)):
+                        template = QUERY[:13] + f"{i:05x}".encode() + QUERY[18:]
+                        requests.append(asyncio.create_task(client.exchange(port, i + 1, template)))
+                    while len(replies) < len(requests):
+                        replies.append(await responder.held.get())
+                if len({reply[13:18] for reply, _ in replies}) != concurrency:
+                    raise ValueError("expected distinct outstanding names")
+                busy = rss_kib(pid)
+                for start in range(0, concurrency, 32):
+                    for reply, peer in replies[start:start + 32]:
+                        responder.transport.sendto(reply, peer)
+                    await asyncio.gather(*requests[start:start + 32])
+                if not responder.held.empty():
+                    raise ValueError("unexpected retransmission")
+        finally:
+            responder.held = None
+            for request in requests:
+                request.cancel()
+            await asyncio.gather(*requests, return_exceptions=True)
+    return {"idle_kib": idle, "busy_kib": busy, "growth_kib": busy - idle, "forwarded": len(replies)}
+
+
 async def run_case(binary, mode, concurrency, queries, responder, client, directory):
+    if mode == "inflight":
+        return await inflight(binary, concurrency, responder, client, directory)
     upstream = responder.transport.get_extra_info("sockname")[1]
     # The second responder shares the same endpoint; a healthy primary must
     # receive exactly one forwarded copy, never speculative background traffic.
@@ -169,7 +214,7 @@ async def run_case(binary, mode, concurrency, queries, responder, client, direct
             120 + (queries // concurrency) * responder.delay * 2,
         )
         elapsed = time.perf_counter_ns() - started
-        rss = int(subprocess.check_output(["ps", "-o", "rss=", "-p", str(pid)], text=True))
+        rss = rss_kib(pid)
     expected = 1 if cached else queries + 1
     forwarded = responder.queries - before - 1  # exclude warmup
     if mode == "burst":
@@ -224,14 +269,15 @@ async def benchmark(args):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--binary", action="append", required=True, help="LABEL=PATH; repeat to compare")
-    parser.add_argument("--mode", nargs="+", choices=["cached", "tcp-cached", "legacy1", "legacy2", "burst", "pipeline"], default=["cached", "legacy1", "legacy2"])
+    parser.add_argument("--mode", nargs="+", choices=["cached", "tcp-cached", "legacy1", "legacy2", "burst", "pipeline", "inflight"], default=["cached", "legacy1", "legacy2"])
     parser.add_argument("--concurrency", nargs="+", type=int, default=[1, 32])
     parser.add_argument("--queries", type=int, default=20000)
     parser.add_argument("--samples", type=int, default=3)
     parser.add_argument("--json", help="also save measurements to this file")
     args = parser.parse_args()
-    if args.queries < 1 or args.samples < 1 or any(not 1 <= n <= 128 for n in args.concurrency):
-        parser.error("positive query/sample counts and concurrency between 1 and 128 are required")
+    limit = 512 if args.mode == ["inflight"] else 128
+    if args.queries < 1 or args.samples < 1 or any(not 1 <= n <= limit for n in args.concurrency):
+        parser.error(f"positive query/sample counts and concurrency between 1 and {limit} are required")
     # Each TCP worker owns one persistent connection. UDP workers share a socket.
     if "burst" in args.mode and args.queries > min(args.concurrency) * 2**20:
         parser.error("burst supports at most 2^20 distinct names")
