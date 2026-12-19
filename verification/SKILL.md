@@ -78,7 +78,7 @@ verify_fill_lifetimes property then fails on a leader release because the
 pending map remains occupied. Restore the line and rerun the script before
 committing.
 
-The coverage was last synchronized with commit c577c93. If a change touches
+The coverage was last synchronized with commit c37103d. If a change touches
 the listed functions, rerun the script, inspect the state space and bounds,
 and move this commit reference forward only after the coverage still describes
 the code. Read this file before modifying the verification itself.
