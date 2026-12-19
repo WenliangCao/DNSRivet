@@ -426,7 +426,15 @@ async fn read_query(
 /// RFC 7766. Only this task can write. Never resume a connection after a
 /// partial write fails. Each queued answer owns its permit until written.
 async fn tcp_conn(mut stream: TcpStream, resolver: Arc<Resolver>) -> std::io::Result<()> {
-    let (reader, mut writer) = stream.split();
+    let (reader, writer) = stream.split();
+    serve_tcp(reader, writer, resolver).await
+}
+
+async fn serve_tcp(
+    reader: impl tokio::io::AsyncRead + Unpin,
+    mut writer: impl tokio::io::AsyncWrite + Unpin,
+    resolver: Arc<Resolver>,
+) -> std::io::Result<()> {
     let mut reader = tokio::io::BufReader::with_capacity(MAX_QUERY_SIZE + 2, reader);
     let mut pending = tokio::task::JoinSet::<(Vec<u8>, tokio::sync::OwnedSemaphorePermit)>::new();
     let mut query = Vec::new();
@@ -1197,130 +1205,45 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
-    async fn tcp_write_timeout_prevents_subsequent_frames() {
-        // Unresponsive upstream with 11s timeout: marker query finishes after 10s write timeout.
-        let upstream = UdpSocket::bind("127.0.0.1:0").await.unwrap();
-        let addr = upstream.local_addr().unwrap();
-        let manager = Arc::new(
-            Manager::new(
-                vec![Upstream {
-                    name: "blackhole".into(),
-                    proto: Proto::Legacy,
-                    host: addr.ip().to_string(),
-                    port: addr.port(),
-                    path: String::new(),
-                    bootstrap_ip: Some(addr.ip()),
-                    timeout_ms: 11_000,
-                    ip_stack: IpStack::Both,
-                }],
-                &[],
-                Vec::new(),
-            )
-            .unwrap(),
-        );
-
-        let cache = Cache::new(true, 4);
-        let cached_query = vec![0, 1, 1, 0, 0, 1, 0, 0, 0, 0, 0, 0, 1, b'a', 0, 0, 1, 0, 1];
-        let meta = wire::parse_query_meta(&cached_query).unwrap();
-        let mut big_answer = cached_query.clone();
-        big_answer[2] = 0x81;
-        big_answer[3] = 0x80;
-        // 250 A records = 4,019 bytes (fits Cache::insert's 4,096-byte cap).
-        let rrs: u16 = 250;
-        big_answer[6..8].copy_from_slice(&rrs.to_be_bytes());
-        for _ in 0..rrs {
-            big_answer.extend_from_slice(&[0xc0, 12, 0, 1, 0, 1, 0, 0, 0, 60, 0, 4, 192, 0, 2, 1]);
-        }
-        cache.insert(&meta, &big_answer);
-
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        nix::sys::socket::setsockopt(&listener, nix::sys::socket::sockopt::SndBuf, &1024).unwrap();
-        nix::sys::socket::setsockopt(&listener, nix::sys::socket::sockopt::RcvBuf, &1024).unwrap();
-        let sock = tokio::net::TcpSocket::new_v4().unwrap();
-        nix::sys::socket::setsockopt(&sock, nix::sys::socket::sockopt::RcvBuf, &1024).unwrap();
-        let mut client = sock.connect(listener.local_addr().unwrap()).await.unwrap();
-        let (stream, _) = listener.accept().await.unwrap();
-        let serving = tokio::spawn(tcp_conn(
-            stream,
-            test_resolver(manager, cache, Arc::new(Semaphore::new(64))),
-        ));
-
-        // Send 1 uncached marker query (11s timeout) + 300 cached ~4 KiB responses (~1.2 MiB).
-        let mut batch = Vec::new();
-        let marker_query = vec![
-            0x99, 0x99, 1, 0, 0, 1, 0, 0, 0, 0, 0, 0, 1, b'b', 0, 0, 1, 0, 1,
-        ];
-        batch.extend_from_slice(&tcp_frame(&marker_query, marker_query.clone()));
-        for id in 1..=300u16 {
-            let mut q = cached_query.clone();
-            q[..2].copy_from_slice(&id.to_be_bytes());
-            batch.extend_from_slice(&tcp_frame(&q, q.clone()));
-        }
-        client.write_all(&batch).await.unwrap();
-
-        // Wait until tcp_conn has read marker_query and let cached writers fill the socket buffer.
-        let mut probe = [0u8; 64];
-        upstream.recv_from(&mut probe).await.unwrap();
-        for _ in 0..1024 {
-            tokio::task::yield_now().await;
-        }
-
-        // Keep the read loop alive past t=10s by sending an ignored QR=1 packet at t=5s.
-        tokio::time::advance(Duration::from_secs(5)).await;
-        tokio::task::yield_now().await;
-        let mut keepalive = cached_query.clone();
-        keepalive[2] |= 0x80;
-        client
-            .write_all(&tcp_frame(&keepalive, keepalive.clone()))
-            .await
-            .unwrap();
-
-        // Advance to t=10.5s so the blocked cached frame hits TCP_IDLE_TIMEOUT (10s) first,
-        // then advance to t=11.5s so marker_query's 11s timeout fires and tries to write.
-        tokio::time::advance(Duration::from_millis(5_500)).await;
-        tokio::task::yield_now().await;
-        tokio::time::advance(Duration::from_secs(1)).await;
-        tokio::task::yield_now().await;
-        let _ = client.shutdown().await;
-
-        let mut received = Vec::new();
-        let mut buf = [0u8; 8192];
-        while let Ok(n) = client.read(&mut buf).await {
-            if n == 0 {
-                break;
+    async fn verify_tcp_write_timeout() {
+        // An outstanding miss must never be spliced into a partial write.
+        // Bound the sink itself instead of relying on OS socket buffer sizes
+        // or advancing a paused clock while real loopback I/O is pending.
+        let manager = Arc::new(Manager::new(vec![], &[], vec![]).unwrap());
+        let marker = named_a_query(0x9999, &[b"b"]);
+        let first = multi_question_query();
+        let mut second = first.clone();
+        second[..2].copy_from_slice(&[0, 2]);
+        for inline in [false, true] {
+            let mut input = tcp_frame(&marker, marker.clone());
+            let mut expected = Vec::new();
+            if inline {
+                for q in [&first, &second] {
+                    append_frame(&mut input, q);
+                    append_frame(&mut expected, &formerr(q));
+                }
+            } else {
+                append_frame(&mut expected, &wire::servfail_response(&marker));
             }
-            received.extend_from_slice(&buf[..n]);
+            for cut in 0..expected.len() {
+                let permits = Arc::new(Semaphore::new(3));
+                let resolver =
+                    test_resolver(manager.clone(), Cache::new(false, 0), permits.clone());
+                let (mut writer, mut sink) = tokio::io::duplex(cut + 1);
+                writer.write_u8(0).await.unwrap(); // allow zero bytes of progress
+                let serving = serve_tcp(input.as_slice(), writer, resolver);
+                let result =
+                    tokio::time::timeout(TCP_IDLE_TIMEOUT + Duration::from_secs(1), serving)
+                        .await
+                        .expect("write timeout did not close the connection");
+                assert_eq!(result.unwrap_err().kind(), std::io::ErrorKind::TimedOut);
+                let mut bytes = Vec::new();
+                sink.read_to_end(&mut bytes).await.unwrap();
+                assert_eq!(&bytes[1..], &expected[..cut]);
+                tokio::task::yield_now().await;
+                assert_eq!(permits.available_permits(), 3);
+            }
         }
-
-        let frame_len = 2 + big_answer.len();
-        assert!(
-            received.len() < 300 * frame_len,
-            "expected write timeout to stop remaining frames, got {} bytes",
-            received.len()
-        );
-        let complete = received.len() / frame_len;
-        for i in 0..complete {
-            let frame = &received[i * frame_len..(i + 1) * frame_len];
-            let len = u16::from_be_bytes([frame[0], frame[1]]) as usize;
-            assert_eq!(len, big_answer.len());
-            let id = u16::from_be_bytes([frame[2], frame[3]]);
-            assert!((1..=300).contains(&id), "unexpected frame id {id:#x}");
-            assert_eq!(&frame[4..], &big_answer[2..]);
-        }
-        let tail = &received[complete * frame_len..];
-        if tail.len() >= 2 {
-            assert_eq!(
-                u16::from_be_bytes([tail[0], tail[1]]) as usize,
-                big_answer.len(),
-                "trailing partial frame must be the interrupted big frame, not marker"
-            );
-        }
-        if tail.len() >= 4 {
-            let id = u16::from_be_bytes([tail[2], tail[3]]);
-            assert!((1..=300).contains(&id), "unexpected tail frame id {id:#x}");
-            assert_eq!(&tail[4..], &big_answer[2..2 + tail.len() - 4]);
-        }
-        assert!(serving.await.is_ok(), "tcp_conn task must not panic");
     }
 
     #[tokio::test]
