@@ -123,16 +123,23 @@ async fn exchange_udp(
     // One extra byte detects OS-level truncation without a 64 KiB allocation
     // per query. Never forward a clipped datagram with TC left clear.
     const MAX_UDP_RESPONSE: usize = 4096;
-    let mut buf = vec![0u8; MAX_UDP_RESPONSE + 1];
     loop {
-        let n = tokio::select! {
+        tokio::select! {
             biased;
-            received = sock.recv(&mut buf) => received.map_err(|e| e.to_string())?,
+            ready = sock.readable() => ready.map_err(|e| e.to_string())?,
             () = &mut retry, if !resent => {
                 sock.send(&outbound).await.map_err(|e| e.to_string())?;
                 resent = true;
                 continue;
             }
+        };
+        // Keep scratch space on the stack for a single nonblocking read.
+        // No heap-backed 4 KiB buffer remains in memory while an upstream is silent.
+        let mut buf = [0; MAX_UDP_RESPONSE + 1];
+        let n = match sock.try_recv(&mut buf) {
+            Ok(n) => n,
+            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => continue,
+            Err(e) => return Err(e.to_string()),
         };
         // Accept only a datagram matching our ID and our question (RFC 5452);
         // keep waiting on anything else so the genuine reply can still arrive.
@@ -140,7 +147,7 @@ async fn exchange_udp(
             && buf[..2] == outbound[..2]
             && crate::wire::validate_response(query, &buf[..n]).is_ok()
         {
-            buf.truncate(n);
+            let mut buf = buf[..n].to_vec();
             if n > MAX_UDP_RESPONSE {
                 crate::wire::truncate_to(&mut buf, MAX_UDP_RESPONSE, query);
                 // A compressed question can refer into bytes truncation removes
