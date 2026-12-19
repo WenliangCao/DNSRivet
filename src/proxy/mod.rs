@@ -655,7 +655,7 @@ async fn resolve_query(
 
 impl Miss {
     async fn forward(
-        self,
+        &self,
         manager: &Manager,
         cache: &Cache,
         query: &[u8],
@@ -805,6 +805,35 @@ mod tests {
         query.extend_from_slice(&[1, b'a', 0, 0, 1, 0, 1]);
         query.extend_from_slice(&[1, b'b', 0, 0, 1, 0, 1]);
         query
+    }
+
+    #[test]
+    #[ignore = "measure the forwarding state retained while a request is pending"]
+    fn benchmark_forwarding_size() {
+        let resolver = test_resolver(
+            Arc::new(Manager::new(vec![], &[], vec![]).unwrap()),
+            Cache::new(true, 1),
+            Arc::new(Semaphore::new(1)),
+        );
+        let query = named_a_query(0, &[b"bench", b"invalid"]);
+        let miss = lookup(
+            &resolver.manager,
+            &resolver.cache,
+            &[],
+            &query,
+            false,
+            &mut Vec::new(),
+        )
+        .unwrap();
+        let forwarding = async move {
+            miss.forward(&resolver.manager, &resolver.cache, &query, false)
+                .await
+        };
+        let miss_size = std::mem::size_of::<Miss>();
+        let forwarding_size = std::mem::size_of_val(&forwarding);
+        eprintln!("miss={miss_size} borrowed forwarding={forwarding_size} bytes");
+        assert!(miss_size <= 320);
+        assert!(forwarding_size <= 2_408);
     }
 
     #[test]
