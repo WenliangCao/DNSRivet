@@ -563,6 +563,38 @@ mod tests {
         }
     }
 
+    #[test]
+    #[ignore = "manual lookup benchmark including query parsing and output reuse"]
+    fn benchmark_cache_lookup() {
+        use std::hint::black_box;
+        let cache = Cache::new(true, 4096);
+        let mut output = Vec::with_capacity(4096);
+        for labels in [vec![5, 7], vec![63, 63, 63, 61]] {
+            let mut q = query(1);
+            let mut name = Vec::new();
+            for len in labels {
+                name.push(len);
+                name.resize(name.len() + usize::from(len), b'A');
+            }
+            q.splice(12..14, name);
+            let mut reply = response(1, 120);
+            reply.splice(12..15, q[12..q.len() - 4].iter().copied());
+            cache.insert(&cache.query_meta(&q).unwrap(), &reply);
+            let mut samples = [0.0; 7];
+            for sample in &mut samples {
+                let start = std::time::Instant::now();
+                for _ in 0..250_000 {
+                    let meta = cache.query_meta(black_box(&q)).unwrap();
+                    assert!(cache.get_into(&meta, [0, 2], &mut output));
+                    black_box(&output);
+                }
+                *sample = start.elapsed().as_nanos() as f64 / 250_000.0;
+            }
+            samples.sort_by(f64::total_cmp);
+            println!("parse + hit bytes={} median={:.1} ns", q.len(), samples[3]);
+        }
+    }
+
     /// Run with `cargo test --release benchmark_cache_hits -- --ignored --nocapture`.
     #[test]
     #[ignore = "manual cache hot-path benchmark"]
