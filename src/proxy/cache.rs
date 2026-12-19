@@ -1,5 +1,5 @@
 use crate::ttl_now;
-use crate::wire::{self, QueryKey, QueryMeta};
+use crate::wire::{self, QueryMeta};
 use lru::LruCache;
 use std::num::NonZeroUsize;
 use std::sync::Mutex;
@@ -16,7 +16,7 @@ struct Entry {
 pub struct Cache {
     pub split_negative_ttl: Option<u32>,
     generation: AtomicU64,
-    entries: Option<Mutex<LruCache<QueryKey, Entry>>>,
+    entries: Option<Mutex<LruCache<Box<[u8]>, Entry>>>,
 }
 
 impl Cache {
@@ -83,19 +83,19 @@ impl Cache {
             return false;
         };
         let mut entries = entries.lock().unwrap();
-        let Some(entry) = entries.get_mut(&meta.key) else {
+        let Some(entry) = entries.get_mut(meta.key()) else {
             return false;
         };
         let elapsed = now().saturating_sub(entry.aged_at).as_secs();
         if elapsed >= u64::from(entry.ttl) {
-            entries.pop(&meta.key);
+            entries.pop(meta.key());
             return false;
         }
         // Age the canonical entry once per whole second, not every client copy.
         // Preserve the fractional second; resetting to now would extend TTLs.
         if elapsed > 0 {
             if !wire::adjust_ttls(&mut entry.response, elapsed) {
-                entries.pop(&meta.key);
+                entries.pop(meta.key());
                 return false;
             }
             entry.ttl -= elapsed as u32; // elapsed < ttl above
@@ -118,18 +118,18 @@ impl Cache {
     pub fn insert(&self, meta: &QueryMeta, response: &[u8]) {
         if response.len() > 4096
             || !response
-                .get(12..12 + meta.key.qname.len())
-                .is_some_and(|name| name.eq_ignore_ascii_case(&meta.key.qname))
+                .get(12..12 + meta.qname().len())
+                .is_some_and(|name| name.eq_ignore_ascii_case(meta.qname()))
         {
             return;
         }
         let Some(entries) = &self.entries else {
             return;
         };
-        let Some(policy) = wire::cache_policy(response, meta.key.qtype) else {
+        let Some(policy) = wire::cache_policy(response, meta.qtype()) else {
             return;
         };
-        if policy.opt_offset.is_some() && !meta.key.edns {
+        if policy.opt_offset.is_some() && !meta.edns() {
             return;
         }
         let mut stored: Box<[u8]> = response.into();
@@ -137,7 +137,7 @@ impl Cache {
         if let Some(offset) = policy.opt_offset {
             // Every hit shares the same EDNS presence and DO bit. Replace the
             // upstream OPT once without shifting any compression targets.
-            let opt = wire::minimal_opt(if meta.key.do_bit { 0x8000 } else { 0 });
+            let opt = wire::minimal_opt(if meta.do_bit() { 0x8000 } else { 0 });
             stored[offset..offset + opt.len()].copy_from_slice(&opt);
         }
         // RFC 2308 §§5–6: age the negative TTL, not the upstream SOA's
@@ -149,11 +149,11 @@ impl Cache {
         let mut entries = entries.lock().unwrap();
         // A concurrent miss may already have succeeded. A late failure must
         // neither replace that result nor refresh another failure's deadline.
-        if stored[3] & 15 == 2 && entries.contains(&meta.key) {
+        if stored[3] & 15 == 2 && entries.contains(meta.key()) {
             return;
         }
         entries.put(
-            meta.key.clone(),
+            meta.key().into(),
             Entry {
                 response: stored,
                 aged_at: ttl_now(),
@@ -214,7 +214,7 @@ mod tests {
             .unwrap()
             .lock()
             .unwrap()
-            .peek(&meta.key)
+            .peek(meta.key())
             .unwrap()
             .aged_at;
         let mut output = Vec::new();
@@ -310,7 +310,7 @@ mod tests {
             .unwrap()
             .lock()
             .unwrap()
-            .peek(&meta.key)
+            .peek(meta.key())
             .unwrap()
             .aged_at;
         let mut output = Vec::new();
@@ -337,7 +337,7 @@ mod tests {
             .unwrap()
             .lock()
             .unwrap()
-            .get_mut(&meta.key)
+            .get_mut(meta.key())
             .unwrap()
             .aged_at = initial;
         assert_eq!(
@@ -346,7 +346,7 @@ mod tests {
         );
         {
             let mut entries = cache.entries.as_ref().unwrap().lock().unwrap();
-            let entry = entries.get_mut(&meta.key).unwrap();
+            let entry = entries.get_mut(meta.key()).unwrap();
             assert_eq!(
                 entry.aged_at + Duration::from_secs(u64::from(entry.ttl)),
                 initial + Duration::from_secs(2)
@@ -383,7 +383,7 @@ mod tests {
         let meta = wire::parse_query_meta(&query).unwrap();
         cache.insert(&meta, &response(1, 60));
         let mut entries = cache.entries.as_ref().unwrap().lock().unwrap();
-        let entry = entries.get_mut(&meta.key).unwrap();
+        let entry = entries.get_mut(meta.key()).unwrap();
         entry.ttl = 1;
         entry.aged_at = ttl_now() - Duration::from_secs(2);
         drop(entries);
@@ -478,7 +478,7 @@ mod tests {
                 .unwrap()
                 .lock()
                 .unwrap()
-                .peek(&meta.key)
+                .peek(meta.key())
                 .unwrap()
                 .aged_at;
             let mut hit = Vec::new();
@@ -517,7 +517,7 @@ mod tests {
                     .unwrap()
                     .lock()
                     .unwrap()
-                    .get_mut(&meta.key)
+                    .get_mut(meta.key())
                     .unwrap()
                     .aged_at = ttl_now() - Duration::from_secs(1);
             }
@@ -545,7 +545,7 @@ mod tests {
                 .unwrap()
                 .lock()
                 .unwrap()
-                .get_mut(&meta.key)
+                .get_mut(meta.key())
                 .unwrap()
                 .aged_at = aged_at;
             let mut got = cache.get(&meta, id).unwrap();
@@ -556,7 +556,7 @@ mod tests {
             assert_eq!(&again[2..], &got[2..], "must not age twice in one second");
             got.fill(0);
             let mut entries = cache.entries.as_ref().unwrap().lock().unwrap();
-            let entry = entries.get(&meta.key).unwrap();
+            let entry = entries.get(meta.key()).unwrap();
             assert_eq!(&entry.response[..2], &[0, 0]);
             assert_eq!(&entry.response[2..], &again[2..]);
             assert_eq!(entry.aged_at, aged_at + Duration::from_secs(20));
@@ -620,7 +620,7 @@ mod tests {
                         .unwrap()
                         .lock()
                         .unwrap()
-                        .get_mut(&meta.key)
+                        .get_mut(meta.key())
                         .unwrap()
                         .aged_at = ttl_now() - Duration::from_secs(age);
                     let start = std::time::Instant::now();

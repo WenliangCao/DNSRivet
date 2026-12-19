@@ -542,7 +542,7 @@ fn lookup(
     if let Some(parsed) = &meta
         && cache.get_into(parsed, [query[0], query[1]], response)
     {
-        let end = 12 + parsed.key.qname.len();
+        let end = 12 + parsed.qname().len();
         response[12..end].copy_from_slice(&query[12..end]);
         log::debug!("cache hit");
         if !client_tcp && response.len() > 512 {

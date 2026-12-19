@@ -10,66 +10,77 @@ const TYPE_OPT: u16 = 41;
 // Bound negative caching to ten minutes, even for long-lived zone SOAs.
 pub const MAX_NEGATIVE_TTL: u32 = 600;
 
-#[derive(Clone, Debug, Eq, Hash, PartialEq)]
-pub struct QueryKey {
-    pub qname: Vec<u8>,
-    pub qtype: u16,
-    pub qclass: u16,
-    pub do_bit: bool,
-    /// OPT negotiation is per client; non-EDNS clients must not receive OPT.
-    pub edns: bool,
-    /// AD/CD request bits. They can change DNSSEC-aware upstream responses.
-    pub dnssec_header_bits: u8,
-}
-
-#[derive(Clone, Debug, Eq, Hash, PartialEq)]
+/// A canonical, length-delimited wire name, QTYPE, QCLASS and flags. Keep
+/// lookup storage on the stack. The LRU owns only the used bytes on insert.
+#[derive(Debug)]
 pub struct QueryMeta {
-    pub key: QueryKey,
-    /// Transport limit; it does not affect which cached answer is selected.
+    bytes: [u8; 255 + 4 + 1],
+    name_len: u8,
     pub udp_size: usize,
 }
 
-/// Return cache metadata for a conventional recursive, single-question query.
-/// Queries with EDNS options, TSIG, unsupported EDNS versions, or unusual
-/// header semantics bypass the cache rather than risk reusing the wrong reply.
+impl QueryMeta {
+    pub fn key(&self) -> &[u8] {
+        &self.bytes[..self.name_len as usize + 5]
+    }
+
+    pub fn qname(&self) -> &[u8] {
+        &self.bytes[..self.name_len as usize]
+    }
+
+    pub fn qtype(&self) -> u16 {
+        let n = self.name_len as usize;
+        u16::from_be_bytes([self.bytes[n], self.bytes[n + 1]])
+    }
+
+    pub fn edns(&self) -> bool {
+        self.bytes[self.name_len as usize + 4] & 0x40 != 0
+    }
+
+    pub fn do_bit(&self) -> bool {
+        self.bytes[self.name_len as usize + 4] & 0x80 != 0
+    }
+}
+
+/// Return the uncompressed QNAME, including the root. Length octets are
+/// bounded independently of the enclosing packet, even for long TCP replies.
+fn plain_name(message: &[u8]) -> Option<&[u8]> {
+    let name = message.get(HEADER_LEN..)?;
+    let mut i = 0;
+    while i < 255 {
+        match *name.get(i)? {
+            0 => return Some(&name[..=i]),
+            n @ 1..=63 => i += 1 + usize::from(n),
+            _ => return None,
+        }
+    }
+    None
+}
+
+/// Only conventional recursive queries can share replies. Never follow
+/// compression pointers here, since the question is echoed in place on hits.
 pub fn parse_query_meta(message: &[u8]) -> Option<QueryMeta> {
-    if message.len() < HEADER_LEN {
+    if message.get(4..10)? != [0, 1, 0, 0, 0, 0] || message[2] & 0xf9 != 1 {
         return None;
     }
-    let flags = read_u16(message, 2)?;
-    if flags & 0x8000 != 0 // response
-        || flags & 0x7800 != 0 // non-QUERY opcode
-        || flags & 0x0100 == 0 // recursion not desired
-        || read_u16(message, 4)? != 1
-        || read_u16(message, 6)? != 0
-        || read_u16(message, 8)? != 0
-    {
-        return None;
-    }
-
-    let (qname, mut offset) = read_name(message, HEADER_LEN)?;
-    // A cached reply can echo casing in place only for an uncompressed question.
-    if !message[HEADER_LEN..offset].eq_ignore_ascii_case(&qname) {
-        return None;
-    }
-    let qtype = read_u16(message, offset)?;
-    let qclass = read_u16(message, offset + 2)?;
-    offset += 4;
-
-    let edns = parse_edns(message, offset)?;
+    let name = plain_name(message)?;
+    let n = name.len();
+    let end = HEADER_LEN + n + 4;
+    let question = message.get(HEADER_LEN..end)?;
+    let edns = parse_edns(message, end)?;
     if !edns.cacheable {
         return None;
     }
-
+    let mut bytes = [0; 260];
+    bytes[..n + 4].copy_from_slice(question);
+    bytes[..n].make_ascii_lowercase();
+    // Only ASCII letters fold. Label lengths are <= 63. QTYPE/QCLASS must
+    // stay binary even when one of their octets looks like an ASCII letter.
+    bytes[n + 4] =
+        (message[3] & 0x30) | (u8::from(edns.present) << 6) | ((edns.control >> 8) as u8 & 0x80);
     Some(QueryMeta {
-        key: QueryKey {
-            qname,
-            qtype,
-            qclass,
-            do_bit: edns.control & 0x8000 != 0,
-            edns: edns.present,
-            dnssec_header_bits: message[3] & 0x30,
-        },
+        bytes,
+        name_len: n as u8,
         udp_size: edns.udp_size,
     })
 }
@@ -791,13 +802,48 @@ mod tests {
     }
 
     #[test]
-    fn parses_query_key_edns_size_and_do() {
-        let meta = parse_query_meta(&question(0x1234, true)).unwrap();
-        assert_eq!(meta.key.qname, b"\x07example\x03com\0");
-        assert_eq!(meta.key.qtype, 1);
-        assert_eq!(meta.key.qclass, 1);
-        assert_eq!(meta.udp_size, 4096);
-        assert!(meta.key.do_bit);
+    fn verify_key_fields() {
+        // Exhaust each independent 16-bit field, holding the others fixed.
+        let mut q = question(0, true);
+        let plain = parse_query_meta(&question(0, false)).unwrap();
+        let base = parse_query_meta(&q).unwrap();
+        assert_ne!(plain.key(), base.key());
+        assert_eq!(base.qname(), b"\x07example\x03com\0");
+        let end = HEADER_LEN + base.qname().len();
+        for v in 0..=u16::MAX {
+            let bytes = v.to_be_bytes();
+            for at in [0, end, end + 2, end + 7, end + 11] {
+                let old = [q[at], q[at + 1]];
+                q[at..at + 2].copy_from_slice(&bytes);
+                let parsed = parse_query_meta(&q).unwrap();
+                let differs = match at {
+                    0 => false,
+                    a if a == end || a == end + 2 => v != 1,
+                    a if a == end + 7 => {
+                        assert_eq!(parsed.udp_size, usize::from(v.clamp(512, 4096)));
+                        false
+                    }
+                    _ => v & 0x8000 == 0,
+                };
+                assert_eq!(parsed.key() != base.key(), differs, "at {at}, value {v}");
+                assert_eq!(&parsed.key()[13..17], &q[end..end + 4]);
+                assert_eq!(parsed.qtype(), if at == end { v } else { 1 });
+                q[at..at + 2].copy_from_slice(&old);
+            }
+        }
+        let mut keys = std::collections::HashSet::new();
+        for flags in [0, 0x10, 0x20, 0x30] {
+            for opt in [None, Some(0), Some(0x80)] {
+                let mut q = question(0, opt.is_some());
+                q[3] = flags;
+                if let Some(do_bit) = opt {
+                    q[end + 11] = do_bit;
+                }
+                let meta = parse_query_meta(&q).unwrap();
+                assert!(keys.insert(meta.key().to_vec()));
+            }
+        }
+        assert_eq!(keys.len(), 12);
     }
 
     #[test]
