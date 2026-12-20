@@ -30,10 +30,18 @@ ANSWER = (
 )
 
 
+def query_template(padding):
+    if not padding:
+        return QUERY
+    # An empty-content EDNS Padding option (RFC 7830) after the question.
+    opt = struct.pack("!BHHIHHH", 0, 41, 4096, 0, padding + 4, 12, padding)
+    return QUERY[:11] + b"\x01" + QUERY[12:] + opt + bytes(padding)
+
+
 def valid_answer(packet, query):
     # Only TTL aging is allowed to change the answer.
     return (len(packet) == len(ANSWER) and packet[:2] == query[:2]
-            and packet[2:12] == ANSWER[2:12] and packet[12:len(query)] == query[12:]
+            and packet[2:12] == ANSWER[2:12] and packet[12:len(QUERY)] == query[12:len(QUERY)]
             and packet[-16:-10] == ANSWER[-16:-10] and packet[-6:] == ANSWER[-6:]
             and 0 < int.from_bytes(packet[-10:-6], "big") <= 120)
 
@@ -46,10 +54,10 @@ class Responder(asyncio.DatagramProtocol):
         self.held = None
 
     def datagram_received(self, packet, peer):
-        if packet[2:13] != QUERY[2:13] or packet[18:] != QUERY[18:]:
+        if packet[2:13] != self.template[2:13] or packet[18:] != self.template[18:]:
             raise ValueError("unexpected benchmark query")
         self.queries += 1
-        reply = packet[:2] + ANSWER[2:12] + packet[12:] + ANSWER[len(QUERY):]
+        reply = packet[:2] + ANSWER[2:12] + packet[12:len(QUERY)] + ANSWER[len(QUERY):]
         if self.held is not None:
             self.held.put_nowait((reply, peer))
         elif self.delay:
@@ -124,7 +132,7 @@ async def inflight(binary, concurrency, responder, client, directory):
     """Measure resident growth with exactly N transactions awaiting replies."""
     upstream = responder.transport.get_extra_info("sockname")[1]
     async with daemon(binary, [upstream], False, directory) as (pid, port, _):
-        await asyncio.wait_for(client.exchange(port, 0), 5)
+        await asyncio.wait_for(client.exchange(port, 0, responder.template), 5)
         idle = rss_kib(pid)
         responder.held = asyncio.Queue()
         replies = []
@@ -133,9 +141,10 @@ async def inflight(binary, concurrency, responder, client, directory):
             # Wait for each group to reach the upstream so kernel queue sizes
             # don't become the limiting factor. Release before the 1 s retry.
             async with asyncio.timeout(0.9):
-                for start in range(0, concurrency, 32):
-                    for i in range(start, min(start + 32, concurrency)):
-                        template = QUERY[:13] + f"{i:05x}".encode() + QUERY[18:]
+                group = min(32, 16384 // len(responder.template))
+                for start in range(0, concurrency, group):
+                    for i in range(start, min(start + group, concurrency)):
+                        template = responder.template[:13] + f"{i:05x}".encode() + responder.template[18:]
                         requests.append(asyncio.create_task(client.exchange(port, i + 1, template)))
                     while len(replies) < len(requests):
                         replies.append(await responder.held.get())
@@ -167,7 +176,7 @@ async def run_case(binary, mode, concurrency, queries, responder, client, direct
     responder.delay = 0.010 if mode == "burst" else 0
     before = responder.queries
     async with daemon(binary, upstreams, cached, directory) as (pid, port, metrics):
-        await asyncio.wait_for(client.exchange(port, 0), 5)
+        await asyncio.wait_for(client.exchange(port, 0, responder.template), 5)
 
         async def bursts():
             # Each wave uses a new cold QNAME. The local responder waits 10 ms.
@@ -206,7 +215,7 @@ async def run_case(binary, mode, concurrency, queries, responder, client, direct
                     await writer.wait_closed()
             else:
                 for _ in range(worker, queries, concurrency):
-                    samples.append(await client.exchange(port, worker + 1))
+                    samples.append(await client.exchange(port, worker + 1, responder.template))
             return samples
         started = time.perf_counter_ns()
         batches = await asyncio.wait_for(
@@ -246,6 +255,7 @@ async def benchmark(args):
     loop = asyncio.get_running_loop()
     server_transport, responder = await loop.create_datagram_endpoint(Responder, local_addr=("127.0.0.1", 0))
     client_transport, client = await loop.create_datagram_endpoint(Client, local_addr=("127.0.0.1", 0))
+    responder.template = query_template(args.padding)
     rows = []
     try:
         with tempfile.TemporaryDirectory(prefix="dnsrivet-bench-") as temporary:
@@ -257,6 +267,8 @@ async def benchmark(args):
                         for label, binary in ordered:
                             values = await run_case(binary, mode, concurrency, args.queries, responder, client, Path(temporary))
                             row = {"binary": label, "mode": mode, "concurrency": concurrency, "sample": sample + 1, **values}
+                            if args.padding:
+                                row["padding_bytes"] = args.padding
                             rows.append(row)
                             print(json.dumps(row), flush=True)
     finally:
@@ -272,9 +284,13 @@ def main():
     parser.add_argument("--mode", nargs="+", choices=["cached", "tcp-cached", "legacy1", "legacy2", "burst", "pipeline", "inflight"], default=["cached", "legacy1", "legacy2"])
     parser.add_argument("--concurrency", nargs="+", type=int, default=[1, 32])
     parser.add_argument("--queries", type=int, default=20000)
+    parser.add_argument("--padding", type=int, default=0, help="EDNS padding bytes for uncached UDP or inflight")
     parser.add_argument("--samples", type=int, default=3)
     parser.add_argument("--json", help="also save measurements to this file")
     args = parser.parse_args()
+    if args.padding and (not 1 <= args.padding <= 4096 - len(QUERY) - 15
+                         or set(args.mode) - {"inflight", "legacy1", "legacy2"}):
+        parser.error(f"padding requires uncached UDP and 1 to {4096 - len(QUERY) - 15} bytes")
     limit = 512 if args.mode == ["inflight"] else 128
     if args.queries < 1 or args.samples < 1 or any(not 1 <= n <= limit for n in args.concurrency):
         parser.error(f"positive query/sample counts and concurrency between 1 and {limit} are required")
