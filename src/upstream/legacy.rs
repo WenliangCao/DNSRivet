@@ -74,17 +74,19 @@ fn random_id(query: &[u8]) -> Result<[u8; 2], String> {
     Ok(id)
 }
 
-pub async fn query_udp(addr: SocketAddr, query: &[u8]) -> Result<Vec<u8>, String> {
-    query_udp_with_retry(addr, query, true).await
+// Return the underlying future directly. Each nested async wrapper kept
+// a copy of the arguments in every suspended forwarding task.
+pub fn query_udp(addr: SocketAddr, query: &[u8]) -> impl Future<Output = Result<Vec<u8>, String>> {
+    query_udp_with_retry(addr, query, true)
 }
 
 // Bootstrap already switches to TCP after one second.
-pub(super) async fn query_udp_with_retry(
+pub(super) fn query_udp_with_retry(
     addr: SocketAddr,
     query: &[u8],
     retry_udp: bool,
-) -> Result<Vec<u8>, String> {
-    exchange_udp(addr, query, retry_udp, None).await
+) -> impl Future<Output = Result<Vec<u8>, String>> {
+    exchange_udp(addr, query, retry_udp, None)
 }
 
 // Connecting an unbound UDP socket selects a new ephemeral port and

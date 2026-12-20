@@ -492,10 +492,12 @@ impl Channel {
                 if need_invalidate {
                     self.bootstrap.invalidate(&self.up.host);
                 }
-                resolved = within(
+                // Only hostname dials need the bootstrap future. Keep it
+                // out of every warm request, like connection setup below.
+                resolved = Box::pin(within(
                     deadline,
                     self.bootstrap.resolve(&self.up.host, self.up.ip_stack),
-                )
+                ))
                 .await?
                 .map_err(|err| {
                     self.state.lock().unwrap().backoff();
@@ -938,18 +940,23 @@ mod tests {
         let request = crate::upstream::Request::new(&query, true).unwrap();
         // The task body must be measured too: moving work into a spawned task
         // must not make this guard pass while the actual attempt grows.
-        for (name, size) in [
+        for (name, limit, size) in [
             (
                 "forward",
+                1536,
                 std::mem::size_of_val(&manager.forward_answer(&query, false)),
             ),
             (
                 "attempt",
+                1280,
                 std::mem::size_of_val(&manager.entries[0].run(&request, false, None)),
             ),
         ] {
             eprintln!("{name} future: {size} bytes");
-            assert!(size < 3072, "{name} future grew to {size} bytes");
+            assert!(
+                size <= limit,
+                "{name} future grew to {size} bytes (limit {limit})"
+            );
         }
     }
 
