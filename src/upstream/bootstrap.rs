@@ -8,13 +8,13 @@
 use crate::config::IpStack;
 use crate::ttl_now;
 use crate::upstream::legacy;
-use hickory_net::proto::op::{Message, MessageType, OpCode, Query, ResponseCode};
-use hickory_net::proto::rr::{Name, RData, RecordType};
 use std::collections::HashMap;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
-use std::str::FromStr;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
+
+const TYPE_A: u16 = 1;
+const TYPE_AAAA: u16 = 28;
 
 const SERVERS: [IpAddr; 4] = [
     IpAddr::V4(Ipv4Addr::new(1, 1, 1, 1)),
@@ -263,9 +263,18 @@ impl Bootstrap {
     /// Queries bootstrap servers in order; under `IpStack::Both`, queries
     /// subsequent servers for a missing family if one family errored.
     async fn lookup(&self, host: &str, stack: IpStack) -> Result<(Vec<IpAddr>, u64), String> {
-        let name = Name::from_str(host).map_err(|e| format!("invalid hostname: {e}"))?;
-        let mut need_a = stack != IpStack::V6;
-        let mut need_aaaa = stack != IpStack::V4;
+        let query_a = if stack != IpStack::V6 {
+            Some(crate::wire::encode_query(host, TYPE_A)?)
+        } else {
+            None
+        };
+        let query_aaaa = if stack != IpStack::V4 {
+            Some(crate::wire::encode_query(host, TYPE_AAAA)?)
+        } else {
+            None
+        };
+        let mut need_a = query_a.is_some();
+        let mut need_aaaa = query_aaaa.is_some();
         let mut a_errored = false;
         let mut aaaa_errored = false;
         let mut ips = Vec::new();
@@ -275,8 +284,8 @@ impl Bootstrap {
         for server in ordered_servers(&self.servers, stack) {
             // A and AAAA go out together so a lost datagram costs one timeout.
             let (a, aaaa) = tokio::join!(
-                query_if(need_a, server, &name, RecordType::A),
-                query_if(need_aaaa, server, &name, RecordType::AAAA),
+                query_if(need_a, server, query_a.as_deref()),
+                query_if(need_aaaa, server, query_aaaa.as_deref()),
             );
             for (result, need, errored) in [
                 (a, &mut need_a, &mut a_errored),
@@ -352,48 +361,19 @@ fn ordered_servers(servers: &[SocketAddr], stack: IpStack) -> Vec<SocketAddr> {
     servers
 }
 
-async fn query(
-    server: SocketAddr,
-    name: &Name,
-    rtype: RecordType,
-) -> Result<(Vec<IpAddr>, u32), String> {
-    let mut msg = Message::new(0, MessageType::Query, OpCode::Query);
-    msg.metadata.recursion_desired = true;
-    msg.add_query(Query::query(name.clone(), rtype));
-    let bytes = msg.to_vec().map_err(|e| e.to_string())?;
-
-    let response = exchange(server, &bytes).await?;
-    let parsed = Message::from_vec(&response).map_err(|e| e.to_string())?;
-    let rcode = parsed.metadata.response_code;
-    if rcode != ResponseCode::NoError {
-        return Err(format!("bootstrap server {server}: {rcode}"));
-    }
-    let mut ips = Vec::new();
-    let mut ttl = u32::MAX;
-    for record in &parsed.answers {
-        match &record.data {
-            RData::A(a) => {
-                ips.push(IpAddr::V4(a.0));
-                ttl = ttl.min(crate::wire::rfc2181_ttl(record.ttl));
-            }
-            RData::AAAA(aaaa) => {
-                ips.push(IpAddr::V6(aaaa.0));
-                ttl = ttl.min(crate::wire::rfc2181_ttl(record.ttl));
-            }
-            _ => {} // CNAME chain links etc.
-        }
-    }
-    Ok((ips, ttl))
+async fn query(server: SocketAddr, bytes: &[u8]) -> Result<(Vec<IpAddr>, u32), String> {
+    let response = exchange(server, bytes).await?;
+    crate::wire::parse_bootstrap_ips(&response)
+        .map_err(|err| format!("bootstrap server {server}: {err}"))
 }
 
 async fn query_if(
     wanted: bool,
     server: SocketAddr,
-    name: &Name,
-    rtype: RecordType,
+    bytes: Option<&[u8]>,
 ) -> Option<Result<(Vec<IpAddr>, u32), String>> {
-    if wanted {
-        Some(query(server, name, rtype).await)
+    if wanted && let Some(bytes) = bytes {
+        Some(query(server, bytes).await)
     } else {
         None
     }
@@ -426,8 +406,6 @@ async fn exchange(server: SocketAddr, query: &[u8]) -> Result<Vec<u8>, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use hickory_net::proto::rr::Record;
-    use hickory_net::proto::rr::rdata::{A, AAAA};
     use std::sync::atomic::{AtomicUsize, Ordering};
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::{TcpListener, UdpSocket};
@@ -474,16 +452,33 @@ mod tests {
     const V4: Ipv4Addr = Ipv4Addr::new(192, 0, 2, 1);
     const V6: Ipv6Addr = Ipv6Addr::new(0x2001, 0xdb8, 0, 0, 0, 0, 0, 1);
 
+    fn qtype_of(request: &[u8]) -> u16 {
+        let (_, end) = crate::wire::read_name(request, 12).unwrap();
+        u16::from_be_bytes([request[end], request[end + 1]])
+    }
+
+    fn answer_with_ttl(request: &[u8], ttl: u32) -> Vec<u8> {
+        let mut reply = request.to_vec();
+        reply[2] |= 0x80;
+        reply[3] = 0x80;
+        reply[6..8].copy_from_slice(&1u16.to_be_bytes());
+        let qtype = qtype_of(request);
+        reply.extend_from_slice(&[0xc0, 0x0c]);
+        reply.extend_from_slice(&qtype.to_be_bytes());
+        reply.extend_from_slice(&[0, 1]);
+        reply.extend_from_slice(&ttl.to_be_bytes());
+        if qtype == TYPE_A {
+            reply.extend_from_slice(&4u16.to_be_bytes());
+            reply.extend_from_slice(&V4.octets());
+        } else {
+            reply.extend_from_slice(&16u16.to_be_bytes());
+            reply.extend_from_slice(&V6.octets());
+        }
+        reply
+    }
+
     fn answer(request: &[u8]) -> Vec<u8> {
-        let mut msg = Message::from_vec(request).unwrap();
-        let question = msg.queries[0].clone();
-        let rdata = match question.query_type() {
-            RecordType::A => RData::A(A(V4)),
-            _ => RData::AAAA(AAAA(V6)),
-        };
-        msg.metadata.message_type = MessageType::Response;
-        msg.add_answer(Record::from_rdata(question.name().clone(), 300, rdata));
-        msg.to_vec().unwrap()
+        answer_with_ttl(request, 300)
     }
 
     /// Swallows every UDP datagram and answers A/AAAA over TCP, like a path
@@ -847,17 +842,8 @@ mod tests {
         // Every loopback on this port is denied, including IPv4-mapped IPv6.
         let ips = [self_ip, addr.ip(), "::ffff:127.0.0.1".parse().unwrap()];
         insert_cached(bootstrap, &ips, ttl_now() + Duration::from_secs(60));
-        let mut query = Message::new(0, MessageType::Query, OpCode::Query);
-        query.add_query(Query::query(
-            Name::from_ascii("review.invalid.").unwrap(),
-            RecordType::A,
-        ));
-        assert!(
-            manager
-                .forward(&query.to_vec().unwrap(), false)
-                .await
-                .is_none()
-        );
+        let query = crate::wire::encode_query("review.invalid.", TYPE_A).unwrap();
+        assert!(manager.forward(&query, false).await.is_none());
         assert!(
             target.try_recv_from(&mut [0; 512]).is_err(),
             "must not send to a resolved self address"
@@ -916,26 +902,25 @@ mod tests {
     }
 
     async fn mock_udp_dns(
-        mut handler: impl FnMut(RecordType, &[u8]) -> Vec<u8> + Send + 'static,
+        mut handler: impl FnMut(u16, &[u8]) -> Vec<u8> + Send + 'static,
     ) -> SocketAddr {
         let sock = UdpSocket::bind("127.0.0.1:0").await.unwrap();
         let addr = sock.local_addr().unwrap();
         tokio::spawn(async move {
             let mut buf = [0u8; 512];
             while let Ok((n, peer)) = sock.recv_from(&mut buf).await {
-                let msg = Message::from_vec(&buf[..n]).unwrap();
-                let resp = handler(msg.queries[0].query_type(), &buf[..n]);
+                let resp = handler(qtype_of(&buf[..n]), &buf[..n]);
                 let _ = sock.send_to(&resp, peer).await;
             }
         });
         addr
     }
 
-    fn rcode_answer(request: &[u8], rcode: ResponseCode) -> Vec<u8> {
-        let mut msg = Message::from_vec(request).unwrap();
-        msg.metadata.message_type = MessageType::Response;
-        msg.metadata.response_code = rcode;
-        msg.to_vec().unwrap()
+    fn rcode_answer(request: &[u8], rcode: u8) -> Vec<u8> {
+        let mut reply = request.to_vec();
+        reply[2] |= 0x80;
+        reply[3] = 0x80 | (rcode & 0x0f);
+        reply
     }
 
     #[tokio::test]
@@ -956,7 +941,7 @@ mod tests {
                     .unwrap()
                     .unwrap();
                 let old = if fail {
-                    rcode_answer(&packet[..n], ResponseCode::ServFail)
+                    rcode_answer(&packet[..n], 2)
                 } else {
                     answer(&packet[..n])
                 };
@@ -991,8 +976,8 @@ mod tests {
 
     #[tokio::test]
     async fn non_noerror_rcode_returns_error_and_fails_over() {
-        let servfail_srv = mock_udp_dns(|_, req| rcode_answer(req, ResponseCode::ServFail)).await;
-        let refused_srv = mock_udp_dns(|_, req| rcode_answer(req, ResponseCode::Refused)).await;
+        let servfail_srv = mock_udp_dns(|_, req| rcode_answer(req, 2)).await;
+        let refused_srv = mock_udp_dns(|_, req| rcode_answer(req, 5)).await;
         let healthy_srv = mock_udp_dns(|_, req| answer(req)).await;
 
         let failing = Arc::new(Bootstrap::with_servers(vec![servfail_srv, refused_srv]));
@@ -1016,14 +1001,14 @@ mod tests {
     #[tokio::test]
     async fn dual_stack_partial_failure_recovers_missing_family_from_next_server() {
         let srv0 = mock_udp_dns(|rtype, req| match rtype {
-            RecordType::A => answer(req),
-            _ => rcode_answer(req, ResponseCode::ServFail),
+            TYPE_A => answer(req),
+            _ => rcode_answer(req, 2),
         })
         .await;
         let srv1_a_queries = Arc::new(AtomicUsize::new(0));
         let srv1_a = srv1_a_queries.clone();
         let srv1 = mock_udp_dns(move |rtype, req| match rtype {
-            RecordType::A => {
+            TYPE_A => {
                 srv1_a.fetch_add(1, Ordering::Relaxed);
                 answer(req)
             }
@@ -1051,14 +1036,7 @@ mod tests {
 
     #[tokio::test]
     async fn sign_bit_ttl_uses_the_minimum_lifetime() {
-        let srv = mock_udp_dns(|_, req| {
-            let mut msg = Message::from_vec(req).unwrap();
-            let name = msg.queries[0].name().clone();
-            msg.metadata.message_type = MessageType::Response;
-            msg.add_answer(Record::from_rdata(name, 0x8000_0000, RData::A(A(V4))));
-            msg.to_vec().unwrap()
-        })
-        .await;
+        let srv = mock_udp_dns(|_, req| answer_with_ttl(req, 0x8000_0000)).await;
         let boot = Arc::new(Bootstrap::with_servers(vec![srv]));
         assert_eq!(
             boot.resolve("dns.example", IpStack::V4)
@@ -1080,8 +1058,8 @@ mod tests {
     #[tokio::test]
     async fn dual_stack_persistent_partial_failure_caps_ttl_at_60s() {
         let srv0 = mock_udp_dns(|rtype, req| match rtype {
-            RecordType::A => answer(req),
-            _ => rcode_answer(req, ResponseCode::ServFail),
+            TYPE_A => answer(req),
+            _ => rcode_answer(req, 2),
         })
         .await;
         let boot = Arc::new(Bootstrap::with_servers(vec![srv0]));

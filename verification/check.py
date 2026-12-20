@@ -28,13 +28,13 @@ CONTROLS = {
         'key_fields': ('bytes[..n].make_ascii_lowercase();', 'bytes[..n + 4].make_ascii_lowercase();'),
         'question_comparison': ('&& sent_fields == echoed_fields', ''),
         'suffix_boundaries': ('p.is_empty() || p.ends_with(b".")', 'p.is_empty()'),
+        'encrypted_query_validation': ('&& valid_edns_options(message, rr.rdata_offset, rr.end)', ''),
     },
     'probe': {
         'alias_conflicts': ('&& previous != answer', '&& false'),
     },
     'upstream/mod': {
-        'request_storage': ('Cow::Owned(self.bytes.into_owned())',
-                            'Cow::Owned(Bytes::copy_from_slice(&self.bytes))'),
+        'request_storage': ('query.clone()', 'Bytes::copy_from_slice(query)'),
         'saturated_dispatch': ('has_encrypted: needs_tls,', 'has_encrypted: false,'),
     },
     'upstream/legacy': {
@@ -55,6 +55,10 @@ CONTROLS = {
     },
     'upstream/encrypted/doh': {
         'http_age': ('wire::cap_negative_ttl(&mut bytes, u32::MAX);', ''),
+    },
+    'upstream/encrypted/dot': {
+        'dot_mux': ('if let std::collections::hash_map::Entry::Vacant(slot) = self.pending.entry(id) {\n                slot.insert(tx);',
+                    'if true {\n                self.pending.insert(id, tx);'),
     },
     'osdns/macos': {
         'restore_inventories': ('if backup.location_id.is_some() && list(&backup)? != services {',

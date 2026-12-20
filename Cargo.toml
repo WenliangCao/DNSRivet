@@ -10,19 +10,9 @@ keywords = ["dns", "doh", "doh3", "dot", "doq"]
 categories = ["network-programming", "command-line-utilities"]
 
 [dependencies]
-# DNS exchanges, DoT/DoQ, bounded HTTP bodies and DNS wire types.
-# Enable only aws-lc-rs-backed transports, not local DNSSEC validation.
-# aws-lc-rs provides the post-quantum X25519MLKEM768 key exchange.
-hickory-net = { version = "0.26.4", default-features = false, features = [
-    "tokio",
-    "https-aws-lc-rs",
-    "h3-aws-lc-rs",
-    "quic-aws-lc-rs",
-    "tls-aws-lc-rs",
-] }
-# Use Hickory's existing HTTP dependencies directly to retain response headers.
+# Direct encrypted transports (DoH/DoH3/DoT/DoQ) on aws-lc-rs (X25519MLKEM768)
+# without full DNS message tree parsing or re-encoding on the forwarding hot path.
 bytes = "1"
-futures-core = { version = "0.3", default-features = false }
 h2 = "0.4"
 h3 = "0.0.8"
 h3-quinn = "0.0.10"
@@ -65,10 +55,3 @@ lto = true
 codegen-units = 1
 panic = "abort"
 strip = "symbols"
-
-# Hickory parses every encrypted DNS response before DNSRivet can return its
-# wire buffer. Keep the daemon and TLS stack size optimized, but compile this
-# parser at speed level 3. The release binary grows by about 1.5% while the
-# measured 48 KiB DoH body path is about 28% faster on Apple Silicon.
-[profile.release.package.hickory-proto]
-opt-level = 3

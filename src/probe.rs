@@ -1,7 +1,6 @@
 //! Shared readiness check for the local listener and direct upstream probes.
 
-use hickory_net::proto::op::{Message, ResponseCode};
-use hickory_net::proto::rr::{DNSClass, Name, RData};
+use crate::wire;
 use std::collections::HashMap;
 
 pub const QUERY: &[u8] =
@@ -10,49 +9,103 @@ pub const QUERY: &[u8] =
 /// The caller checks the transaction ID. Require a terminal IN/A for example.com
 /// or the end of its alias chain, regardless of answer order.
 pub fn check_response(bytes: &[u8]) -> Result<(), &'static str> {
-    crate::wire::validate_response(QUERY, bytes).map_err(|_| "mismatched probe response")?;
-    let Ok(message) = Message::from_vec(bytes) else {
+    wire::validate_response(QUERY, bytes).map_err(|_| "mismatched probe response")?;
+    if bytes.len() < 12 {
         return Err("malformed response");
-    };
-    match message.metadata.response_code {
-        ResponseCode::NoError => {}
-        ResponseCode::ServFail => return Err("SERVFAIL"),
-        ResponseCode::NXDomain => return Err("NXDOMAIN"),
-        ResponseCode::Refused => return Err("REFUSED"),
+    }
+    let qdcount = u16::from_be_bytes([bytes[4], bytes[5]]);
+    let ancount = u16::from_be_bytes([bytes[6], bytes[7]]);
+    let nscount = u16::from_be_bytes([bytes[8], bytes[9]]);
+    let arcount = u16::from_be_bytes([bytes[10], bytes[11]]);
+
+    let (qname, qend) = wire::read_name(bytes, 12).ok_or("malformed response")?;
+    let mut offset = qend.checked_add(4).ok_or("malformed response")?;
+    if offset > bytes.len() {
+        return Err("malformed response");
+    }
+    for _ in 1..qdcount {
+        let (_, end) = wire::read_name(bytes, offset).ok_or("malformed response")?;
+        offset = end.checked_add(4).ok_or("malformed response")?;
+        if offset > bytes.len() {
+            return Err("malformed response");
+        }
+    }
+
+    // Multiple addresses and repeated copies of the same alias agree. An
+    // alias cannot share its owner with an address or a different target.
+    #[derive(Clone, PartialEq, Eq)]
+    enum Answer {
+        Address,
+        Alias(Vec<u8>),
+    }
+
+    let mut answers: HashMap<Vec<u8>, Answer> = HashMap::new();
+    let mut conflict = false;
+    for _ in 0..ancount {
+        let (owner, _) = wire::read_name(bytes, offset).ok_or("malformed response")?;
+        let rr = wire::parse_rr(bytes, offset).ok_or("malformed response")?;
+        offset = rr.end;
+        if rr.class != 1 {
+            continue;
+        }
+        let answer = match rr.kind {
+            1 => {
+                if rr.rdlen != 4 {
+                    return Err("malformed response");
+                }
+                Answer::Address
+            }
+            5 => {
+                let (target, end) =
+                    wire::read_name(bytes, rr.rdata_offset).ok_or("malformed response")?;
+                if end != rr.end {
+                    return Err("malformed response");
+                }
+                Answer::Alias(target)
+            }
+            _ => continue,
+        };
+        if let Some(previous) = answers.insert(owner, answer.clone())
+            && previous != answer
+        {
+            conflict = true;
+        }
+    }
+
+    let mut rcode = u16::from(bytes[3] & 0x0f);
+    for _ in 0..nscount {
+        offset = wire::parse_rr(bytes, offset)
+            .ok_or("malformed response")?
+            .end;
+    }
+    for _ in 0..arcount {
+        let rr = wire::parse_rr(bytes, offset).ok_or("malformed response")?;
+        if rr.kind == 41 {
+            rcode |= u16::from(bytes[rr.ttl_offset]) << 4;
+        }
+        offset = rr.end;
+    }
+
+    match rcode {
+        0 => {}
+        2 => return Err("SERVFAIL"),
+        3 => return Err("NXDOMAIN"),
+        5 => return Err("REFUSED"),
         _ => return Err("DNS error"),
     }
-    let [question] = message.queries.as_slice() else {
+    if qdcount != 1 {
         return Err("missing question");
-    };
+    }
     if crate::upstream::legacy::is_truncated(bytes) {
         return Err("truncated response");
     }
-    // Multiple addresses and repeated copies of the same alias agree. An
-    // alias cannot share its owner with an address or a different target.
-    #[derive(Clone, Copy, PartialEq)]
-    enum Answer<'a> {
-        Address,
-        Alias(&'a Name),
+    if conflict {
+        return Err("conflicting A/CNAME answer");
     }
-    let mut answers = HashMap::new();
-    for record in &message.answers {
-        if record.dns_class != DNSClass::IN {
-            continue;
-        }
-        let answer = match &record.data {
-            RData::A(_) => Answer::Address,
-            RData::CNAME(alias) => Answer::Alias(&alias.0),
-            _ => continue,
-        };
-        if let Some(previous) = answers.insert(&record.name, answer)
-            && previous != answer
-        {
-            return Err("conflicting A/CNAME answer");
-        }
-    }
-    let mut owner = question.name();
+
+    let mut owner = qname;
     // Removing each hop bounds the walk even for a CNAME cycle.
-    while let Some(answer) = answers.remove(owner) {
+    while let Some(answer) = answers.remove(&owner) {
         match answer {
             Answer::Address => return Ok(()),
             Answer::Alias(target) => owner = target,
@@ -64,53 +117,58 @@ pub fn check_response(bytes: &[u8]) -> Result<(), &'static str> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use hickory_net::proto::op::MessageType;
-    use hickory_net::proto::rr::{
-        Record,
-        rdata::{A, CNAME},
-    };
+
+    fn append_rr(packet: &mut Vec<u8>, owner: &[u8], rtype: u16, class: u16, rdata: &[u8]) {
+        packet.extend_from_slice(owner);
+        packet.extend_from_slice(&rtype.to_be_bytes());
+        packet.extend_from_slice(&class.to_be_bytes());
+        packet.extend_from_slice(&30u32.to_be_bytes());
+        packet.extend_from_slice(&(rdata.len() as u16).to_be_bytes());
+        packet.extend_from_slice(rdata);
+    }
 
     #[test]
     fn verify_alias_conflicts() {
-        let mut reply = Message::from_vec(QUERY).unwrap();
-        reply.metadata.message_type = MessageType::Response;
-        let names = [
-            reply.queries[0].name().clone(),
-            Name::from_ascii("mid.example.").unwrap(),
-            Name::from_ascii("end.example.").unwrap(),
+        let names: [&[u8]; 3] = [
+            b"\x07example\x03com\0",
+            b"\x03mid\x07example\0",
+            b"\x03end\x07example\0",
         ];
         // Each owner can have an address or point to any of the three names.
         // Include a second address at the root and an unrelated class at the end.
-        let mut alphabet = Vec::new();
+        let mut alphabet: Vec<(usize, u8, Vec<u8>)> = Vec::new();
         for (owner, name) in names.iter().enumerate() {
             for target in 0..=3 {
-                let data = match names.get(target) {
-                    Some(alias) => RData::CNAME(CNAME(alias.clone())),
-                    None => RData::A(A(std::net::Ipv4Addr::new(192, 0, 2, 1))),
-                };
-                alphabet.push((
-                    owner,
-                    1u8 << target,
-                    Record::from_rdata(name.clone(), 30, data),
-                ));
+                let mut rr = Vec::new();
+                match names.get(target) {
+                    Some(alias) => append_rr(&mut rr, name, 5, 1, alias),
+                    None => append_rr(&mut rr, name, 1, 1, &[192, 0, 2, 1]),
+                }
+                alphabet.push((owner, 1u8 << target, rr));
             }
         }
-        let second = RData::A(A(std::net::Ipv4Addr::new(192, 0, 2, 2)));
-        alphabet.push((0, 8, Record::from_rdata(names[0].clone(), 30, second)));
-        let mut other = alphabet[11].2.clone();
-        other.dns_class = DNSClass::CH;
+        let mut second = Vec::new();
+        append_rr(&mut second, names[0], 1, 1, &[192, 0, 2, 2]);
+        alphabet.push((0, 8, second));
+        let mut other = Vec::new();
+        append_rr(&mut other, names[2], 1, 3, &[192, 0, 2, 1]); // CH class
         alphabet.push((2, 0, other));
+
+        let mut base = QUERY.to_vec();
+        base[2] |= 0x80;
+        let base_len = base.len();
         let mut checked = 0;
         for count in 0..=4 {
             for sequence in 0..alphabet.len().pow(count) {
                 let mut edges = [0u8; 3];
                 let mut code = sequence;
-                reply.answers.clear();
+                base.truncate(base_len);
+                base[6..8].copy_from_slice(&(count as u16).to_be_bytes());
                 for _ in 0..count {
-                    let (owner, edge, record) = &alphabet[code % alphabet.len()];
+                    let (owner, edge, rr) = &alphabet[code % alphabet.len()];
                     code /= alphabet.len();
                     edges[*owner] |= edge;
-                    reply.add_answer(record.clone());
+                    base.extend_from_slice(rr);
                 }
                 // Independent oracle. Compute reachability from the question by
                 // set union. Bit 3 represents any terminal IN address.
@@ -130,7 +188,7 @@ mod tests {
                     Err("no terminal A answer")
                 };
                 assert_eq!(
-                    check_response(&reply.to_vec().unwrap()),
+                    check_response(&base),
                     expected,
                     "{count} records, sequence {sequence}, edges {edges:?}"
                 );

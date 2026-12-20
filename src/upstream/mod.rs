@@ -5,8 +5,6 @@ pub mod legacy;
 use crate::config::{IpStack, Proto, SplitTarget, Upstream};
 use bootstrap::Bootstrap;
 use bytes::Bytes;
-use hickory_net::proto::op::{Message, MessageType, OpCode};
-use std::borrow::Cow;
 use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -57,47 +55,19 @@ struct Entry {
     last_failure: std::sync::Mutex<String>,
 }
 
-/// Borrow on the single-upstream path. When attempts may outlive the caller,
-/// clone only the Bytes handle and keep the original immutable wire storage.
-/// Preflight is complete before dispatch. Every encrypted attempt borrows the
-/// same validated message. Plaintext-only routes never parse with Hickory.
-struct Request<'a> {
-    bytes: Cow<'a, Bytes>,
-    parsed: Option<Message>,
+/// Validate a query before encrypted forwarding; returns a local error answer on rejection.
+#[inline]
+fn preflight_encrypted(query: &[u8]) -> Result<(), Answer> {
+    crate::wire::validate_encrypted_query(query).map_err(|rcode| Answer {
+        bytes: crate::wire::error_response(query, rcode),
+        cacheable: false,
+    })
 }
 
-impl<'a> Request<'a> {
-    #[inline]
-    fn new(bytes: &'a Bytes, encrypted: bool) -> Result<Self, Answer> {
-        let parsed = if encrypted {
-            Some(Self::parse(bytes)?)
-        } else {
-            None
-        };
-        Ok(Self {
-            bytes: Cow::Borrowed(bytes),
-            parsed,
-        })
-    }
-
-    fn parse(bytes: &[u8]) -> Result<Message, Answer> {
-        let rejected = |rcode| Answer {
-            bytes: crate::wire::error_response(bytes, rcode),
-            cacheable: false,
-        };
-        let message = Message::from_vec(bytes).map_err(|_| rejected(1))?;
-        if !safe_encrypted_query(&message) {
-            return Err(rejected(4));
-        }
-        Ok(message)
-    }
-
-    fn into_owned(self) -> Request<'static> {
-        Request {
-            bytes: Cow::Owned(self.bytes.into_owned()),
-            parsed: self.parsed,
-        }
-    }
+/// Share immutable query storage across detached attempts without copying.
+#[inline]
+fn share_query(query: &Bytes) -> Bytes {
+    query.clone()
 }
 
 enum Backend {
@@ -216,19 +186,20 @@ impl Manager {
         // query must still receive its usual local error, even under load.
         if !self.entries.is_empty() && self.attempts.available_permits() == 0 {
             return if self.has_encrypted {
-                Request::parse(query).err()
+                preflight_encrypted(query).err()
             } else {
                 None
             };
         }
-        let request = match Request::new(query, self.has_encrypted) {
-            Ok(request) => request,
-            Err(answer) => return Some(answer),
-        };
+        if self.has_encrypted
+            && let Err(answer) = preflight_encrypted(query)
+        {
+            return Some(answer);
+        }
         let outcome = if let [entry] = self.entries.as_slice() {
             // No task, owned query copy, or JoinSet for the common single-upstream case.
             if let Ok(_permit) = self.attempts.try_acquire() {
-                let result = entry.run(&request, client_tcp, None).await;
+                let result = entry.run(query, client_tcp, None).await;
                 match self.configured_answer(entry, query, result, true) {
                     Some(bytes) => ConfiguredOutcome::Answered(bytes),
                     None => ConfiguredOutcome::AllFailed,
@@ -237,8 +208,7 @@ impl Manager {
                 ConfiguredOutcome::BudgetExhausted
             }
         } else {
-            self.forward_hedged(Arc::new(request.into_owned()), client_tcp)
-                .await
+            self.forward_hedged(share_query(query), client_tcp).await
         };
         match outcome {
             ConfiguredOutcome::Answered(bytes) => Some(Answer {
@@ -278,13 +248,13 @@ impl Manager {
             ),
             SplitTarget::Upstream(index) => {
                 let entry = self.entries.get(index)?;
-                let encrypted = matches!(entry.backend, Backend::Encrypted(_));
-                let request = match Request::new(query, encrypted) {
-                    Ok(request) => request,
-                    Err(answer) => return Some(answer),
-                };
+                if matches!(entry.backend, Backend::Encrypted(_))
+                    && let Err(answer) = preflight_encrypted(query)
+                {
+                    return Some(answer);
+                }
                 let _permit = self.attempts.try_acquire().ok()?;
-                let result = entry.run(&request, client_tcp, None).await;
+                let result = entry.run(query, client_tcp, None).await;
                 (self.configured_answer(entry, query, result, false)?, true)
             }
             SplitTarget::Direct(addr) if !is_self_address(addr, &self.listeners) => {
@@ -307,12 +277,8 @@ impl Manager {
             .map(|answer| answer.bytes)
     }
 
-    async fn forward_hedged(
-        &self,
-        shared: Arc<Request<'static>>,
-        client_tcp: bool,
-    ) -> ConfiguredOutcome {
-        let query = shared.bytes.as_ref();
+    async fn forward_hedged(&self, shared: Bytes, client_tcp: bool) -> ConfiguredOutcome {
+        let query = shared.as_ref();
         let mut attempts = JoinSet::new();
         let mut hedged = Vec::new();
         let mut next = 0;
@@ -361,7 +327,7 @@ impl Manager {
                 }
                 let pioneer = matches!(entry.backend, Backend::Encrypted(_))
                     .then(|| Arc::new(AtomicBool::new(false)));
-                let (entry, query, flag) = (entry.clone(), shared.clone(), pioneer.clone());
+                let (entry, query, flag) = (entry.clone(), share_query(&shared), pioneer.clone());
                 let mut attempt = Box::pin(async move {
                     let _permit = permit;
                     (index, entry.run(&query, client_tcp, flag.as_deref()).await)
@@ -378,7 +344,7 @@ impl Manager {
                     if let Some((_, result)) = completed {
                         if let Some(response) = self.configured_answer(
                             &self.entries[index],
-                            shared.bytes.as_ref(),
+                            shared.as_ref(),
                             result,
                             true,
                         ) {
@@ -569,13 +535,13 @@ async fn wait_for_hedge(at: Option<Instant>) {
 impl Entry {
     async fn run(
         &self,
-        request: &Request<'_>,
+        query: &Bytes,
         client_tcp: bool,
         pioneer: Option<&AtomicBool>,
     ) -> Result<Vec<u8>, String> {
         let deadline =
             (self.timeout_ms > 0).then(|| Instant::now() + Duration::from_millis(self.timeout_ms));
-        let attempt = self.attempt(request, client_tcp, deadline, pioneer);
+        let attempt = self.attempt(query, client_tcp, deadline, pioneer);
         if matches!(self.backend, Backend::Legacy { .. })
             && let Some(at) = deadline
         {
@@ -589,12 +555,11 @@ impl Entry {
 
     async fn attempt(
         &self,
-        request: &Request<'_>,
+        query: &Bytes,
         client_tcp: bool,
         deadline: Option<Instant>,
         pioneer: Option<&AtomicBool>,
     ) -> Result<Vec<u8>, String> {
-        let query = request.bytes.as_ref();
         match &self.backend {
             Backend::Legacy {
                 host,
@@ -633,11 +598,7 @@ impl Entry {
                 Err(last_err.unwrap_or_else(|| "no addresses".into()))
             }
             Backend::Encrypted(channel) => {
-                let message = request
-                    .parsed
-                    .as_ref()
-                    .ok_or("missing encrypted preflight")?;
-                let response = channel.query(message, deadline, pioneer).await?;
+                let response = channel.query(query, deadline, pioneer).await?;
                 crate::wire::validate_response(query, &response)
                     .map_err(|err| format!("rejected response: {err}"))?;
                 Ok(response)
@@ -655,26 +616,9 @@ pub(crate) fn is_self_address(addr: SocketAddr, listeners: &[SocketAddr]) -> boo
     })
 }
 
-/// Encrypted transports re-encode requests. Keep the supported stub-query
-/// shape bounded: one question, no resource records or signatures, and an
-/// optional EDNS record, even with the patched encoder.
-fn safe_encrypted_query(message: &Message) -> bool {
-    message.metadata.message_type == MessageType::Query
-        && message.metadata.op_code == OpCode::Query
-        && message.queries.len() == 1
-        && message.answers.is_empty()
-        && message.authorities.is_empty()
-        && message.additionals.is_empty()
-        && message.signature.is_none()
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-    use hickory_net::proto::op::Query;
-    use hickory_net::proto::rr::{Name, RData, Record, RecordType, rdata::A};
-    use std::net::Ipv4Addr;
-    use std::str::FromStr;
     use tokio::net::UdpSocket;
 
     #[test]
@@ -695,24 +639,22 @@ mod tests {
                 let mut frame = vec![0, 0];
                 frame.extend_from_slice(&wire);
                 for query in [Bytes::copy_from_slice(&wire), Bytes::from(frame).slice(2..)] {
-                    let request = Request::new(&query, encrypted).unwrap();
-                    assert!(matches!(request.bytes, Cow::Borrowed(_)));
-                    let first = Arc::new(request.into_owned());
-                    let second = Arc::clone(&first);
-                    assert_eq!(first.bytes.as_ptr(), query.as_ptr());
-                    assert_eq!(first.parsed.is_some(), encrypted);
-                    if let Some(parsed) = &first.parsed {
-                        assert!(std::ptr::eq(parsed, second.parsed.as_ref().unwrap()));
+                    if encrypted {
+                        preflight_encrypted(&query).unwrap();
                     }
+                    let first = share_query(&query);
+                    let second = share_query(&first);
+                    assert_eq!(first.as_ptr(), query.as_ptr());
+                    assert_eq!(second.as_ptr(), query.as_ptr());
                     drop(query);
                     drop(first);
-                    assert_eq!(second.bytes.as_ref().as_ref(), wire);
+                    assert_eq!(second.as_ref(), wire);
                     checked += 1;
                 }
             }
         }
         assert_eq!(checked, 16);
-        assert!(Request::new(&Bytes::from_static(&[0; 12]), true).is_err());
+        assert!(preflight_encrypted(&[0; 12]).is_err());
     }
 
     #[test]
@@ -740,69 +682,72 @@ mod tests {
 
     #[test]
     fn encrypted_encoder_accepts_only_single_question_queries() {
-        use hickory_net::proto::op::Edns;
-        use hickory_net::proto::rr::{
-            DNSClass,
-            rdata::{TSIG, tsig::TsigAlgorithm},
-        };
+        let base = crate::probe::QUERY.to_vec();
+        assert!(preflight_encrypted(&base).is_ok());
 
-        let name = Name::from_str("example.com.").unwrap();
-        let mut query = Message::new(0, MessageType::Query, OpCode::Query);
-        query.add_query(Query::query(name.clone(), RecordType::A));
-        for edns in [None, Some(Edns::new())] {
-            query.edns = edns;
-            assert!(Request::new(&Bytes::from(query.to_vec().unwrap()), true).is_ok());
-        }
+        let mut with_opt = base.clone();
+        with_opt[11] = 1;
+        with_opt.extend_from_slice(&crate::wire::minimal_opt(0));
+        assert!(preflight_encrypted(&with_opt).is_ok());
 
-        // Exercise the encoder and parser boundary, not only the in-memory guard:
-        // the new Message API separates authorities, EDNS, and TSIG fields.
-        let record = Record::from_rdata(name.clone(), 60, RData::A(A(Ipv4Addr::new(192, 0, 2, 1))));
-        let mut invalid = Vec::new();
-        let mut message = query.clone();
-        message.answers.push(record.clone());
-        invalid.push(message);
-        let mut message = query.clone();
-        message.authorities.push(record.clone());
-        invalid.push(message);
-        let mut message = query.clone();
-        message.additionals.push(record);
-        invalid.push(message);
-        let mut message = query.clone();
-        message.queries.clear();
-        invalid.push(message);
-        let mut message = query.clone();
-        message.queries.push(message.queries[0].clone());
-        invalid.push(message);
-        let mut message = query.clone();
-        message.metadata.message_type = MessageType::Response;
-        invalid.push(message);
-        let mut message = query.clone();
-        message.metadata.op_code = OpCode::Update;
-        invalid.push(message);
-        let mut message = query;
-        let mut signature = Record::from_rdata(
-            name,
-            0,
-            TSIG::new(
-                TsigAlgorithm::HmacSha256,
-                0,
-                300,
-                Vec::new(),
-                0,
-                None,
-                Vec::new(),
-            ),
-        );
-        signature.dns_class = DNSClass::ANY;
-        message.signature = Some(Box::new(signature));
-        invalid.push(message);
+        let a_rr = [0xc0, 12, 0, 1, 0, 1, 0, 0, 0, 60, 0, 4, 192, 0, 2, 1];
+        let tsig_rr = [0, 0, 250, 0, 255, 0, 0, 0, 0, 0, 0];
 
-        for message in invalid {
-            let bytes = message.to_vec().unwrap();
-            let parsed =
-                Message::from_vec(&bytes).expect("fixture must be a decodable DNS message");
-            assert!(!safe_encrypted_query(&parsed), "{parsed:?}");
-            assert!(Request::new(&Bytes::from(bytes), true).is_err());
+        let mut invalid: Vec<(Vec<u8>, u8)> = Vec::new();
+        // Answer RR -> NOTIMP
+        let mut msg = base.clone();
+        msg[7] = 1;
+        msg.extend_from_slice(&a_rr);
+        invalid.push((msg, 4));
+        // Authority RR -> NOTIMP
+        let mut msg = base.clone();
+        msg[9] = 1;
+        msg.extend_from_slice(&a_rr);
+        invalid.push((msg, 4));
+        // Non-OPT additional RR -> NOTIMP
+        let mut msg = base.clone();
+        msg[11] = 1;
+        msg.extend_from_slice(&a_rr);
+        invalid.push((msg, 4));
+        // QDCOUNT = 0 -> NOTIMP
+        let mut msg = vec![0; 12];
+        msg[2] = 0x01;
+        invalid.push((msg, 4));
+        // QDCOUNT = 2 -> NOTIMP
+        let mut msg = base.clone();
+        msg[5] = 2;
+        msg.extend_from_slice(&base[12..]);
+        invalid.push((msg, 4));
+        // QR = 1 (Response) -> NOTIMP
+        let mut msg = base.clone();
+        msg[2] |= 0x80;
+        invalid.push((msg, 4));
+        // OpCode = Update -> NOTIMP
+        let mut msg = base.clone();
+        msg[2] |= 5 << 3;
+        invalid.push((msg, 4));
+        // TSIG signature RR -> NOTIMP
+        let mut msg = base.clone();
+        msg[11] = 1;
+        msg.extend_from_slice(&tsig_rr);
+        invalid.push((msg, 4));
+        // Truncated question -> FORMERR
+        invalid.push((base[..12].to_vec(), 1));
+        // Duplicate OPT -> FORMERR
+        let mut msg = with_opt.clone();
+        msg[11] = 2;
+        msg.extend_from_slice(&crate::wire::minimal_opt(0));
+        invalid.push((msg, 1));
+        // Truncated EDNS option TLV -> FORMERR
+        let mut msg = with_opt;
+        *msg.last_mut().unwrap() = 3;
+        msg.extend_from_slice(&[0, 12, 0]);
+        invalid.push((msg, 1));
+
+        for (bytes, expected_rcode) in invalid {
+            let err = preflight_encrypted(&bytes).expect_err("must reject invalid query");
+            assert_eq!(err.bytes[3] & 0x0f, expected_rcode, "{bytes:?}");
+            assert!(!err.cacheable);
         }
     }
 

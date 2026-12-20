@@ -1,78 +1,98 @@
-//! Hickory 0.26's HTTP clients discard response headers. Keep them until
-//! RFC 8484 §5.1 aging, then hand the adjusted DNS wire image to DnsExchange.
+//! Direct DNS-over-HTTPS (HTTP/2 and HTTP/3, RFC 8484) without Hickory message
+//! parsing or re-encoding. Retains HTTP response headers for RFC 8484 §5.1 aging.
 
+use super::{AliveGuard, SendFailure};
 use crate::config::{Proto, Upstream};
 use crate::wire;
-use bytes::Bytes;
-use futures_core::Stream;
-use hickory_net::NetError;
-use hickory_net::h3::BodyStream;
-use hickory_net::http::fetch_body;
-use hickory_net::proto::op::{DnsRequest, DnsResponse};
-use hickory_net::xfer::{DnsRequestSender, DnsResponseStream};
+use bytes::{Buf, Bytes};
+use http::header::HeaderValue;
 use http::{HeaderMap, Request, Uri, Version, header, response::Parts};
 use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr};
-use std::pin::Pin;
 use std::sync::Arc;
-use std::task::{Context, Poll};
+use std::sync::atomic::AtomicBool;
 
 const DNS: &str = "application/dns-message";
+const DNS_HEADER: HeaderValue = HeaderValue::from_static(DNS);
+const MAX_DNS_MESSAGE: usize = u16::MAX as usize;
 
 #[derive(Clone)]
-enum Sender {
-    H2(h2::client::SendRequest<Bytes>),
-    H3(h3::client::SendRequest<h3_quinn::OpenStreams, Bytes>),
-}
-
-pub(super) struct Connection {
+pub(super) struct H2Client {
     uri: Uri,
-    sender: Sender,
-    // DnsExchange polls the driver alongside its outbound request queue.
-    // Closing the exchange drops the driver, including during cancellation.
-    driver: Option<Pin<Box<dyn Future<Output = ()> + Send>>>,
+    sender: h2::client::SendRequest<Bytes>,
 }
 
-pub(super) async fn connect(
-    up: &Upstream,
-    tls: &rustls::ClientConfig,
-    addr: SocketAddr,
-) -> Result<Connection, NetError> {
+#[derive(Clone)]
+pub(super) struct H3Client {
+    uri: Uri,
+    sender: h3::client::SendRequest<h3_quinn::OpenStreams, Bytes>,
+    _conn: Arc<H3ConnGuard>,
+}
+
+struct H3ConnGuard(quinn::Connection);
+
+impl Drop for H3ConnGuard {
+    fn drop(&mut self) {
+        self.0.close(0u32.into(), b"");
+    }
+}
+
+fn build_uri(up: &Upstream) -> Result<Uri, String> {
     let authority = if up.port == 443 {
         up.host.clone()
     } else {
         format!("{}:{}", up.host, up.port)
     };
-    let uri = Uri::builder()
+    Uri::builder()
         .scheme("https")
         .authority(authority)
         .path_and_query(up.path.as_str())
         .build()
-        .map_err(|_| NetError::Message("invalid DoH URL"))?;
-    let mut tls = tls.clone();
-    if up.proto == Proto::Doh {
-        tls.alpn_protocols = vec![b"h2".to_vec()];
-        let name = rustls::pki_types::ServerName::try_from(up.host.clone())
-            .map_err(|_| NetError::Message("invalid DoH host"))?;
-        let tcp = tokio::net::TcpStream::connect(addr).await?;
-        tcp.set_nodelay(true)?;
-        let tls = tokio_rustls::TlsConnector::from(Arc::new(tls))
-            .connect(name, tcp)
-            .await?;
-        let (sender, driver) = h2::client::Builder::new()
-            .enable_push(false)
-            .handshake(tls)
-            .await?;
-        return Ok(Connection {
-            uri,
-            sender: Sender::H2(sender),
-            driver: Some(Box::pin(async move {
-                let _ = driver.await;
-            })),
-        });
-    }
+        .map_err(|_| "invalid DoH URL".to_string())
+}
 
+pub(super) async fn connect_h2(
+    up: &Upstream,
+    tls: &rustls::ClientConfig,
+    addr: SocketAddr,
+) -> Result<(H2Client, Arc<AtomicBool>), String> {
+    let uri = build_uri(up)?;
+    let mut tls = tls.clone();
+    tls.alpn_protocols = vec![b"h2".to_vec()];
+    let name = rustls::pki_types::ServerName::try_from(up.host.clone())
+        .map_err(|_| "invalid DoH host".to_string())?;
+    let tcp = tokio::net::TcpStream::connect(addr)
+        .await
+        .map_err(|err| format!("tcp connect: {err}"))?;
+    let _ = tcp.set_nodelay(true);
+    let tls = tokio_rustls::TlsConnector::from(Arc::new(tls))
+        .connect(name, tcp)
+        .await
+        .map_err(|err| format!("tls handshake: {err}"))?;
+    let (sender, driver) = h2::client::Builder::new()
+        .enable_push(false)
+        .handshake(tls)
+        .await
+        .map_err(|err| format!("h2 handshake: {err}"))?;
+    let alive = Arc::new(AtomicBool::new(true));
+    let guard = AliveGuard(alive.clone());
+    tokio::spawn(async move {
+        let _guard = guard;
+        let _ = driver.await;
+    });
+    Ok((H2Client { uri, sender }, alive))
+}
+
+pub(super) async fn connect_h3(
+    up: &Upstream,
+    tls: &rustls::ClientConfig,
+    addr: SocketAddr,
+) -> Result<(H3Client, Arc<AtomicBool>), String> {
+    debug_assert_eq!(up.proto, Proto::Doh3);
+    let uri = build_uri(up)?;
+    let mut tls = tls.clone();
     tls.alpn_protocols = vec![b"h3".to_vec()];
-    let crypto = quinn::crypto::rustls::QuicClientConfig::try_from(tls)?;
+    let crypto = quinn::crypto::rustls::QuicClientConfig::try_from(tls)
+        .map_err(|err| format!("quic tls config: {err}"))?;
     let mut config = quinn::ClientConfig::new(Arc::new(crypto));
     let mut transport = quinn::TransportConfig::default();
     transport
@@ -81,137 +101,204 @@ pub(super) async fn connect(
         .max_concurrent_bidi_streams(0u32.into())
         .max_concurrent_uni_streams(4u32.into());
     config.transport_config(Arc::new(transport));
-    let local = if addr.is_ipv4() {
+    let local: SocketAddr = if addr.is_ipv4() {
         (Ipv4Addr::UNSPECIFIED, 0).into()
     } else {
         (Ipv6Addr::UNSPECIFIED, 0).into()
     };
-    let endpoint = quinn::Endpoint::client(local)?;
-    let quic = endpoint.connect_with(config, addr, &up.host)?.await?;
-    let (mut driver, sender) = h3::client::new(h3_quinn::Connection::new(quic))
+    let endpoint = quinn::Endpoint::client(local).map_err(|err| format!("quic bind: {err}"))?;
+    let quic = endpoint
+        .connect_with(config, addr, &up.host)
+        .map_err(|err| format!("quic connect: {err}"))?
         .await
-        .map_err(|_| NetError::Message("HTTP/3 connection failed"))?;
-    Ok(Connection {
-        uri,
-        sender: Sender::H3(sender),
-        driver: Some(Box::pin(async move {
-            driver.wait_idle().await;
-        })),
-    })
+        .map_err(|err| format!("quic handshake: {err}"))?;
+    let (mut driver, sender) = h3::client::new(h3_quinn::Connection::new(quic.clone()))
+        .await
+        .map_err(|_| "HTTP/3 connection failed".to_string())?;
+    let alive = Arc::new(AtomicBool::new(true));
+    let guard = AliveGuard(alive.clone());
+    tokio::spawn(async move {
+        let _guard = guard;
+        let _endpoint = endpoint;
+        driver.wait_idle().await;
+    });
+    Ok((
+        H3Client {
+            uri,
+            sender,
+            _conn: Arc::new(H3ConnGuard(quic)),
+        },
+        alive,
+    ))
 }
 
-impl Stream for Connection {
-    type Item = Result<(), NetError>;
+/// Zero the 2-byte DNS message ID per RFC 8484 §4.1 without parsing.
+fn zero_id_body(query: &Bytes) -> Bytes {
+    if query.len() >= 2 && query[0] == 0 && query[1] == 0 {
+        return query.clone();
+    }
+    let mut buf = Vec::with_capacity(query.len());
+    buf.extend_from_slice(&[0, 0]);
+    if query.len() > 2 {
+        buf.extend_from_slice(&query[2..]);
+    }
+    Bytes::from(buf)
+}
 
-    fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
-        match &mut self.driver {
-            Some(driver) => driver.as_mut().poll(cx).map(|()| None),
-            None => Poll::Ready(None),
+fn post_request(uri: &Uri, version: Version, body_len: usize) -> Result<Request<()>, SendFailure> {
+    let mut req = Request::post(uri.clone())
+        .version(version)
+        .body(())
+        .map_err(|_| SendFailure::Request("invalid DoH request".into()))?;
+    let headers = req.headers_mut();
+    headers.insert(header::CONTENT_TYPE, DNS_HEADER);
+    headers.insert(header::ACCEPT, DNS_HEADER);
+    headers.insert(header::CONTENT_LENGTH, HeaderValue::from(body_len));
+    Ok(req)
+}
+
+impl H2Client {
+    pub(super) async fn send(&self, query: &Bytes) -> Result<Vec<u8>, SendFailure> {
+        let mut sender = self
+            .sender
+            .clone()
+            .ready()
+            .await
+            .map_err(classify_h2_error)?;
+        let body = zero_id_body(query);
+        let request = post_request(&self.uri, Version::HTTP_2, body.len())?;
+        let (reply, mut stream) = sender
+            .send_request(request, false)
+            .map_err(classify_h2_error)?;
+        drop(sender);
+        stream.send_data(body, true).map_err(classify_h2_error)?;
+        drop(stream);
+        let (parts, mut recv) = reply.await.map_err(classify_h2_error)?.into_parts();
+        let (expected_len, age) = check_response_headers(&parts)?;
+        drop(parts);
+        let mut bytes = Vec::with_capacity(expected_len.unwrap_or(0).min(4096));
+        while let Some(chunk) = recv.data().await {
+            let frame = chunk.map_err(classify_h2_error)?;
+            // Return HTTP/2 connection flow-control credit as frames arrive so
+            // interleaved replies cannot deadlock the shared connection window.
+            recv.flow_control()
+                .release_capacity(frame.len())
+                .map_err(classify_h2_error)?;
+            append_bounded(&mut bytes, &frame)?;
         }
+        finalize_body(age, bytes, expected_len)
     }
 }
 
-impl DnsRequestSender for Connection {
-    fn send_message(&mut self, mut query: DnsRequest) -> DnsResponseStream {
-        query.metadata.id = 0;
-        let body = match query.to_vec() {
-            Ok(body) => Bytes::from(body),
-            Err(err) => return NetError::from(err).into(),
-        };
-        Box::pin(self.sender.clone().post(self.uri.clone(), body)).into()
-    }
-
-    fn shutdown(&mut self) {
-        self.driver = None;
-    }
-
-    fn is_shutdown(&self) -> bool {
-        self.driver.is_none()
-    }
-}
-
-impl Sender {
-    async fn post(self, uri: Uri, body: Bytes) -> Result<DnsResponse, NetError> {
-        let version = match self {
-            Self::H2(_) => Version::HTTP_2,
-            Self::H3(_) => Version::HTTP_3,
-        };
-        let request = Request::post(uri)
-            .version(version)
-            .header(header::CONTENT_TYPE, DNS)
-            .header(header::ACCEPT, DNS)
-            .header(header::CONTENT_LENGTH, body.len())
-            .body(())
-            .map_err(|_| NetError::Message("invalid DoH request"))?;
-        match self {
-            Self::H2(sender) => {
-                let (reply, mut stream) = sender.ready().await?.send_request(request, false)?;
-                stream.send_data(body, true)?;
-                let (parts, body) = reply.await?.into_parts();
-                response(parts, H2Body(body)).await
-            }
-            Self::H3(mut sender) => {
-                let mut stream = sender.send_request(request).await?;
-                stream.send_data(body).await?;
-                stream.finish().await?;
-                let (parts, ()) = stream.recv_response().await?.into_parts();
-                let body = BodyStream::from(|cx: &mut Context<'_>| stream.poll_recv_data(cx));
-                response(parts, body).await
+impl H3Client {
+    pub(super) async fn send(&self, query: &Bytes) -> Result<Vec<u8>, SendFailure> {
+        let body = zero_id_body(query);
+        let request = post_request(&self.uri, Version::HTTP_3, body.len())?;
+        let mut sender = self.sender.clone();
+        let mut stream = sender
+            .send_request(request)
+            .await
+            .map_err(|_| SendFailure::Transport("HTTP/3 send failed".into()))?;
+        stream
+            .send_data(body)
+            .await
+            .map_err(|_| SendFailure::Transport("HTTP/3 data failed".into()))?;
+        stream
+            .finish()
+            .await
+            .map_err(|_| SendFailure::Transport("HTTP/3 finish failed".into()))?;
+        let (parts, ()) = stream
+            .recv_response()
+            .await
+            .map_err(|_| SendFailure::Transport("HTTP/3 response failed".into()))?
+            .into_parts();
+        let (expected_len, age) = check_response_headers(&parts)?;
+        drop(parts);
+        let mut bytes = Vec::with_capacity(expected_len.unwrap_or(0).min(4096));
+        while let Some(mut chunk) = stream
+            .recv_data()
+            .await
+            .map_err(|_| SendFailure::Transport("HTTP/3 body failed".into()))?
+        {
+            while chunk.has_remaining() {
+                let slice = chunk.chunk();
+                append_bounded(&mut bytes, slice)?;
+                let n = slice.len();
+                chunk.advance(n);
             }
         }
+        finalize_body(age, bytes, expected_len)
     }
 }
 
-/// `fetch_body` copies each frame into a bounded DNS buffer. Return its
-/// HTTP/2 credit as we go, or interleaved replies can exhaust the shared
-/// connection window before any one of them reaches END_STREAM.
-struct H2Body(h2::RecvStream);
-
-impl Stream for H2Body {
-    type Item = Result<Bytes, h2::Error>;
-
-    fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
-        match self.0.poll_data(cx) {
-            Poll::Ready(Some(Ok(frame))) => {
-                self.0.flow_control().release_capacity(frame.len())?;
-                Poll::Ready(Some(Ok(frame)))
-            }
-            other => other,
-        }
+fn classify_h2_error(err: h2::Error) -> SendFailure {
+    if err.is_go_away() || err.is_io() {
+        return SendFailure::Transport("connection closed".into());
     }
+    if err.is_reset() {
+        return SendFailure::Request("HTTP/2 stream reset".into());
+    }
+    SendFailure::Transport("connection closed".into())
 }
 
-async fn response<E: Into<NetError>>(
-    parts: Parts,
-    body: impl Stream<Item = Result<impl bytes::Buf, E>> + Unpin,
-) -> Result<DnsResponse, NetError> {
+fn check_response_headers(parts: &Parts) -> Result<(Option<usize>, u64), SendFailure> {
     if !parts.status.is_success() {
-        return Err(NetError::Http {
-            status: parts.status,
-            body: String::new(),
-        });
+        return Err(SendFailure::Request(format!("HTTP {}", parts.status)));
     }
     let headers = &parts.headers;
     if headers
         .get(header::CONTENT_TYPE)
         .is_some_and(|value| value != DNS)
     {
-        return Err(NetError::InvalidContentType(String::new()));
+        return Err(SendFailure::Request("invalid content-type".into()));
     }
     let length = headers
         .get(header::CONTENT_LENGTH)
-        .map(|value| value.to_str()?.parse::<usize>().map_err(NetError::from))
+        .map(|value| {
+            value
+                .to_str()
+                .ok()
+                .and_then(|s| s.parse::<usize>().ok())
+                .ok_or_else(|| SendFailure::Request("invalid content-length".into()))
+        })
         .transpose()?;
-    let mut bytes = fetch_body(body, length).await?;
-    let age = age_seconds(headers);
+    if length.is_some_and(|n| n > MAX_DNS_MESSAGE) {
+        return Err(SendFailure::Request("response too large".into()));
+    }
+    Ok((length, age_seconds(headers)))
+}
+
+fn append_bounded(bytes: &mut Vec<u8>, chunk: &[u8]) -> Result<(), SendFailure> {
+    if bytes.len() + chunk.len() > MAX_DNS_MESSAGE {
+        return Err(SendFailure::Request("response too large".into()));
+    }
+    bytes.extend_from_slice(chunk);
+    Ok(())
+}
+
+fn finalize_body(
+    age: u64,
+    mut bytes: Vec<u8>,
+    expected_len: Option<usize>,
+) -> Result<Vec<u8>, SendFailure> {
+    if let Some(expected) = expected_len
+        && bytes.len() != expected
+    {
+        return Err(SendFailure::Request(
+            "body size does not match expected content-length".into(),
+        ));
+    }
+    if bytes.len() < 12 {
+        return Err(SendFailure::Request("DNS response shorter than header".into()));
+    }
     if age != 0 {
         // Normalize negative SOA TTLs against MINIMUM before subtracting Age.
         wire::cap_negative_ttl(&mut bytes, u32::MAX);
         if !wire::adjust_ttls(&mut bytes, age) {
-            return Err(NetError::Message("invalid aged DNS response"));
+            return Err(SendFailure::Request("invalid aged DNS response".into()));
         }
     }
-    Ok(DnsResponse::from_buffer(bytes.into())?)
+    Ok(bytes)
 }
 
 /// RFC 9111 §§1.2.2, 5.1. Use the first value, ignore invalid syntax and
@@ -231,19 +318,18 @@ fn age_seconds(headers: &HeaderMap) -> u64 {
 mod tests {
     use super::*;
 
-    struct OneFrame(Option<Bytes>);
-
-    impl Stream for OneFrame {
-        type Item = Result<Bytes, NetError>;
-
-        fn poll_next(mut self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
-            Poll::Ready(self.0.take().map(Ok))
+    fn collect_response(parts: &Parts, chunks: &[&[u8]]) -> Result<Vec<u8>, SendFailure> {
+        let (expected_len, age) = check_response_headers(parts)?;
+        let mut bytes = Vec::with_capacity(expected_len.unwrap_or(0).min(4096));
+        for chunk in chunks {
+            append_bounded(&mut bytes, chunk)?;
         }
+        finalize_body(age, bytes, expected_len)
     }
 
-    #[tokio::test]
+    #[test]
     #[ignore = "manual local DoH body and DNS decoding benchmark"]
-    async fn benchmark_doh_body() {
+    fn benchmark_doh_body() {
         use std::hint::black_box;
         use std::time::Instant;
 
@@ -259,15 +345,14 @@ mod tests {
                 dns.resize(dns.len() + usize::from(size), 0);
             }
             let frame = Bytes::from(dns);
-            let iterations = if size > 4096 { 400 } else { 10000 };
+            let iterations = if size > 4096 { 4000 } else { 100_000 };
             let mut times = [0.; 7];
             for time in &mut times {
                 let start = Instant::now();
                 for _ in 0..iterations {
                     let (parts, _) = http::Response::new(()).into_parts();
-                    let stream = OneFrame(Some(black_box(frame.clone())));
-                    let answer = response(parts, stream).await.unwrap();
-                    black_box(answer.into_buffer());
+                    let answer = collect_response(&parts, &[black_box(&frame)]).unwrap();
+                    black_box(answer);
                 }
                 *time = start.elapsed().as_nanos() as f64 / f64::from(iterations);
             }
@@ -282,8 +367,8 @@ mod tests {
         }
     }
 
-    #[tokio::test]
-    async fn verify_http_age() {
+    #[test]
+    fn verify_http_age() {
         // Independent wire oracle. Every packet ends with an additional A
         // and an OPT whose flag word looks like a nonzero TTL.
         const VALUES: [u32; 8] = [0, 1, 599, 600, 601, 900, 0x7fff_ffff, 0x8000_0001];
@@ -339,8 +424,7 @@ mod tests {
                             .body(())
                             .unwrap()
                             .into_parts();
-                        let stream = OneFrame(Some(Bytes::copy_from_slice(&dns)));
-                        let actual = response(parts, stream).await.unwrap().into_buffer();
+                        let actual = collect_response(&parts, &[&dns]).unwrap();
                         let mut expected = dns.clone();
                         let normal = if ttl < 1 << 31 { ttl } else { 0 };
                         let lifetime = if kind == 0 {
@@ -389,5 +473,28 @@ mod tests {
             headers.append(header::AGE, "7".parse().unwrap());
             assert_eq!(age_seconds(&headers), expected, "Age {value:?}");
         }
+    }
+
+    #[test]
+    fn body_collection_enforces_size_and_content_length_bounds() {
+        let (parts, _) = http::Response::builder()
+            .header(header::CONTENT_LENGTH, MAX_DNS_MESSAGE + 1)
+            .body(())
+            .unwrap()
+            .into_parts();
+        assert!(collect_response(&parts, &[]).is_err());
+
+        let (parts, _) = http::Response::new(()).into_parts();
+        let exact = vec![0u8; MAX_DNS_MESSAGE];
+        assert_eq!(collect_response(&parts, &[&exact]).unwrap().len(), MAX_DNS_MESSAGE);
+        assert!(collect_response(&parts, &[&exact, &[0]]).is_err());
+        assert!(collect_response(&parts, &[&[0; 11]]).is_err());
+
+        let (parts, _) = http::Response::builder()
+            .header(header::CONTENT_LENGTH, 13)
+            .body(())
+            .unwrap()
+            .into_parts();
+        assert!(collect_response(&parts, &[&[0; 12]]).is_err());
     }
 }

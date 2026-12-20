@@ -3,10 +3,10 @@ use super::tests::test_tls_configs;
 use crate::config::{IpStack, Proto, Upstream};
 use crate::upstream::{Backend, Manager};
 use bytes::{Buf, Bytes};
-use hickory_net::h3::h3_server::H3Server;
 use http::{Request, Response};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, UdpSocket};
 use tokio::task::{JoinHandle, JoinSet};
 
@@ -20,29 +20,19 @@ fn query(tag: u8) -> Vec<u8> {
     q
 }
 
-fn reply(req: Request<()>, mut dns: Vec<u8>, port: u16) -> (Response<()>, Bytes) {
-    assert_eq!(req.method(), "POST");
-    assert_eq!(req.uri().path_and_query().unwrap().as_str(), PATH);
-    assert_eq!(req.uri().port_u16(), Some(port));
-    assert_eq!(req.uri().host(), Some("resolver.test"));
-    assert_eq!(req.headers()["accept"], "application/dns-message");
-    assert_eq!(req.headers()["content-type"], "application/dns-message");
+fn reply_dns(mut dns: Vec<u8>, require_zero_id: bool) -> (u8, u32, Vec<u8>) {
     let tag = dns[13];
-    assert_eq!(&dns[..2], &[0, 0]);
+    if require_zero_id {
+        assert_eq!(&dns[..2], &[0, 0]);
+    }
     assert_eq!(&dns[2..], &query(tag)[2..]);
     let age = match tag {
         b'0' => 0,
         b'1' | b'4' | b'6' | b'7' => 250,
         b'2' => 600,
         b'3' => 900,
-        b'5' => {
-            return (
-                Response::builder().status(503).body(()).unwrap(),
-                Bytes::from_static(b"unavailable"),
-            );
-        }
         b'a'..=b'p' => u32::from(tag - b'a') * 31,
-        _ => unreachable!(),
+        _ => 0,
     };
     dns[2] = 0x81;
     dns[3] = 0x80;
@@ -67,6 +57,23 @@ fn reply(req: Request<()>, mut dns: Vec<u8>, port: u16) -> (Response<()>, Bytes)
         dns.extend_from_slice(&PADDING.to_be_bytes());
         dns.resize(dns.len() + usize::from(PADDING), 0);
     }
+    (tag, age, dns)
+}
+
+fn reply(req: Request<()>, dns: Vec<u8>, port: u16) -> (Response<()>, Bytes) {
+    assert_eq!(req.method(), "POST");
+    assert_eq!(req.uri().path_and_query().unwrap().as_str(), PATH);
+    assert_eq!(req.uri().port_u16(), Some(port));
+    assert_eq!(req.uri().host(), Some("resolver.test"));
+    assert_eq!(req.headers()["accept"], "application/dns-message");
+    assert_eq!(req.headers()["content-type"], "application/dns-message");
+    if dns[13] == b'5' {
+        return (
+            Response::builder().status(503).body(()).unwrap(),
+            Bytes::from_static(b"unavailable"),
+        );
+    }
+    let (_, age, dns) = reply_dns(dns, true);
     let head = Response::builder()
         .header("content-type", "application/dns-message")
         .header("content-length", dns.len())
@@ -76,65 +83,145 @@ fn reply(req: Request<()>, mut dns: Vec<u8>, port: u16) -> (Response<()>, Bytes)
     (head, dns.into())
 }
 
+fn quic_server_endpoint(
+    socket: UdpSocket,
+    server: Arc<rustls::ServerConfig>,
+) -> quinn::Endpoint {
+    let crypto = quinn::crypto::rustls::QuicServerConfig::try_from(server).unwrap();
+    let server_config = quinn::ServerConfig::with_crypto(Arc::new(crypto));
+    quinn::Endpoint::new(
+        quinn::EndpointConfig::default(),
+        Some(server_config),
+        socket.into_std().unwrap(),
+        Arc::new(quinn::TokioRuntime),
+    )
+    .unwrap()
+}
+
 // Each server accepts exactly one connection. A redial cannot satisfy the test.
 async fn loopback(proto: Proto, hits: Arc<AtomicUsize>) -> (Manager, JoinHandle<()>) {
-    let alpn: &[u8] = if proto == Proto::Doh { b"h2" } else { b"h3" };
-    let (client, server) = test_tls_configs(Some(alpn));
-    let (addr, task) = if proto == Proto::Doh {
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = listener.local_addr().unwrap();
-        let task = tokio::spawn(async move {
-            let (socket, _) = listener.accept().await.unwrap();
-            let stream = tokio_rustls::TlsAcceptor::from(server)
-                .accept(socket)
-                .await
-                .unwrap();
-            let mut conn = h2::server::handshake(stream).await.unwrap();
-            let mut pending = None;
-            while let Some(req) = conn.accept().await {
-                let (req, mut send) = req.unwrap();
-                let mut data = Vec::new();
-                let (parts, mut body) = req.into_parts();
-                while let Some(chunk) = body.data().await {
-                    data.extend_from_slice(&chunk.unwrap());
+    let alpn: Option<&[u8]> = match proto {
+        Proto::Doh => Some(b"h2"),
+        Proto::Doh3 => Some(b"h3"),
+        Proto::Doq => Some(b"doq"),
+        Proto::Dot => None,
+        Proto::Legacy => unreachable!(),
+    };
+    let (client, server) = test_tls_configs(alpn);
+    let (addr, task) = match proto {
+        Proto::Doh => {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let task = tokio::spawn(async move {
+                let (socket, _) = listener.accept().await.unwrap();
+                let _ = socket.set_nodelay(true);
+                let stream = tokio_rustls::TlsAcceptor::from(server)
+                    .accept(socket)
+                    .await
+                    .unwrap();
+                let mut conn = h2::server::handshake(stream).await.unwrap();
+                let mut pending = None;
+                while let Some(req) = conn.accept().await {
+                    let (req, mut send) = req.unwrap();
+                    let mut data = Vec::new();
+                    let (parts, mut body) = req.into_parts();
+                    while let Some(chunk) = body.data().await {
+                        data.extend_from_slice(&chunk.unwrap());
+                    }
+                    let (head, mut body) =
+                        reply(Request::from_parts(parts, ()), data, addr.port());
+                    hits.fetch_add(1, Ordering::Relaxed);
+                    let mut stream = send.send_response(head, false).unwrap();
+                    if body.len() > 32_000 {
+                        // Send both prefixes before either tail. Neither response fits
+                        // in the original 65,535-byte connection window now.
+                        stream.send_data(body.split_to(32_000), false).unwrap();
+                        let Some((mut first, tail)) = pending.take() else {
+                            pending = Some((stream, body));
+                            continue;
+                        };
+                        first.send_data(tail, true).unwrap();
+                    }
+                    stream.send_data(body, true).unwrap();
                 }
-                let (head, mut body) = reply(Request::from_parts(parts, ()), data, addr.port());
-                hits.fetch_add(1, Ordering::Relaxed);
-                let mut stream = send.send_response(head, false).unwrap();
-                if body.len() > 32_000 {
-                    // Send both prefixes before either tail. Neither response fits
-                    // in the original 65,535-byte connection window now.
-                    stream.send_data(body.split_to(32_000), false).unwrap();
-                    let Some((mut first, tail)) = pending.take() else {
-                        pending = Some((stream, body));
-                        continue;
-                    };
-                    first.send_data(tail, true).unwrap();
+            });
+            (addr, task)
+        }
+        Proto::Doh3 => {
+            let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+            let addr = socket.local_addr().unwrap();
+            let endpoint = quic_server_endpoint(socket, server);
+            let task = tokio::spawn(async move {
+                let connecting = endpoint.accept().await.unwrap();
+                let quic = connecting.await.unwrap();
+                let mut conn: h3::server::Connection<h3_quinn::Connection, Bytes> =
+                    h3::server::Connection::new(h3_quinn::Connection::new(quic))
+                        .await
+                        .unwrap();
+                while let Ok(Some(resolver)) = conn.accept().await {
+                    let (req, mut stream) = resolver.resolve_request().await.unwrap();
+                    let mut data = Vec::new();
+                    while let Some(mut chunk) = stream.recv_data().await.unwrap() {
+                        data.extend_from_slice(&chunk.copy_to_bytes(chunk.remaining()));
+                    }
+                    let (head, body) = reply(req, data, addr.port());
+                    hits.fetch_add(1, Ordering::Relaxed);
+                    stream.send_response(head).await.unwrap();
+                    stream.send_data(body).await.unwrap();
+                    stream.finish().await.unwrap();
                 }
-                stream.send_data(body, true).unwrap();
-            }
-        });
-        (addr, task)
-    } else {
-        let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
-        let addr = socket.local_addr().unwrap();
-        let mut h3 = H3Server::with_socket_and_tls_config(socket, server).unwrap();
-        let task = tokio::spawn(async move {
-            let (mut conn, _) = h3.accept().await.unwrap().unwrap();
-            while let Some(req) = conn.accept().await {
-                let (req, mut stream) = req.unwrap();
-                let mut data = Vec::new();
-                while let Some(mut chunk) = stream.recv_data().await.unwrap() {
-                    data.extend_from_slice(&chunk.copy_to_bytes(chunk.remaining()));
+            });
+            (addr, task)
+        }
+        Proto::Dot => {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let task = tokio::spawn(async move {
+                let (socket, _) = listener.accept().await.unwrap();
+                let _ = socket.set_nodelay(true);
+                let mut stream = tokio_rustls::TlsAcceptor::from(server)
+                    .accept(socket)
+                    .await
+                    .unwrap();
+                while let Ok(size) = stream.read_u16().await {
+                    let mut data = vec![0u8; usize::from(size)];
+                    stream.read_exact(&mut data).await.unwrap();
+                    let (_, _, dns) = reply_dns(data, false);
+                    hits.fetch_add(1, Ordering::Relaxed);
+                    stream.write_u16(dns.len() as u16).await.unwrap();
+                    stream.write_all(&dns).await.unwrap();
+                    stream.flush().await.unwrap();
                 }
-                let (head, body) = reply(req, data, addr.port());
-                hits.fetch_add(1, Ordering::Relaxed);
-                stream.send_response(head).await.unwrap();
-                stream.send_data(body).await.unwrap();
-                stream.finish().await.unwrap();
-            }
-        });
-        (addr, task)
+            });
+            (addr, task)
+        }
+        Proto::Doq => {
+            let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+            let addr = socket.local_addr().unwrap();
+            let endpoint = quic_server_endpoint(socket, server);
+            let task = tokio::spawn(async move {
+                let connecting = endpoint.accept().await.unwrap();
+                let quic = connecting.await.unwrap();
+                while let Ok((mut send, mut recv)) = quic.accept_bi().await {
+                    let hits = hits.clone();
+                    tokio::spawn(async move {
+                        let mut len_buf = [0u8; 2];
+                        recv.read_exact(&mut len_buf).await.unwrap();
+                        let mut data = vec![0u8; usize::from(u16::from_be_bytes(len_buf))];
+                        recv.read_exact(&mut data).await.unwrap();
+                        let (_, _, dns) = reply_dns(data, true);
+                        hits.fetch_add(1, Ordering::Relaxed);
+                        let mut framed = Vec::with_capacity(2 + dns.len());
+                        framed.extend_from_slice(&(dns.len() as u16).to_be_bytes());
+                        framed.extend_from_slice(&dns);
+                        send.write_all(&framed).await.unwrap();
+                        send.finish().unwrap();
+                    });
+                }
+            });
+            (addr, task)
+        }
+        Proto::Legacy => unreachable!(),
     };
     let up = Upstream {
         name: "age".into(),
@@ -248,11 +335,39 @@ async fn concurrent_doh_replies_keep_their_own_age_after_an_http_error() {
 }
 
 #[tokio::test]
-#[ignore = "manual warm HTTP/2 and HTTP/3 encrypted round-trip benchmark"]
+async fn doq_and_dot_loopback_multiplex_small_and_large_answers() {
+    for proto in [Proto::Dot, Proto::Doq] {
+        let hits = Arc::new(AtomicUsize::new(0));
+        let (manager, task) = loopback(proto, hits.clone()).await;
+        let manager = Arc::new(manager);
+        let mut queries = JoinSet::new();
+        for tag in *b"0167" {
+            let manager = manager.clone();
+            queries.spawn(async move {
+                let q = query(tag);
+                let answer = manager.forward(&q, true).await.unwrap();
+                assert_eq!(answer[..2], q[..2]);
+                assert_eq!(answer[12..q.len()], q[12..]);
+                assert_eq!(ttl(&answer), 600);
+                if matches!(tag, b'6' | b'7') {
+                    assert_eq!(answer.len(), q.len() + 16 + 15 + usize::from(PADDING));
+                }
+            });
+        }
+        while let Some(result) = queries.join_next().await {
+            result.unwrap();
+        }
+        assert_eq!(hits.load(Ordering::Relaxed), 4);
+        task.abort();
+    }
+}
+
+#[tokio::test]
+#[ignore = "manual warm HTTP/2, HTTP/3, DoT and DoQ encrypted round-trip benchmark"]
 async fn benchmark_doh_loopback() {
     use std::time::Instant;
 
-    for proto in [Proto::Doh, Proto::Doh3] {
+    for proto in [Proto::Doh, Proto::Doh3, Proto::Dot, Proto::Doq] {
         let hits = Arc::new(AtomicUsize::new(0));
         let (manager, task) = loopback(proto, hits.clone()).await;
         for (tags, pairs) in [(*b"01", 512), (*b"67", 64)] {
@@ -266,8 +381,18 @@ async fn benchmark_doh_loopback() {
                     let (x, y) = (x.unwrap(), y.unwrap());
                     assert_eq!(x[..2], a[..2]);
                     assert_eq!(y[..2], b[..2]);
-                    assert_eq!(ttl(&x), if tags[0] == b'0' { 600 } else { 350 });
-                    assert_eq!(ttl(&y), 350);
+                    let expected_first = if matches!(proto, Proto::Doh | Proto::Doh3) {
+                        if tags[0] == b'0' { 600 } else { 350 }
+                    } else {
+                        600
+                    };
+                    let expected_second = if matches!(proto, Proto::Doh | Proto::Doh3) {
+                        350
+                    } else {
+                        600
+                    };
+                    assert_eq!(ttl(&x), expected_first);
+                    assert_eq!(ttl(&y), expected_second);
                     assert_eq!(x.len(), y.len());
                     size = x.len();
                 }

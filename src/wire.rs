@@ -471,6 +471,191 @@ fn questions_match(query: &[u8], response: &[u8]) -> Option<bool> {
     Some(matches && name.len() == echoed_len && sent_fields == echoed_fields)
 }
 
+/// Validate a DNS query intended for encrypted forwarding without allocating
+/// a parsed message tree. Returns `Err(1)` (FORMERR) for malformed wire syntax
+/// and `Err(4)` (NOTIMP) for well-formed queries outside the stub-query shape
+/// (one standard QUERY question, no answer/authority/non-OPT records).
+pub fn validate_encrypted_query(message: &[u8]) -> Result<(), u8> {
+    const FORMERR: u8 = 1;
+    const NOTIMP: u8 = 4;
+    if message.len() < HEADER_LEN {
+        return Err(FORMERR);
+    }
+    let qdcount = u16::from_be_bytes([message[4], message[5]]);
+    let ancount = u16::from_be_bytes([message[6], message[7]]);
+    let nscount = u16::from_be_bytes([message[8], message[9]]);
+    let arcount = u16::from_be_bytes([message[10], message[11]]);
+
+    // Hot path: uncompressed single standard QUERY with 0 or 1 root OPT.
+    if message[2] & 0xf8 == 0
+        && qdcount == 1
+        && ancount == 0
+        && nscount == 0
+        && arcount <= 1
+        && let Some(name) = plain_name(message)
+    {
+        let end = HEADER_LEN + name.len() + 4;
+        if arcount == 0 && end == message.len() {
+            return Ok(());
+        }
+        if arcount == 1
+            && message.get(end) == Some(&0)
+            && let Some(rr) = parse_rr(message, end)
+            && rr.kind == TYPE_OPT
+            && rr.end == message.len()
+            && valid_edns_options(message, rr.rdata_offset, rr.end)
+        {
+            return Ok(());
+        }
+    }
+
+    let mut offset = HEADER_LEN;
+    for _ in 0..qdcount {
+        offset = skip_name(message, offset)
+            .and_then(|end| end.checked_add(4))
+            .ok_or(FORMERR)?;
+        if offset > message.len() {
+            return Err(FORMERR);
+        }
+    }
+    for _ in 0..usize::from(ancount) + usize::from(nscount) {
+        offset = parse_rr(message, offset).ok_or(FORMERR)?.end;
+    }
+    let mut seen_opt = false;
+    let mut has_non_opt_ar = false;
+    for _ in 0..arcount {
+        let owner = offset;
+        let rr = parse_rr(message, offset).ok_or(FORMERR)?;
+        if rr.kind == TYPE_OPT {
+            if seen_opt
+                || message[owner] != 0
+                || !valid_edns_options(message, rr.rdata_offset, rr.end)
+            {
+                return Err(FORMERR);
+            }
+            seen_opt = true;
+        } else {
+            has_non_opt_ar = true;
+        }
+        offset = rr.end;
+    }
+    if offset != message.len() {
+        return Err(FORMERR);
+    }
+    if message[2] & 0xf8 != 0 || qdcount != 1 || ancount != 0 || nscount != 0 || has_non_opt_ar {
+        return Err(NOTIMP);
+    }
+    Ok(())
+}
+
+/// Encode a standard recursive IN query with ID 0 for `host` and `qtype`.
+pub fn encode_query(host: &str, qtype: u16) -> Result<Vec<u8>, String> {
+    let trimmed = host.strip_suffix('.').unwrap_or(host);
+    let mut message = Vec::with_capacity(HEADER_LEN + trimmed.len() + 6);
+    message.extend_from_slice(&[0, 0, 0x01, 0x00, 0, 1, 0, 0, 0, 0, 0, 0]);
+    if !trimmed.is_empty() {
+        let mut wire_len = 1usize; // terminating root label
+        for label in trimmed.split('.') {
+            if label.is_empty() || label.len() > 63 {
+                return Err(format!("invalid hostname: {host}"));
+            }
+            wire_len += 1 + label.len();
+            if wire_len > 255 {
+                return Err(format!("invalid hostname: {host}"));
+            }
+            message.push(label.len() as u8);
+            message.extend_from_slice(label.as_bytes());
+        }
+    }
+    message.push(0);
+    message.extend_from_slice(&qtype.to_be_bytes());
+    message.extend_from_slice(&[0, 1]); // IN
+    Ok(message)
+}
+
+/// Extract IN A and AAAA addresses and minimum RFC 2181 TTL from a DNS response.
+pub fn parse_bootstrap_ips(response: &[u8]) -> Result<(Vec<std::net::IpAddr>, u32), String> {
+    if response.len() < HEADER_LEN {
+        return Err("response shorter than DNS header".into());
+    }
+    let mut rcode = u16::from(response[3] & 0x0f);
+    let answers = usize::from(u16::from_be_bytes([response[6], response[7]]));
+    let authorities = usize::from(u16::from_be_bytes([response[8], response[9]]));
+    let additionals = usize::from(u16::from_be_bytes([response[10], response[11]]));
+    let mut offset = questions_end(response).ok_or_else(|| "malformed DNS question".to_string())?;
+    let mut ips = Vec::new();
+    let mut ttl = u32::MAX;
+    for _ in 0..answers {
+        let rr = parse_rr(response, offset).ok_or_else(|| "malformed DNS answer".to_string())?;
+        if rr.class == 1 {
+            match rr.kind {
+                1 => {
+                    if rr.rdlen != 4 {
+                        return Err("invalid A record length".into());
+                    }
+                    let octets: [u8; 4] = response[rr.rdata_offset..rr.rdata_offset + 4]
+                        .try_into()
+                        .unwrap();
+                    ips.push(std::net::IpAddr::V4(std::net::Ipv4Addr::from(octets)));
+                    ttl = ttl.min(rfc2181_ttl(rr.ttl));
+                }
+                28 => {
+                    if rr.rdlen != 16 {
+                        return Err("invalid AAAA record length".into());
+                    }
+                    let octets: [u8; 16] = response[rr.rdata_offset..rr.rdata_offset + 16]
+                        .try_into()
+                        .unwrap();
+                    ips.push(std::net::IpAddr::V6(std::net::Ipv6Addr::from(octets)));
+                    ttl = ttl.min(rfc2181_ttl(rr.ttl));
+                }
+                _ => {}
+            }
+        }
+        offset = rr.end;
+    }
+    for _ in 0..authorities {
+        offset = parse_rr(response, offset)
+            .ok_or_else(|| "malformed DNS authority".to_string())?
+            .end;
+    }
+    for _ in 0..additionals {
+        let rr =
+            parse_rr(response, offset).ok_or_else(|| "malformed DNS additional".to_string())?;
+        if rr.kind == TYPE_OPT {
+            rcode |= u16::from(response[rr.ttl_offset]) << 4;
+        }
+        offset = rr.end;
+    }
+    if rcode != 0 {
+        let name = match rcode {
+            1 => "FormErr",
+            2 => "ServFail",
+            3 => "NXDomain",
+            4 => "NotImp",
+            5 => "Refused",
+            _ => "DNS error",
+        };
+        return Err(name.into());
+    }
+    Ok((ips, ttl))
+}
+
+fn valid_edns_options(message: &[u8], mut pos: usize, end: usize) -> bool {
+    while pos < end {
+        if end - pos < 4 {
+            return false;
+        }
+        let len = usize::from(u16::from_be_bytes([message[pos + 2], message[pos + 3]]));
+        pos += 4;
+        if len > end - pos {
+            return false;
+        }
+        pos += len;
+    }
+    true
+}
+
 /// Classify RFC 7050 independently of cache eligibility. An unsupported
 /// discovery message gets a local DNS error, never a public lookup.
 pub fn nat64_discovery(query: &[u8]) -> Result<bool, u8> {
@@ -502,12 +687,9 @@ pub fn nat64_discovery(query: &[u8]) -> Result<bool, u8> {
         return Err(FORMERR);
     }
     // EDNS(0) options travel intact, including cookies and padding.
-    let mut pos = opt.rdata_offset;
-    while pos < opt.end {
-        let len = read_u16(query, pos + 2).ok_or(FORMERR)?;
-        pos += 4 + usize::from(len);
-    }
-    (pos == opt.end).then_some(true).ok_or(FORMERR)
+    valid_edns_options(query, opt.rdata_offset, opt.end)
+        .then_some(true)
+        .ok_or(FORMERR)
 }
 
 /// True for a client QUERY carrying more than one question. RFC 9619 requires
@@ -605,17 +787,17 @@ pub fn match_suffix(mut candidate: &[u8], suffixes: &[impl AsRef<str>]) -> Optio
 }
 
 #[derive(Clone, Copy)]
-struct ResourceRecord {
-    kind: u16,
-    class: u16,
-    ttl: u32,
-    ttl_offset: usize,
-    rdata_offset: usize,
-    rdlen: usize,
-    end: usize,
+pub(crate) struct ResourceRecord {
+    pub(crate) kind: u16,
+    pub(crate) class: u16,
+    pub(crate) ttl: u32,
+    pub(crate) ttl_offset: usize,
+    pub(crate) rdata_offset: usize,
+    pub(crate) rdlen: usize,
+    pub(crate) end: usize,
 }
 
-fn parse_rr(message: &[u8], offset: usize) -> Option<ResourceRecord> {
+pub(crate) fn parse_rr(message: &[u8], offset: usize) -> Option<ResourceRecord> {
     let offset = skip_name(message, offset)?;
     let kind = read_u16(message, offset)?;
     let class = read_u16(message, offset + 2)?;
@@ -678,7 +860,7 @@ fn skip_name(message: &[u8], offset: usize) -> Option<usize> {
 }
 
 /// Decode a possibly-compressed name into canonical lowercase wire form.
-fn read_name(message: &[u8], start: usize) -> Option<(Vec<u8>, usize)> {
+pub(crate) fn read_name(message: &[u8], start: usize) -> Option<(Vec<u8>, usize)> {
     let mut name = [0u8; 255];
     let mut name_len = 0;
     let end = walk_name(message, start, |label| {
@@ -1693,6 +1875,133 @@ mod tests {
             let index = match_domain_suffix(&compressed, &rules).unwrap();
             assert_eq!(rules[index], "corp.test");
         }
+    }
+
+    #[test]
+    fn verify_encrypted_query_validation() {
+        // Independent oracle over QR, OPCODE, section counts, OPT/EDNS shapes,
+        // non-OPT additional records, truncations, and trailing bytes.
+        let base_q = b"\x03www\x04test\0\0\x01\0\x01";
+        let a_rr = [1, b'a', 0, 0, 1, 0, 1, 0, 0, 0, 60, 0, 4, 192, 0, 2, 1];
+        let tsig_rr = [0, 0, 250, 0, 255, 0, 0, 0, 0, 0, 0];
+        let empty_opt = minimal_opt(0);
+        let mut padded_opt = minimal_opt(0).to_vec();
+        padded_opt[10] = 6;
+        padded_opt.extend_from_slice(&[0, 12, 0, 2, 0, 0]);
+        let mut bad_tlv_opt = minimal_opt(0).to_vec();
+        bad_tlv_opt[10] = 5; // declares 5 bytes, option says len=2 -> 6 bytes needed
+        bad_tlv_opt.extend_from_slice(&[0, 12, 0, 2, 0]);
+        let mut non_root_opt = vec![1, b'a', 0];
+        non_root_opt.extend_from_slice(&empty_opt[1..]);
+
+        #[derive(Clone, Copy)]
+        enum ArKind {
+            None,
+            EmptyOpt,
+            PaddedOpt,
+            BadTlvOpt,
+            NonRootOpt,
+            DupOpt,
+            NonOptA,
+            Tsig,
+        }
+        let ar_kinds = [
+            ArKind::None,
+            ArKind::EmptyOpt,
+            ArKind::PaddedOpt,
+            ArKind::BadTlvOpt,
+            ArKind::NonRootOpt,
+            ArKind::DupOpt,
+            ArKind::NonOptA,
+            ArKind::Tsig,
+        ];
+
+        let mut checked = 0usize;
+        for qr in [0u8, 1] {
+            for opcode in [0u8, 1, 5] {
+                for qd in [0u16, 1, 2] {
+                    for an in [0u16, 1] {
+                        for ns in [0u16, 1] {
+                            for ar_kind in ar_kinds {
+                                let ar_count: u16 = match ar_kind {
+                                    ArKind::None => 0,
+                                    ArKind::DupOpt => 2,
+                                    _ => 1,
+                                };
+                                let mut msg = vec![0x12, 0x34, (qr << 7) | (opcode << 3) | 1, 0];
+                                msg.extend_from_slice(&qd.to_be_bytes());
+                                msg.extend_from_slice(&an.to_be_bytes());
+                                msg.extend_from_slice(&ns.to_be_bytes());
+                                msg.extend_from_slice(&ar_count.to_be_bytes());
+                                for _ in 0..qd {
+                                    msg.extend_from_slice(base_q);
+                                }
+                                for _ in 0..an + ns {
+                                    msg.extend_from_slice(&a_rr);
+                                }
+                                match ar_kind {
+                                    ArKind::None => {}
+                                    ArKind::EmptyOpt => msg.extend_from_slice(&empty_opt),
+                                    ArKind::PaddedOpt => msg.extend_from_slice(&padded_opt),
+                                    ArKind::BadTlvOpt => msg.extend_from_slice(&bad_tlv_opt),
+                                    ArKind::NonRootOpt => msg.extend_from_slice(&non_root_opt),
+                                    ArKind::DupOpt => {
+                                        msg.extend_from_slice(&empty_opt);
+                                        msg.extend_from_slice(&empty_opt);
+                                    }
+                                    ArKind::NonOptA => msg.extend_from_slice(&a_rr),
+                                    ArKind::Tsig => msg.extend_from_slice(&tsig_rr),
+                                }
+
+                                let malformed = matches!(
+                                    ar_kind,
+                                    ArKind::BadTlvOpt | ArKind::NonRootOpt | ArKind::DupOpt
+                                );
+                                let unsupported = qr != 0
+                                    || opcode != 0
+                                    || qd != 1
+                                    || an != 0
+                                    || ns != 0
+                                    || matches!(ar_kind, ArKind::NonOptA | ArKind::Tsig);
+                                let expected = if malformed {
+                                    Err(1)
+                                } else if unsupported {
+                                    Err(4)
+                                } else {
+                                    Ok(())
+                                };
+                                assert_eq!(
+                                    validate_encrypted_query(&msg),
+                                    expected,
+                                    "qr={qr} op={opcode} qd={qd} an={an} ns={ns}"
+                                );
+                                checked += 1;
+
+                                // Trailing garbage byte must always be FORMERR.
+                                let mut trailing = msg.clone();
+                                trailing.push(0);
+                                assert_eq!(validate_encrypted_query(&trailing), Err(1));
+                                checked += 1;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        // Every proper truncation prefix of a valid EDNS query must be FORMERR.
+        let mut valid_edns = vec![0x12, 0x34, 0x01, 0x00, 0, 1, 0, 0, 0, 0, 0, 1];
+        valid_edns.extend_from_slice(base_q);
+        valid_edns.extend_from_slice(&padded_opt);
+        assert_eq!(validate_encrypted_query(&valid_edns), Ok(()));
+        for cut in 0..valid_edns.len() {
+            assert_eq!(
+                validate_encrypted_query(&valid_edns[..cut]),
+                Err(1),
+                "cut={cut}"
+            );
+            checked += 1;
+        }
+        assert_eq!(checked, 2 * 3 * 3 * 2 * 2 * 8 * 2 + valid_edns.len());
     }
 
     #[test]
