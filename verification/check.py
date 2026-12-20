@@ -27,6 +27,9 @@ CONTROLS = {
         'question_comparison': ('&& sent_fields == echoed_fields', ''),
         'suffix_boundaries': ('p.is_empty() || p.ends_with(b".")', 'p.is_empty()'),
     },
+    'upstream/mod': {
+        'saturated_dispatch': ('has_encrypted: needs_tls,', 'has_encrypted: false,'),
+    },
     'upstream/legacy': {
         'udp_transactions': ('buf[..2].copy_from_slice(&query[..2]);', 'buf[..2].fill(0);'),
     },

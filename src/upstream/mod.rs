@@ -36,6 +36,7 @@ fn udp_socket(peer: SocketAddr) -> std::io::Result<socket2::Socket> {
 /// Ordered-failover view over the configured upstreams.
 pub struct Manager {
     entries: Vec<Arc<Entry>>,
+    has_encrypted: bool,
     listeners: Arc<Vec<SocketAddr>>,
     attempts: Arc<Semaphore>,
     system_attempts: Semaphore,
@@ -90,10 +91,7 @@ impl<'a> Request<'a> {
             .map_err(|&rcode| rcode)
     }
 
-    fn encrypted_error(&self, entries: &[Arc<Entry>]) -> Option<Answer> {
-        let has_encrypted = entries
-            .iter()
-            .any(|entry| matches!(entry.backend, Backend::Encrypted(_)));
+    fn encrypted_error(&self, has_encrypted: bool) -> Option<Answer> {
         if !has_encrypted {
             return None;
         }
@@ -184,6 +182,7 @@ impl Manager {
         }
         Ok(Self {
             entries,
+            has_encrypted: needs_tls,
             listeners: deny,
             attempts: Arc::new(Semaphore::new(MAX_ATTEMPTS)),
             system_attempts: Semaphore::new(MAX_SYSTEM_ATTEMPTS),
@@ -218,8 +217,13 @@ impl Manager {
             return None;
         }
         let request = Request::new(query);
-        if let Some(answer) = request.encrypted_error(&self.entries) {
+        if let Some(answer) = request.encrypted_error(self.has_encrypted) {
             return Some(answer);
+        }
+        // Preserve local encrypted errors above and the empty-list fallback below.
+        // Don't allocate a shared request for a race that can't start.
+        if self.entries.len() > 1 && self.attempts.available_permits() == 0 {
+            return None;
         }
         let outcome = if let [entry] = self.entries.as_slice() {
             // No task, owned query copy, or JoinSet for the common single-upstream case.
@@ -275,7 +279,9 @@ impl Manager {
             SplitTarget::Upstream(index) => {
                 let entry = self.entries.get(index)?;
                 let request = Request::new(query);
-                if let Some(answer) = request.encrypted_error(std::slice::from_ref(entry)) {
+                if let Some(answer) =
+                    request.encrypted_error(matches!(entry.backend, Backend::Encrypted(_)))
+                {
                     return Some(answer);
                 }
                 let _permit = self.attempts.try_acquire().ok()?;
@@ -1412,27 +1418,75 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn exhausted_attempt_budget_never_reaches_system_fallback_on_single_or_multi_upstream() {
-        for count in [1, 2] {
-            let upstream = UdpSocket::bind("127.0.0.1:0").await.unwrap();
-            let fallback = UdpSocket::bind("127.0.0.1:0").await.unwrap();
-            let manager = Manager::new(
-                (0..count)
-                    .map(|i| test_upstream(&format!("u{i}"), upstream.local_addr().unwrap(), 100))
-                    .collect(),
-                &[],
-                vec![fallback.local_addr().unwrap()],
-            )
-            .unwrap();
-            let _reserved = manager
-                .attempts
-                .acquire_many(MAX_ATTEMPTS as u32)
-                .await
-                .unwrap();
-            assert!(manager.forward(&TEST_QUERY, false).await.is_none());
-            assert!(upstream.try_recv_from(&mut [0; 512]).is_err());
-            assert!(fallback.try_recv_from(&mut [0; 512]).is_err());
-            assert!(!manager.fallback_active.load(Ordering::Relaxed));
+    async fn verify_saturated_dispatch() {
+        let upstream = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        let fallback = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        for socket in [&upstream, &fallback] {
+            socket.set_nonblocking(true).unwrap();
+        }
+        let mut checked = 0;
+        for count in 1..=4 {
+            for mask in 0..1usize << count {
+                let entries = (0..count).map(|i| {
+                    let mut up = test_upstream("test", upstream.local_addr().unwrap(), 100);
+                    if mask & (1 << i) != 0 {
+                        up.proto = [Proto::Dot, Proto::Doh, Proto::Doh3, Proto::Doq][i];
+                    }
+                    up
+                });
+                let manager =
+                    Manager::new(entries.collect(), &[], vec![fallback.local_addr().unwrap()])
+                        .unwrap();
+                let held = manager
+                    .attempts
+                    .acquire_many(MAX_ATTEMPTS as u32)
+                    .await
+                    .unwrap();
+                for tcp in [false, true] {
+                    for (query, expected) in [
+                        (&TEST_QUERY[..], None),
+                        (&[0; 12][..], Some(4)),
+                        (&TEST_QUERY[..12], Some(1)),
+                    ] {
+                        for selected in std::iter::once(None).chain((0..count).map(Some)) {
+                            let (answer, encrypted) = match selected {
+                                Some(i) => (
+                                    manager
+                                        .forward_split(query, tcp, SplitTarget::Upstream(i))
+                                        .await,
+                                    mask & (1 << i) != 0,
+                                ),
+                                None => (manager.forward_answer(query, tcp).await, mask != 0),
+                            };
+                            let code = answer.map(|a| {
+                                assert!(!a.cacheable);
+                                assert_eq!(a.bytes[..2], query[..2]);
+                                a.bytes[3] & 15
+                            });
+                            assert_eq!(
+                                code,
+                                expected.filter(|_| encrypted),
+                                "n={count}, mask={mask}, route={selected:?}"
+                            );
+                            assert!(!manager.fallback_active.load(Ordering::Relaxed));
+                            assert_eq!(
+                                manager.system_attempts.available_permits(),
+                                MAX_SYSTEM_ATTEMPTS
+                            );
+                            checked += 1;
+                        }
+                    }
+                }
+                drop(held);
+                assert_eq!(manager.attempts.available_permits(), MAX_ATTEMPTS);
+            }
+        }
+        assert_eq!(checked, 768);
+        for socket in [&upstream, &fallback] {
+            assert_eq!(
+                socket.recv_from(&mut [0; 512]).unwrap_err().kind(),
+                std::io::ErrorKind::WouldBlock
+            );
         }
     }
 
