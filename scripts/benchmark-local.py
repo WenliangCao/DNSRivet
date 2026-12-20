@@ -183,6 +183,34 @@ async def inflight(binary, upstreams, concurrency, responder, client, directory)
     return {"idle_kib": idle, "busy_kib": busy, "growth_kib": busy - idle, "forwarded": len(replies)}
 
 
+def udp_window(port, concurrency, queries):
+    """Closed-loop UDP load without per-message asyncio tasks or timers."""
+    with socket.socket(type=socket.SOCK_DGRAM) as sock:
+        sock.connect(("127.0.0.1", port))
+        sock.settimeout(3)
+        packets = [(i + 1).to_bytes(2, "big") + QUERY[2:] for i in range(min(queries, concurrency))]
+        sent = {}
+        samples = []
+        start = time.perf_counter_ns()
+        for packet in packets:
+            sent[packet[:2]] = time.perf_counter_ns()
+            sock.send(packet)
+        remaining = queries - len(packets)
+        while sent:
+            response = sock.recv(4097)
+            received = time.perf_counter_ns()
+            key = response[:2]
+            samples.append(received - sent.pop(key))
+            packet = packets[int.from_bytes(key, "big") - 1]
+            if not valid_answer(response, packet):
+                raise ValueError("unexpected windowed UDP answer")
+            if remaining:
+                remaining -= 1
+                sent[key] = time.perf_counter_ns()
+                sock.send(packet)
+        return [samples], time.perf_counter_ns() - start
+
+
 async def run_case(binary, mode, concurrency, queries, responder, client, directory):
     upstream = responder.transport.get_extra_info("sockname")[1]
     # The second responder shares the same endpoint; a healthy primary must
@@ -235,12 +263,15 @@ async def run_case(binary, mode, concurrency, queries, responder, client, direct
                 for _ in range(worker, queries, concurrency):
                     samples.append(await client.exchange(port, worker + 1, responder.template))
             return samples
-        started = time.perf_counter_ns()
-        batches = await asyncio.wait_for(
-            bursts() if mode == "burst" else asyncio.gather(*(load(worker) for worker in range(concurrency))),
-            120 + (queries // concurrency) * responder.delay * 2,
-        )
-        elapsed = time.perf_counter_ns() - started
+        if mode == "window":
+            batches, elapsed = await asyncio.to_thread(udp_window, port, concurrency, queries)
+        else:
+            started = time.perf_counter_ns()
+            batches = await asyncio.wait_for(
+                bursts() if mode == "burst" else asyncio.gather(*(load(worker) for worker in range(concurrency))),
+                120 + (queries // concurrency) * responder.delay * 2,
+            )
+            elapsed = time.perf_counter_ns() - started
         rss = rss_kib(pid)
     expected = 1 if cached else queries + 1
     forwarded = responder.queries - before - 1  # exclude warmup
@@ -299,7 +330,7 @@ async def benchmark(args):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--binary", action="append", required=True, help="LABEL=PATH; repeat to compare")
-    parser.add_argument("--mode", nargs="+", choices=["cached", "tcp-cached", "legacy1", "legacy2", "burst", "pipeline", "inflight", "inflight2"], default=["cached", "legacy1", "legacy2"])
+    parser.add_argument("--mode", nargs="+", choices=["cached", "window", "tcp-cached", "legacy1", "legacy2", "burst", "pipeline", "inflight", "inflight2"], default=["cached", "legacy1", "legacy2"])
     parser.add_argument("--concurrency", nargs="+", type=int, default=[1, 32])
     parser.add_argument("--queries", type=int, default=20000)
     parser.add_argument("--padding", type=int, default=0, help="EDNS padding bytes for uncached UDP or inflight")
