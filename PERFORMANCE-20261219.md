@@ -233,15 +233,16 @@ cargo test.
 
 | Path and response size | Hickory opt z | Hickory opt 3 | Change |
 | --- | ---: | ---: | ---: |
+| HTTP/2 loopback, 45 bytes | 37.23 us | 36.70 us | -1.4% |
+| HTTP/3 loopback, 45 bytes | 47.05 us | 48.24 us | +2.5% |
 | Parser, 48,044 bytes | 150.1 us | 108.8 us | -27.5% |
 | HTTP/2 loopback, 48,060 bytes | 234.8 us | 193.2 us | -17.7% |
 | HTTP/3 loopback, 48,060 bytes | 373.2 us | 332.8 us | -10.8% |
 
-The three-round medians are 234.8 and 193.2 us for HTTP/2, and 373.2 and 332.8
-us for HTTP/3. These are warm loopback requests with TLS and Hickory parsing,
-not public resolver latency. Size level s was 139.2 us for the parser and
+The HTTP figures include TLS and Hickory parsing on warm loopback connections.
+Public resolver latency was outside this experiment. Size level s was 139.2 us for the parser and
 221.3 us for HTTP/2. Speed levels 2 and 3 had the same 3,229,552-byte binary,
-with level 3 giving the fastest parser sample, so level 3 was retained.
+with similar large-packet times. Level 3 was retained for the repeated runs.
 Compiling hickory-net at opt-level 3 added another 49 KiB and did not improve
 the parser, so it was rejected. The raw rows are in
 [verification/doh.csv](verification/doh.csv).

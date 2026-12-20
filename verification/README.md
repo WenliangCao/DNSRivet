@@ -26,10 +26,11 @@ output. No privileged networking or system DNS changes are required.
 | [UDP](../.agents/skills/verify-dnsrivet-upstream/SKILL.md) | upstream/legacy | Two questions, two address families, two binding modes, shared immutable query storage and vectored payload bytes |
 | [Bootstrap](../.agents/skills/verify-dnsrivet-upstream/SKILL.md) | upstream/bootstrap | 21,845 candidate lists and four reset schedules |
 | [Connections](../.agents/skills/verify-dnsrivet-upstream/SKILL.md) | upstream/encrypted | 46,656 slot traces and 46,656 probe traces |
+| [DoH](../.agents/skills/verify-dnsrivet-doh/SKILL.md) | upstream/encrypted/doh | 720 HTTP Age and negative-cache wire combinations |
 | [Restore](../.agents/skills/verify-dnsrivet-restore/SKILL.md) | osdns/macos | 500 inventory and fault combinations |
 
 The state enumerators execute production Rust functions. Socket, Tokio and
-file tests cover selected schedules. The three Z3 checks use mathematical
+file tests cover selected schedules. The four Z3 checks use mathematical
 integers, check satisfiability of the premises and produce a witness against
 each broken equation. They do not verify the Rust translation automatically.
 
