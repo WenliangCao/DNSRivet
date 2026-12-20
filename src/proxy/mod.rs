@@ -12,11 +12,13 @@ use crate::wire;
 use bytes::Bytes;
 use cache::Cache;
 use std::net::{IpAddr, SocketAddr};
+use std::pin::Pin;
 use std::sync::Arc;
 #[cfg(test)]
 use std::sync::atomic::Ordering;
+use std::task::Poll;
 use std::time::{Duration, Instant};
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
 use tokio::net::{TcpListener, TcpStream, UdpSocket};
 use tokio::sync::Semaphore;
 
@@ -24,6 +26,9 @@ use tokio::sync::Semaphore;
 const MAX_INFLIGHT: usize = 512;
 const MAX_TCP_CONNECTIONS: usize = 64;
 const MAX_TCP_INFLIGHT_PER_CONN: usize = 32;
+// Bound synchronous datagram draining per readiness wakeup so TCP and upstream
+// tasks never starve on the single-threaded reactor.
+const UDP_BATCH_LIMIT: usize = 64;
 // One grace period for a duplicate. Uncacheable answers and unbounded
 // upstream timeouts must not serialize the entire queue behind one leader.
 const FILL_WAIT: Duration = Duration::from_millis(50);
@@ -305,57 +310,67 @@ async fn udp_loop(sock: Arc<UdpSocket>, resolver: Arc<Resolver>) {
     // The extra byte detects datagrams clipped by recv_from. Oversized input
     // must not be forwarded as if it were a complete, valid 4 KiB query.
     let mut buf = vec![0u8; MAX_QUERY_SIZE + 1];
-    let mut response = Vec::new();
+    let mut response = Vec::with_capacity(512);
     let mut last_warning = None;
     loop {
-        let (n, peer) = match sock.recv_from(&mut buf).await {
-            Ok(received) => received,
-            Err(err) => {
-                if warning_due(&mut last_warning) {
-                    log::warn!("udp recv error: {err}");
+        if let Err(err) = sock.readable().await {
+            if warning_due(&mut last_warning) {
+                log::warn!("udp recv error: {err}");
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            continue;
+        }
+        for _ in 0..UDP_BATCH_LIMIT {
+            let (n, peer) = match sock.try_recv_from(&mut buf) {
+                Ok(received) => received,
+                Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => break,
+                Err(err) => {
+                    if warning_due(&mut last_warning) {
+                        log::warn!("udp recv error: {err}");
+                    }
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                    break;
                 }
-                tokio::time::sleep(Duration::from_millis(50)).await;
+            };
+            if !(12..=MAX_QUERY_SIZE).contains(&n) || buf[2] & 0x80 != 0 {
                 continue;
             }
-        };
-        if !(12..=MAX_QUERY_SIZE).contains(&n) || buf[2] & 0x80 != 0 {
-            continue;
-        }
-        let query = &buf[..n];
-        let Resolver { cache, rules, .. } = &*resolver;
-        let miss = lookup(&resolver.manager, cache, rules, query, false, &mut response);
-        // Inline replies need no task or forwarding slot. A blocked send
-        // must take the same bounded path as a miss before we spawn it.
-        if miss.is_none() {
-            match sock.try_send_to(&response, peer) {
-                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {}
-                _ => continue,
+            let query = &buf[..n];
+            let Resolver { cache, rules, .. } = &*resolver;
+            let miss = lookup(&resolver.manager, cache, rules, query, false, &mut response);
+            // Inline replies need no task or forwarding slot. A blocked send
+            // must take the same bounded path as a miss before we spawn it.
+            if miss.is_none() {
+                match sock.try_send_to(&response, peer) {
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {}
+                    _ => continue,
+                }
             }
-        }
-        let Ok(permit) = resolver.inflight.clone().try_acquire_owned() else {
-            if warning_due(&mut last_warning) {
-                log::warn!("dropping query: {MAX_INFLIGHT} already in flight");
-            }
-            continue;
-        };
-        let sock = sock.clone();
-        let Some(miss) = miss else {
-            let reply = std::mem::take(&mut response);
+            let Ok(permit) = resolver.inflight.clone().try_acquire_owned() else {
+                if warning_due(&mut last_warning) {
+                    log::warn!("dropping query: {MAX_INFLIGHT} already in flight");
+                }
+                continue;
+            };
+            let sock = sock.clone();
+            let Some(miss) = miss else {
+                let reply = std::mem::take(&mut response);
+                tokio::spawn(async move {
+                    let _ = sock.send_to(&reply, peer).await;
+                    drop(permit);
+                });
+                continue;
+            };
+            let query = Bytes::copy_from_slice(query);
+            let resolver = resolver.clone();
             tokio::spawn(async move {
-                let _ = sock.send_to(&reply, peer).await;
+                let response = miss
+                    .forward(&resolver.manager, &resolver.cache, &query, false)
+                    .await;
+                let _ = sock.send_to(&response, peer).await;
                 drop(permit);
             });
-            continue;
-        };
-        let query = Bytes::copy_from_slice(query);
-        let resolver = resolver.clone();
-        tokio::spawn(async move {
-            let response = miss
-                .forward(&resolver.manager, &resolver.cache, &query, false)
-                .await;
-            let _ = sock.send_to(&response, peer).await;
-            drop(permit);
-        });
+        }
     }
 }
 
@@ -395,52 +410,114 @@ fn warning_due(last: &mut Option<Instant>) -> bool {
     true
 }
 
-/// Read a frame and reserve the global budget. The connection task owns
-/// its local budget via pending.len() and the batch permit count. Keep this
-/// future pinned across writes, even between the two length octets.
-async fn read_query(
-    reader: &mut (impl tokio::io::AsyncRead + Unpin),
-    query: &mut Vec<u8>,
-    inflight: &Arc<Semaphore>,
-) -> std::io::Result<Option<tokio::sync::OwnedSemaphorePermit>> {
-    loop {
-        let Ok(Ok(size)) = tokio::time::timeout(TCP_IDLE_TIMEOUT, reader.read_u16()).await else {
-            return Ok(None); // Half-close or idle. Drain outstanding replies.
-        };
-        let n = usize::from(size);
-        if !(12..=MAX_QUERY_SIZE).contains(&n) {
-            return Err(std::io::ErrorKind::InvalidData.into());
+/// Write all bytes, touching Tokio's timer wheel only when the socket blocks.
+/// Never resume a connection after a partial write times out or fails.
+async fn write_all_timed(
+    writer: &mut (impl AsyncWrite + Unpin),
+    mut data: &[u8],
+) -> std::io::Result<()> {
+    let remaining = std::future::poll_fn(|cx| {
+        while !data.is_empty() {
+            match Pin::new(&mut *writer).poll_write(cx, data) {
+                Poll::Ready(Ok(0)) => {
+                    return Poll::Ready(Err(std::io::ErrorKind::WriteZero.into()));
+                }
+                Poll::Ready(Ok(n)) => data = &data[n..],
+                Poll::Ready(Err(err)) => return Poll::Ready(Err(err)),
+                Poll::Pending => return Poll::Ready(Ok(data)),
+            }
         }
-        query.resize(n, 0);
-        tokio::time::timeout(TCP_IDLE_TIMEOUT, reader.read_exact(query)).await??;
-        if query[2] & 0x80 == 0 {
-            return Ok(
-                tokio::time::timeout(TCP_IDLE_TIMEOUT, inflight.clone().acquire_owned())
-                    .await
-                    .ok()
-                    .and_then(Result::ok),
-            );
-        }
+        Poll::Ready(Ok(&[][..]))
+    })
+    .await?;
+    if !remaining.is_empty() {
+        tokio::time::timeout(TCP_IDLE_TIMEOUT, writer.write_all(remaining)).await??;
     }
+    Ok(())
+}
+
+/// Cancellation-safe read into `read_buf[read_end..]`. Avoids registering an
+/// idle timer when bytes are already queued in the kernel socket buffer.
+async fn read_more(
+    reader: &mut (impl AsyncRead + Unpin),
+    read_buf: &mut [u8],
+    read_pos: &mut usize,
+    read_end: &mut usize,
+) -> std::io::Result<bool> {
+    if *read_pos > 0 {
+        let rem = *read_end - *read_pos;
+        if rem > 0 {
+            read_buf.copy_within(*read_pos..*read_end, 0);
+        }
+        *read_pos = 0;
+        *read_end = rem;
+    }
+    let dst = &mut read_buf[*read_end..];
+    let probe = std::future::poll_fn(|cx| {
+        let mut rbuf = ReadBuf::new(dst);
+        match Pin::new(&mut *reader).poll_read(cx, &mut rbuf) {
+            Poll::Ready(Ok(())) => Poll::Ready(Some(Ok(rbuf.filled().len()))),
+            Poll::Ready(Err(err)) => Poll::Ready(Some(Err(err))),
+            Poll::Pending => Poll::Ready(None),
+        }
+    })
+    .await;
+    if let Some(result) = probe {
+        let n = result?;
+        *read_end += n;
+        return Ok(n > 0);
+    }
+    match tokio::time::timeout(TCP_IDLE_TIMEOUT, reader.read(dst)).await {
+        Ok(Ok(n)) => {
+            *read_end += n;
+            Ok(n > 0)
+        }
+        Ok(Err(err)) => Err(err),
+        Err(_) => Ok(false),
+    }
+}
+
+async fn write_completed_misses(
+    writer: &mut (impl AsyncWrite + Unpin),
+    first: Result<(Vec<u8>, tokio::sync::OwnedSemaphorePermit), tokio::task::JoinError>,
+    pending: &mut tokio::task::JoinSet<(Vec<u8>, tokio::sync::OwnedSemaphorePermit)>,
+    frame: &mut Vec<u8>,
+    permits: &mut Vec<tokio::sync::OwnedSemaphorePermit>,
+) -> std::io::Result<()> {
+    let (reply, permit) = first.map_err(std::io::Error::other)?;
+    frame.extend_from_slice(&reply);
+    permits.push(permit);
+    while let Some(result) = pending.try_join_next() {
+        let (reply, permit) = result.map_err(std::io::Error::other)?;
+        frame.extend_from_slice(&reply);
+        permits.push(permit);
+    }
+    let res = write_all_timed(writer, frame).await;
+    frame.clear();
+    permits.clear();
+    res
 }
 
 /// RFC 7766. Only this task can write. Never resume a connection after a
 /// partial write fails. Each queued answer owns its permit until written.
 async fn tcp_conn(mut stream: TcpStream, resolver: Arc<Resolver>) -> std::io::Result<()> {
+    let _ = stream.set_nodelay(true);
     let (reader, writer) = stream.split();
     serve_tcp(reader, writer, resolver).await
 }
 
 async fn serve_tcp(
-    reader: impl tokio::io::AsyncRead + Unpin,
-    mut writer: impl tokio::io::AsyncWrite + Unpin,
+    mut reader: impl AsyncRead + Unpin,
+    mut writer: impl AsyncWrite + Unpin,
     resolver: Arc<Resolver>,
 ) -> std::io::Result<()> {
-    let mut reader = tokio::io::BufReader::with_capacity(MAX_QUERY_SIZE + 2, reader);
+    let mut read_buf = vec![0u8; MAX_QUERY_SIZE + 2];
+    let mut read_pos = 0usize;
+    let mut read_end = 0usize;
     let mut pending = tokio::task::JoinSet::<(Vec<u8>, tokio::sync::OwnedSemaphorePermit)>::new();
-    let mut query = Vec::new();
     let mut response = Vec::new();
     let mut frame = Vec::new();
+    let mut write_permits = Vec::new();
     let lookup_tcp = |query: &[u8], response: &mut Vec<u8>| {
         lookup(
             &resolver.manager,
@@ -452,59 +529,108 @@ async fn serve_tcp(
         )
     };
     let mut reading = true;
+    let mut reserved_permit: Option<tokio::sync::OwnedSemaphorePermit> = None;
     while reading || !pending.is_empty() {
-        // read_exact and read_u16 aren't cancellation safe. Keep the *same*
-        // read/permit future pinned while completed requests release slots.
-        let next = {
-            let read = read_query(&mut reader, &mut query, &resolver.inflight);
-            tokio::pin!(read);
+        // Process every complete frame already buffered in memory without
+        // arming timers, copying hits, or contending on the global semaphore.
+        let mut need_permit_for_miss = false;
+        if reading {
             loop {
-                if pending.is_empty() {
-                    break if reading { read.await? } else { None };
+                let avail = &read_buf[read_pos..read_end];
+                let Some((len, rest)) = avail.split_first_chunk::<2>() else {
+                    break;
+                };
+                let size = usize::from(u16::from_be_bytes(*len));
+                if !(12..=MAX_QUERY_SIZE).contains(&size) {
+                    return Err(std::io::ErrorKind::InvalidData.into());
                 }
-                tokio::select! {
-                    biased;
-                    Some(result) = pending.join_next() => {
-                        let (reply, _permit) = result.map_err(std::io::Error::other)?;
-                        tokio::time::timeout(TCP_IDLE_TIMEOUT, writer.write_all(&reply)).await??;
-                    }
-                    next = &mut read, if reading && pending.len() < MAX_TCP_INFLIGHT_PER_CONN => break next?,
-                }
-            }
-        };
-        let Some(mut permit) = next else {
-            reading = false;
-            continue;
-        };
-        if let Some(miss) = lookup_tcp(&query, &mut response) {
-            let resolver = resolver.clone();
-            let query = Bytes::from(std::mem::take(&mut query));
-            pending.spawn(async move {
-                let reply = miss
-                    .forward(&resolver.manager, &resolver.cache, &query, true)
-                    .await;
-                (tcp_frame(&query, reply), permit)
-            });
-        } else {
-            frame.clear();
-            append_frame(&mut frame, &response);
-            // Each spawned miss owns one slot, as does every inline frame.
-            // Batch complete, already-buffered hits only. Never delay a write
-            // for another byte, a permit, or an upstream response.
-            while pending.len() + permit.num_permits() < MAX_TCP_INFLIGHT_PER_CONN
-                && frame.len() < 2 * MAX_QUERY_SIZE
-                && let Some(next) = buffered_query(reader.buffer())
-                && let Ok(extra) = resolver.inflight.clone().try_acquire_owned()
-            {
-                if lookup_tcp(next, &mut response).is_some() {
+                if rest.len() < size {
                     break;
                 }
-                permit.merge(extra);
-                append_frame(&mut frame, &response);
-                let n = 2 + next.len();
-                tokio::io::AsyncBufReadExt::consume(&mut reader, n);
+                let Some(payload) = buffered_query(avail) else {
+                    // QR=1 packet on client stream: skip without answering.
+                    read_pos += 2 + size;
+                    continue;
+                };
+                if let Some(miss) = lookup_tcp(payload, &mut response) {
+                    if pending.len() >= MAX_TCP_INFLIGHT_PER_CONN {
+                        break;
+                    }
+                    let permit = match reserved_permit.take() {
+                        Some(permit) => permit,
+                        None => match resolver.inflight.clone().try_acquire_owned() {
+                            Ok(permit) => permit,
+                            Err(_) => {
+                                need_permit_for_miss = true;
+                                break;
+                            }
+                        },
+                    };
+                    let query = Bytes::copy_from_slice(payload);
+                    read_pos += 2 + size;
+                    let resolver = resolver.clone();
+                    pending.spawn(async move {
+                        let reply = miss
+                            .forward(&resolver.manager, &resolver.cache, &query, true)
+                            .await;
+                        (tcp_frame(&query, reply), permit)
+                    });
+                } else {
+                    append_frame(&mut frame, &response);
+                    read_pos += 2 + size;
+                    if frame.len() >= 16 * 1024 {
+                        write_all_timed(&mut writer, &frame).await?;
+                        frame.clear();
+                    }
+                }
             }
-            tokio::time::timeout(TCP_IDLE_TIMEOUT, writer.write_all(&frame)).await??;
+        }
+        // Never hold a reserved forwarding permit while idle or writing.
+        reserved_permit = None;
+        if !frame.is_empty() {
+            write_all_timed(&mut writer, &frame).await?;
+            frame.clear();
+        }
+        if !reading || pending.len() >= MAX_TCP_INFLIGHT_PER_CONN {
+            if let Some(result) = pending.join_next().await {
+                write_completed_misses(
+                    &mut writer,
+                    result,
+                    &mut pending,
+                    &mut frame,
+                    &mut write_permits,
+                )
+                .await?;
+            }
+            continue;
+        }
+        if need_permit_for_miss {
+            let acquire =
+                tokio::time::timeout(TCP_IDLE_TIMEOUT, resolver.inflight.clone().acquire_owned());
+            tokio::select! {
+                biased;
+                Some(result) = pending.join_next(), if !pending.is_empty() => {
+                    write_completed_misses(&mut writer, result, &mut pending, &mut frame, &mut write_permits).await?;
+                }
+                acquired = acquire => {
+                    match acquired {
+                        Ok(Ok(permit)) => reserved_permit = Some(permit),
+                        _ => reading = false,
+                    }
+                }
+            }
+            continue;
+        }
+        tokio::select! {
+            biased;
+            Some(result) = pending.join_next(), if !pending.is_empty() => {
+                write_completed_misses(&mut writer, result, &mut pending, &mut frame, &mut write_permits).await?;
+            }
+            more = read_more(&mut reader, &mut read_buf, &mut read_pos, &mut read_end) => {
+                if !more? {
+                    reading = false;
+                }
+            }
         }
     }
     Ok(())

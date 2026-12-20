@@ -21,8 +21,9 @@ CONTROLS = {
             '&& cached_reply(cache, meta, query, client_tcp, &mut reply)', '&& false'),
         'waiter_rechecks_route_after_fill_or_timeout': ('if !current {', 'if false {'),
         'buffered_query_boundaries': ('&& payload[2] & 0x80 == 0', ''),
-        'interleaved_tcp_reads': ('reader.read_exact(query)', 'reader.read_exact(&mut query[1..])'),
-        'tcp_write_timeout': ('writer.write_all(&frame)', 'writer.write(&frame)'),
+        'interleaved_tcp_reads': ('read_buf.copy_within(*read_pos..*read_end, 0);', ''),
+        'tcp_write_timeout': ('tokio::time::timeout(TCP_IDLE_TIMEOUT, writer.write_all(remaining)).await??;',
+                              'let _ = writer.write(remaining).await?;'),
     },
     'wire': {
         'key_fields': ('bytes[..n].make_ascii_lowercase();', 'bytes[..n + 4].make_ascii_lowercase();'),
