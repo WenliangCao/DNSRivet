@@ -808,6 +808,46 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "manual cached response benchmark for TCP and small UDP clients"]
+    fn benchmark_cached_reply() {
+        use std::hint::black_box;
+        for count in [1, 32, 250] {
+            for edns in [false, true] {
+                let q = if edns { edns_query(1, 512) } else { query(1) };
+                let meta = wire::parse_query_meta(&q).unwrap();
+                let cache = Cache::new(true, 1);
+                let answer = response_with_records(1, 120, count);
+                cache.insert(&meta, &answer);
+                for tcp in [false, true] {
+                    let mut output = Vec::new();
+                    let mut samples = [0.; 7];
+                    for sample in &mut samples {
+                        let start = std::time::Instant::now();
+                        for _ in 0..20_000 {
+                            assert!(super::super::cached_reply(
+                                &cache,
+                                black_box(&meta),
+                                black_box(&q),
+                                black_box(tcp),
+                                &mut output,
+                            ));
+                            black_box(&output);
+                        }
+                        *sample = start.elapsed().as_nanos() as f64 / 20_000.;
+                    }
+                    assert_eq!(output[2] & 2 != 0, !tcp && answer.len() > 512);
+                    samples.sort_by(f64::total_cmp);
+                    println!(
+                        "RRs={count} EDNS={edns} TCP={tcp} capacity={} median={:.1} ns",
+                        output.capacity(),
+                        samples[3]
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
     #[ignore = "manual cache invalidation benchmark"]
     fn benchmark_route_change() {
         use std::hint::black_box;
