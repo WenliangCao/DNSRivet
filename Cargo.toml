@@ -47,8 +47,9 @@ objc2-system-configuration = { version = "0.3.2", default-features = false, feat
 tokio = { version = "1", default-features = false, features = ["test-util"] }
 
 [profile.release]
-# Keep dnsrivet's own hot paths at -O3 (NEON vectorization & inlining) while
-# keeping dependency crates — especially aws-lc-sys (OPENSSL_SMALL) — at "z".
+# Keep dnsrivet at -O3 while setting dependency crates to "z" under fat LTO:
+# aws-lc-sys builds with OPENSSL_SMALL (-1.05 MiB) and rustc's minsize/optsize
+# attributes on the remaining Rust dependencies survive LTO (-352 KiB more).
 opt-level = 3
 lto = true
 codegen-units = 1
@@ -57,3 +58,4 @@ strip = "symbols"
 
 [profile.release.package."*"]
 opt-level = "z"
+
