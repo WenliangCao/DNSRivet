@@ -1243,8 +1243,13 @@ mod tests {
         let first = multi_question_query();
         let mut second = first.clone();
         second[..2].copy_from_slice(&[0, 2]);
-        for inline in [false, true] {
-            let mut input = tcp_frame(&marker, marker.clone());
+        // Without a pending miss a short successful write must still time
+        // out. Otherwise a later write could mask the lost suffix.
+        for (miss, inline) in [(true, false), (false, true), (true, true)] {
+            let mut input = Vec::new();
+            if miss {
+                append_frame(&mut input, &marker);
+            }
             let mut expected = Vec::new();
             if inline {
                 for q in [&first, &second] {
