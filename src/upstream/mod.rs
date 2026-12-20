@@ -1373,6 +1373,45 @@ mod tests {
     }
 
     #[tokio::test]
+    #[ignore = "manual saturated preflight and admission benchmark"]
+    async fn benchmark_saturated_dispatch() {
+        use std::hint::black_box;
+        for count in [1, 2, 32, 512] {
+            let manager = Manager::new(
+                (0..count)
+                    .map(|_| test_upstream("test", "127.0.0.1:53".parse().unwrap(), 100))
+                    .collect(),
+                &[],
+                vec![],
+            )
+            .unwrap();
+            let _held = manager
+                .attempts
+                .acquire_many(MAX_ATTEMPTS as u32)
+                .await
+                .unwrap();
+            let mut times = [0.; 7];
+            for time in &mut times {
+                let start = Instant::now();
+                for _ in 0..100_000 {
+                    assert!(
+                        manager
+                            .forward_answer(black_box(&TEST_QUERY), false)
+                            .await
+                            .is_none()
+                    );
+                }
+                *time = start.elapsed().as_nanos() as f64 / 100_000.;
+            }
+            times.sort_by(f64::total_cmp);
+            println!(
+                "saturated upstreams={count} median={:.1} ns/query",
+                times[3]
+            );
+        }
+    }
+
+    #[tokio::test]
     async fn exhausted_attempt_budget_never_reaches_system_fallback_on_single_or_multi_upstream() {
         for count in [1, 2] {
             let upstream = UdpSocket::bind("127.0.0.1:0").await.unwrap();

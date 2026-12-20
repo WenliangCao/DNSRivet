@@ -1,0 +1,26 @@
+---
+name: verify-dnsrivet
+description: Use when changing DNSRivet cache, proxy, wire, upstream, or macOS restoration code.
+---
+
+# DNSRivet formal verification index
+
+Use the subsystem guide that matches the production file you changed. The
+guides are registered under .agents/skills/verify-dnsrivet-* and each contains
+its own command, property, bound, counterexample and maintenance record.
+
+Run the complete suite from the repository root:
+
+    scripts/verify-proxy-fill.sh
+    scripts/verify-proxy-fill.sh --negative
+    PYTHONPATH=.git/perf-20261219/solver python3 verification/invariants.py
+
+Read verification/README.md for the subsystem matrix and assumptions. The
+runner executes production Rust functions, checks all 19 property names, and
+compiles every listed production mutation in the negative run. Z3 proves the
+three arithmetic properties with explicit satisfiable negative controls.
+
+The checks are bounded. They do not prove arbitrary client counts, weak memory,
+all kernel schedules, TLS internals, operating system behavior, or the
+monotonic clock implementation. Advance a guide's sync commit only after the
+positive and negative checks have been rerun against the changed code.
