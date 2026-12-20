@@ -180,6 +180,35 @@ cooldown fallback fell from 24.7 to 2.1 us by avoiding route probing while a
 channel is already cooling down. Component values do not represent public DNS
 latency.
 
+### Bootstrap candidate deduplication
+
+Bootstrap answers are ordered as IPv4 first and deduplicated before dial
+attempts are scheduled. The original implementation searched the compacted
+prefix for every address. A release in-process benchmark now keeps that
+allocation-free path for small lists and switches to a hash set after 16
+distinct addresses when the input has more than 32 entries. Each row is the
+median of seven passes. The benchmark clones the input for every iteration and
+does not include network I/O.
+
+    cargo -V | grep -F huacnlee/cargo && \
+      cargo test --release --locked --bin dnsrivet benchmark_candidate_order \
+        -- --ignored --nocapture --test-threads 1
+
+| Input | Previous median | Candidate median | Change |
+| --- | ---: | ---: | ---: |
+| 128 distinct addresses | 11.06 us | 3.09 us | -72.0% |
+| 1,024 distinct addresses | 585.27 us | 22.81 us | -96.1% |
+| 4,096 distinct addresses | 9.52 ms | 93.12 us | -99.0% |
+| 4,096 entries, 4 distinct addresses | 29.36 us | 28.97 us | -1.3% |
+| 2 distinct addresses | 23.8 ns | 25.2 ns | +5.9% |
+
+The 4,096-entry result is a helper-level result rather than an end-to-end DNS
+latency claim. The long-list path allocates one bounded hash table, while the
+common short-list path keeps its previous allocation behavior. The property
+runner checks first-occurrence order across 21,845 small lists and an additional
+48-entry list that crosses the switch point. The negative control changes the
+family sort and is detected by the same production test.
+
 ### Suspended task state
 
 The forwarding-size test also measures the compiler layout of the futures that
@@ -195,12 +224,13 @@ both directions, so no daemon RSS reduction is claimed from this change alone.
 
 ## Correctness and formal checks
 
-At 9db5da9, 290 unit tests, 7 configuration tests and 9 packaging tests passed.
-The default run skips 13 benchmarks and a read-only live macOS check. The verification runner
-passes 24 production properties. Every property has an independent negative
-control. The full negative run changes one production operation at a time in an
-isolated source copy and all 24 mutations fail. Three Z3 arithmetic properties
-also pass with satisfiable negative controls.
+The final validation run passed 291 unit tests, 7 configuration tests and 9
+packaging tests. The default run skips the ignored benchmarks and a read-only
+live macOS check. The verification runner passes 25 production properties.
+Every property has an independent negative control. The full negative run
+changes one production operation at a time in an isolated source copy and all
+25 mutations fail. Four Z3 arithmetic properties also pass with satisfiable
+negative controls.
 
 Run the checks from the repository root.
 
