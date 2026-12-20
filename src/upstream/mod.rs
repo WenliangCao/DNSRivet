@@ -114,6 +114,15 @@ pub struct Answer {
     pub cacheable: bool,
 }
 
+pub enum ForwardDecision {
+    Answered(Answer),
+    /// Every configured upstream failed to return a DNS reply; caller may serve
+    /// a short-TTL (5s) stale cache entry before falling back to system DNS.
+    FallbackNeeded,
+    /// Admission budget exhausted or malformed query; fail closed with SERVFAIL.
+    Failed,
+}
+
 enum ConfiguredOutcome {
     Answered(Vec<u8>),
     // A SERVFAIL still rules out system fallback, even if some attempts
@@ -214,6 +223,12 @@ impl Manager {
         self.system_fallback_queries.load(Ordering::Relaxed)
     }
 
+    /// Mark an outage rescue (such as serve-stale) active so the next
+    /// successful configured upstream reply triggers an OS DNS cache flush.
+    pub fn mark_fallback_active(&self) {
+        self.fallback_active.store(true, Ordering::Relaxed);
+    }
+
     pub fn upstream_snapshots(&self) -> Vec<stats::UpstreamSnapshot> {
         self.entries
             .iter()
@@ -240,27 +255,28 @@ impl Manager {
         self.system_fallback.subscribe()
     }
 
-    /// Try each upstream in config order; None when all of them failed.
-    /// An upstream silent for [`HEDGE_DELAY`] is raced against the next one
-    /// rather than waited out. `client_tcp` enables the TC-triggered TCP
-    /// retry on legacy upstreams.
-    pub async fn forward_answer(&self, query: &Bytes, client_tcp: bool) -> Option<Answer> {
+    /// Try each configured upstream in config order without triggering system
+    /// fallback, allowing callers to serve a bounded stale cache entry first.
+    pub async fn forward_configured(&self, query: &Bytes, client_tcp: bool) -> ForwardDecision {
         if query.len() < 12 || query[2] & 0x80 != 0 {
-            return None;
+            return ForwardDecision::Failed;
         }
         // Admission failure bypasses system fallback. An unsupported encrypted
         // query must still receive its usual local error, even under load.
         if !self.entries.is_empty() && self.attempts.available_permits() == 0 {
             return if self.has_encrypted {
-                preflight_encrypted(query).err()
+                match preflight_encrypted(query) {
+                    Err(answer) => ForwardDecision::Answered(answer),
+                    Ok(()) => ForwardDecision::Failed,
+                }
             } else {
-                None
+                ForwardDecision::Failed
             };
         }
         if self.has_encrypted
             && let Err(answer) = preflight_encrypted(query)
         {
-            return Some(answer);
+            return ForwardDecision::Answered(answer);
         }
         let outcome = if let [entry] = self.entries.as_slice() {
             // No task, owned query copy, or JoinSet for the common single-upstream case.
@@ -277,23 +293,37 @@ impl Manager {
             Box::pin(self.forward_hedged(share_query(query), client_tcp)).await
         };
         match outcome {
-            ConfiguredOutcome::Answered(bytes) => Some(Answer {
+            ConfiguredOutcome::Answered(bytes) => ForwardDecision::Answered(Answer {
                 bytes,
                 cacheable: true,
             }),
-            ConfiguredOutcome::PartialServfail(bytes) => Some(Answer {
+            ConfiguredOutcome::PartialServfail(bytes) => ForwardDecision::Answered(Answer {
                 bytes,
                 cacheable: false,
             }),
             // Overload on configured upstreams must fail closed, never via plaintext DNS.
-            ConfiguredOutcome::BudgetExhausted => None,
-            ConfiguredOutcome::AllFailed => {
-                Box::pin(self.query_system_servers(query, client_tcp, true))
-                    .await
-                    .map(|bytes| Answer {
-                        bytes,
-                        cacheable: false,
-                    })
+            ConfiguredOutcome::BudgetExhausted => ForwardDecision::Failed,
+            ConfiguredOutcome::AllFailed => ForwardDecision::FallbackNeeded,
+        }
+    }
+
+    pub async fn forward_system_fallback(&self, query: &Bytes, client_tcp: bool) -> Option<Answer> {
+        Box::pin(self.query_system_servers(query, client_tcp, true))
+            .await
+            .map(|bytes| Answer {
+                bytes,
+                cacheable: false,
+            })
+    }
+
+    /// Try each upstream in config order; falls back to system DNS when all fail.
+    #[cfg(test)]
+    pub async fn forward_answer(&self, query: &Bytes, client_tcp: bool) -> Option<Answer> {
+        match self.forward_configured(query, client_tcp).await {
+            ForwardDecision::Answered(answer) => Some(answer),
+            ForwardDecision::Failed => None,
+            ForwardDecision::FallbackNeeded => {
+                self.forward_system_fallback(query, client_tcp).await
             }
         }
     }

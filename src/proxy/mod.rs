@@ -10,7 +10,7 @@ use crate::config::{Config, SplitRule, SplitTarget};
 use crate::control::{self, Controller, StatusSnapshot};
 use crate::metrics::Metrics;
 use crate::osdns::ScopedRoute;
-use crate::upstream::Manager;
+use crate::upstream::{ForwardDecision, Manager};
 use crate::wire;
 use bytes::Bytes;
 use cache::Cache;
@@ -100,6 +100,7 @@ pub async fn serve(
     }
     let mut cache = Cache::new(config.service.cache_enable, config.service.cache_size);
     cache.split_negative_ttl = config.service.split_negative_ttl;
+    cache.stale_ttl = config.service.serve_stale_ttl;
     let rule_index = wire::SuffixTable::new(&config.split_dns);
     let resolver = Arc::new(Resolver {
         manager: Arc::new(manager),
@@ -388,6 +389,7 @@ impl Controller for Resolver {
             cache_enabled: self.cache_enabled,
             cache_entries,
             cache_capacity,
+            serve_stale_ttl: self.cache.stale_ttl,
             fallback_active: self.manager.fallback_active(),
             system_fallback_queries: self.manager.system_fallback_queries(),
             split_rules: self.rules.len(),
@@ -1026,6 +1028,23 @@ fn cached_reply<'a>(
     true
 }
 
+fn stale_reply<'a>(
+    cache: &Cache,
+    meta: impl Into<wire::QueryKey<'a>>,
+    query: &[u8],
+    tcp: bool,
+    response: &mut Vec<u8>,
+) -> bool {
+    let meta = meta.into();
+    if !cache.get_stale_into(meta, [query[0], query[1]], tcp, response) {
+        return false;
+    }
+    let end = 12 + meta.qname().len();
+    response[12..end].copy_from_slice(&query[12..end]);
+    log::debug!("serve-stale hit");
+    true
+}
+
 #[cfg(test)]
 pub(crate) async fn resolve_twice(manager: &Manager, query: &[u8]) -> [Vec<u8>; 2] {
     let cache = Cache::new(true, 4);
@@ -1091,9 +1110,27 @@ impl Miss {
         };
         let answer = match &self.target {
             Destination::Default if manager.scoped.is_none() => {
-                manager.forward_answer(query, client_tcp).await
+                match manager.forward_configured(query, client_tcp).await {
+                    ForwardDecision::Answered(answer) => Some(answer),
+                    ForwardDecision::Failed => None,
+                    ForwardDecision::FallbackNeeded => {
+                        if let Some(meta) = &self.meta {
+                            let mut stale = Vec::new();
+                            if stale_reply(cache, meta, query, client_tcp, &mut stale) {
+                                manager.mark_fallback_active();
+                                if let Some(m) = metrics {
+                                    Metrics::inc(&m.cache_stale_hits);
+                                }
+                                return stale;
+                            }
+                        }
+                        manager.forward_system_fallback(query, client_tcp).await
+                    }
+                }
             }
-            _ => Box::pin(self.forward_non_default(manager, cache, query, client_tcp)).await,
+            _ => {
+                Box::pin(self.forward_non_default(manager, cache, query, client_tcp, metrics)).await
+            }
         };
         let Some(mut answer) = answer else {
             if let Some(m) = metrics {
@@ -1163,6 +1200,7 @@ impl Miss {
         cache: &Cache,
         query: &Bytes,
         client_tcp: bool,
+        metrics: Option<&Metrics>,
     ) -> Option<crate::upstream::Answer> {
         match &self.target {
             Destination::Manual(target) => {
@@ -1183,7 +1221,26 @@ impl Miss {
                 let request = async {
                     match selected {
                         Some(route) => manager.forward_scoped(query, client_tcp, route).await,
-                        None => manager.forward_answer(query, client_tcp).await,
+                        None => match manager.forward_configured(query, client_tcp).await {
+                            ForwardDecision::Answered(answer) => Some(answer),
+                            ForwardDecision::Failed => None,
+                            ForwardDecision::FallbackNeeded => {
+                                if let Some(meta) = &self.meta {
+                                    let mut stale = Vec::new();
+                                    if stale_reply(cache, meta, query, client_tcp, &mut stale) {
+                                        manager.mark_fallback_active();
+                                        if let Some(m) = metrics {
+                                            Metrics::inc(&m.cache_stale_hits);
+                                        }
+                                        return Some(crate::upstream::Answer {
+                                            bytes: stale,
+                                            cacheable: false,
+                                        });
+                                    }
+                                }
+                                manager.forward_system_fallback(query, client_tcp).await
+                            }
+                        },
                     }
                 };
                 if let Some(active) = &manager.scoped {
@@ -2741,5 +2798,81 @@ mod tests {
         for t in [t1, t2, t3] {
             t.abort();
         }
+    }
+
+    #[tokio::test]
+    async fn serve_stale_caps_ttl_at_5s_avoids_plaintext_leak_and_flushes_os_on_recovery() {
+        let primary = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
+        let primary_addr = primary.local_addr().unwrap();
+        let sys = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
+        let sys_addr = sys.local_addr().unwrap();
+        let sys_hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let sys_task = tokio::spawn(counting_responder(sys, 0, 60, sys_hits.clone()));
+
+        let flush = Arc::new(tokio::sync::Notify::new());
+        let mut manager = Manager::new(
+            vec![Upstream {
+                name: "primary".into(),
+                proto: Proto::Legacy,
+                host: primary_addr.ip().to_string(),
+                port: primary_addr.port(),
+                path: String::new(),
+                bootstrap_ip: Some(primary_addr.ip()),
+                timeout_ms: 80,
+                ip_stack: IpStack::V4,
+            }],
+            &[],
+            vec![sys_addr],
+        )
+        .unwrap();
+        manager.set_recovery_flush(flush.clone());
+        let manager = Arc::new(manager);
+
+        let mut cache = Cache::new(true, 8);
+        cache.stale_ttl = 300;
+        let metrics = Metrics::new();
+
+        // Seed a default positive answer with TTL = 1s.
+        let query = Bytes::from(named_a_query(0x1122, &[b"stale", b"example"]));
+        let mut resp = query.to_vec();
+        resp[2] = 0x81;
+        resp[3] = 0x80;
+        resp[7] = 1;
+        resp.extend_from_slice(&[0xc0, 0x0c, 0, 1, 0, 1, 0, 0, 0, 1, 0, 4, 93, 184, 216, 34]);
+        let meta = cache.query_meta(&query).unwrap().into_owned();
+        cache.store(&meta, &resp, false);
+
+        // Wait past 1s fresh TTL while primary is silent (outage).
+        tokio::time::sleep(Duration::from_millis(1100)).await;
+        let miss = lookup(&manager, &cache, &[], &query, false, &mut Vec::new()).unwrap();
+        let rescued = miss
+            .forward_with_metrics(&manager, &cache, &query, false, Some(&metrics))
+            .await;
+        assert_eq!(rescued[3] & 0x0f, 0);
+        let ttl_off = query.len() + 6;
+        assert_eq!(
+            u32::from_be_bytes(rescued[ttl_off..ttl_off + 4].try_into().unwrap()),
+            cache::STALE_REPLY_TTL
+        );
+        assert_eq!(metrics.snapshot().cache_stale_hits, 1);
+        assert_eq!(sys_hits.load(Ordering::Relaxed), 0);
+        assert!(manager.fallback_active());
+
+        // Primary recovers: next successful answer MUST notify OS cache flush (da27657 invariant).
+        let primary_hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let p_task = tokio::spawn(counting_responder(primary, 0, 60, primary_hits.clone()));
+        let q2 = Bytes::from(named_a_query(0x2233, &[b"fresh", b"example"]));
+        let miss2 = lookup(&manager, &cache, &[], &q2, false, &mut Vec::new()).unwrap();
+        let recovered = miss2
+            .forward_with_metrics(&manager, &cache, &q2, false, Some(&metrics))
+            .await;
+        assert_eq!(recovered[3] & 0x0f, 0);
+        assert!(!manager.fallback_active());
+        tokio::time::timeout(Duration::from_secs(1), flush.notified())
+            .await
+            .expect("OS DNS cache flush must trigger when upstream recovers after serve-stale");
+
+        p_task.abort();
+        sys_task.abort();
     }
 }

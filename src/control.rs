@@ -29,6 +29,7 @@ pub struct StatusSnapshot {
     pub cache_enabled: bool,
     pub cache_entries: usize,
     pub cache_capacity: usize,
+    pub serve_stale_ttl: u32,
     pub fallback_active: bool,
     pub system_fallback_queries: u64,
     pub split_rules: usize,
@@ -219,12 +220,13 @@ pub fn try_summary(socket: Option<&Path>) -> Option<String> {
 fn format_summary_line(s: &StatusSnapshot) -> String {
     let m = &s.metrics;
     format!(
-        "runtime: up {}s, {} queries (cache {:.1}% hit, {}/{} entries)",
+        "runtime: up {}s, {} queries (cache {:.1}% hit, {}/{} entries, {} stale)",
         m.uptime_secs,
         m.total_queries(),
         m.cache_hit_rate_pct(),
         s.cache_entries,
         s.cache_capacity,
+        m.cache_stale_hits,
     )
 }
 
@@ -246,13 +248,15 @@ fn format_stats_text(s: &StatusSnapshot) -> String {
     ));
     if s.cache_enabled {
         out.push_str(&format!(
-            "Cache        {}/{} entries, {:.1}% hit ({} hits, {} misses, {} coalesced)\n",
+            "Cache        {}/{} entries, {:.1}% hit ({} hits, {} misses, {} coalesced, stale {}s/{} rescues)\n",
             s.cache_entries,
             s.cache_capacity,
             m.cache_hit_rate_pct(),
             m.cache_hits,
             m.cache_misses,
             m.cache_coalesced,
+            s.serve_stale_ttl,
+            m.cache_stale_hits,
         ));
     } else {
         out.push_str("Cache        disabled\n");
@@ -330,7 +334,7 @@ fn format_stats_json(s: &StatusSnapshot) -> String {
     }
     ups.push(']');
     format!(
-        "{{\"version\":{},\"uptime_secs\":{},\"queries\":{{\"total\":{},\"udp\":{},\"tcp\":{},\"servfail_sent\":{},\"local_errors\":{},\"dropped_inflight\":{}}},\"cache\":{{\"enabled\":{},\"entries\":{},\"capacity\":{},\"hits\":{},\"misses\":{},\"hit_rate_pct\":{:.2},\"coalesced\":{}}},\"routing\":{{\"split_rules\":{},\"split_manual\":{},\"scoped_routes\":{},\"split_scoped\":{},\"fallback_active\":{},\"system_fallback\":{}}},\"events\":{{\"route\":{},\"vnode\":{}}},\"upstreams\":{}}}",
+        "{{\"version\":{},\"uptime_secs\":{},\"queries\":{{\"total\":{},\"udp\":{},\"tcp\":{},\"servfail_sent\":{},\"local_errors\":{},\"dropped_inflight\":{}}},\"cache\":{{\"enabled\":{},\"entries\":{},\"capacity\":{},\"hits\":{},\"misses\":{},\"hit_rate_pct\":{:.2},\"coalesced\":{},\"serve_stale_ttl\":{},\"stale_hits\":{}}},\"routing\":{{\"split_rules\":{},\"split_manual\":{},\"scoped_routes\":{},\"split_scoped\":{},\"fallback_active\":{},\"system_fallback\":{}}},\"events\":{{\"route\":{},\"vnode\":{}}},\"upstreams\":{}}}",
         json_escape(s.version),
         m.uptime_secs,
         m.total_queries(),
@@ -346,6 +350,8 @@ fn format_stats_json(s: &StatusSnapshot) -> String {
         m.cache_misses,
         m.cache_hit_rate_pct(),
         m.cache_coalesced,
+        s.serve_stale_ttl,
+        m.cache_stale_hits,
         s.split_rules,
         m.split_manual,
         s.scoped_routes,
@@ -375,6 +381,7 @@ mod tests {
                 cache_enabled: true,
                 cache_entries: 12,
                 cache_capacity: 4096,
+                serve_stale_ttl: 300,
                 fallback_active: false,
                 system_fallback_queries: 0,
                 split_rules: 1,
