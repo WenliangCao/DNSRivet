@@ -622,15 +622,25 @@ mod tests {
         // a hash set after 16 distinct addresses. Keep duplicate addresses in
         // the tail so first-occurrence order remains part of the property.
         let mut long: Vec<_> = (0..40)
-            .map(|i| IpAddr::V4(Ipv4Addr::new(192, 0, 2, i)))
+            .map(|i| {
+                let n = (i / 2 + 1) as u8;
+                if i % 2 == 0 {
+                    IpAddr::V4(Ipv4Addr::new(192, 0, 2, n))
+                } else {
+                    IpAddr::V6(Ipv6Addr::from(u128::from(n)))
+                }
+            })
             .collect();
         long.extend_from_within(..8);
-        let expected: Vec<_> = long.iter().copied().fold(Vec::new(), |mut out, ip| {
-            if !out.contains(&ip) {
-                out.push(ip);
+        let original = long.clone();
+        let mut expected = Vec::new();
+        for ipv6 in [false, true] {
+            for &ip in &original {
+                if ip.is_ipv6() == ipv6 && !expected.contains(&ip) {
+                    expected.push(ip);
+                }
             }
-            out
-        });
+        }
         order_candidates(&mut long);
         assert_eq!(long, expected);
         cases += 1;
