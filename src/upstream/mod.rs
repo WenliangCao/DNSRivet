@@ -1,6 +1,7 @@
 pub mod bootstrap;
 pub mod encrypted;
 pub mod legacy;
+pub mod stats;
 
 use crate::config::{IpStack, Proto, SplitTarget, Upstream};
 use bootstrap::Bootstrap;
@@ -53,24 +54,12 @@ pub struct Manager {
     recovery_flush: Option<Arc<tokio::sync::Notify>>,
 }
 
-#[derive(Debug, Clone)]
-pub struct UpstreamSnapshot {
-    pub name: String,
-    pub proto: &'static str,
-    pub state: &'static str,
-    pub ok: u64,
-    pub err: u64,
-    pub servfail: u64,
-}
-
 struct Entry {
     name: String,
     proto: Proto,
     timeout_ms: u64,
     backend: Backend,
-    ok: AtomicU64,
-    err: AtomicU64,
-    servfail: AtomicU64,
+    stats: stats::UpstreamStats,
     /// Latest failure, written only on failed attempts, for the fallback warning.
     last_failure: std::sync::Mutex<String>,
 }
@@ -80,6 +69,13 @@ impl Entry {
         match &self.backend {
             Backend::Encrypted(channel) => channel.status(),
             Backend::Legacy { .. } => "stateless",
+        }
+    }
+
+    fn is_warm(&self) -> bool {
+        match &self.backend {
+            Backend::Encrypted(channel) => channel.is_warm(),
+            Backend::Legacy { .. } => true,
         }
     }
 }
@@ -176,9 +172,7 @@ impl Manager {
                 proto,
                 timeout_ms,
                 backend,
-                ok: AtomicU64::new(0),
-                err: AtomicU64::new(0),
-                servfail: AtomicU64::new(0),
+                stats: stats::UpstreamStats::new(),
                 last_failure: std::sync::Mutex::new(String::new()),
             }));
         }
@@ -198,14 +192,16 @@ impl Manager {
         })
     }
 
-    /// Wake in-flight encrypted queries running on a stale route so they redial
-    /// immediately instead of waiting out their full upstream timeout.
+    /// Wake in-flight encrypted queries running on a stale route and reset
+    /// learned EWMA latency so the new network's RTT is measured fresh.
     pub fn notify_route_change(&self) {
+        for entry in &self.entries {
+            entry.stats.reset_network();
+        }
         self.route_epoch
             .send_modify(|epoch| *epoch = epoch.wrapping_add(1));
     }
 
-    /// Notify the OS cache flush loop when configured upstreams recover from fallback.
     pub fn set_recovery_flush(&mut self, flush: Arc<tokio::sync::Notify>) {
         self.recovery_flush = Some(flush);
     }
@@ -218,16 +214,13 @@ impl Manager {
         self.system_fallback_queries.load(Ordering::Relaxed)
     }
 
-    pub fn upstream_snapshots(&self) -> Vec<UpstreamSnapshot> {
+    pub fn upstream_snapshots(&self) -> Vec<stats::UpstreamSnapshot> {
         self.entries
             .iter()
-            .map(|entry| UpstreamSnapshot {
-                name: entry.name.clone(),
-                proto: entry.proto.as_str(),
-                state: entry.status(),
-                ok: entry.ok.load(Ordering::Relaxed),
-                err: entry.err.load(Ordering::Relaxed),
-                servfail: entry.servfail.load(Ordering::Relaxed),
+            .map(|entry| {
+                entry
+                    .stats
+                    .snapshot(&entry.name, entry.proto.as_str(), entry.status())
             })
             .collect()
     }
@@ -397,7 +390,14 @@ impl Manager {
                 // since a detached attempt without a deadline would leak.
                 let racer = self.entries.get(next);
                 if entry.timeout_ms > 0 && racer.is_some_and(|racer| racer.timeout_ms > 0) {
-                    hedge_at = Some(Instant::now() + HEDGE_DELAY);
+                    // Only shrink below 300ms when the connection is warm and recent;
+                    // cold dials and post-idle reconnects keep the full handshake margin.
+                    let delay = if entry.is_warm() {
+                        entry.stats.adaptive_hedge_delay(HEDGE_DELAY)
+                    } else {
+                        HEDGE_DELAY
+                    };
+                    hedge_at = Some(Instant::now() + delay);
                 }
                 let pioneer = matches!(entry.backend, Backend::Encrypted(_))
                     .then(|| Arc::new(AtomicBool::new(false)));
@@ -456,6 +456,9 @@ impl Manager {
                 record_failure(response);
                 continue;
             }
+            if index > 0 {
+                self.entries[index].stats.record_hedge_win();
+            }
             for (attempt, pioneer) in hedged {
                 if pioneer.is_none_or(|flag| !flag.load(Ordering::Acquire)) {
                     attempt.abort();
@@ -481,15 +484,15 @@ impl Manager {
         &self,
         entry: &Entry,
         query: &[u8],
-        result: Result<Vec<u8>, String>,
+        result: Result<(Vec<u8>, Option<Duration>), String>,
         track_fallback: bool,
     ) -> Option<Vec<u8>> {
         let name = &entry.name;
-        let mut response = match result {
-            Ok(response) => response,
+        let (mut response, sample_rtt) = match result {
+            Ok(pair) => pair,
             Err(err) => {
                 log::debug!("upstream {name}: {err}");
-                entry.err.fetch_add(1, Ordering::Relaxed);
+                entry.stats.record_err();
                 *entry.last_failure.lock().unwrap() = err;
                 return None;
             }
@@ -497,9 +500,9 @@ impl Manager {
         // Every backend validates before returning from Entry::attempt. Do not
         // parse the same question again here; this layer only selects answers.
         if response[3] & 0x0f == 2 {
-            entry.servfail.fetch_add(1, Ordering::Relaxed);
+            entry.stats.record_servfail();
         } else {
-            entry.ok.fetch_add(1, Ordering::Relaxed);
+            entry.stats.record_ok(sample_rtt);
             if track_fallback {
                 let fallback_was_active = self.fallback_active.swap(false, Ordering::Relaxed);
                 let fallback_had_failed = self.fallback_failed.swap(false, Ordering::Relaxed);
@@ -627,7 +630,7 @@ impl Entry {
         query: &Bytes,
         client_tcp: bool,
         pioneer: Option<&AtomicBool>,
-    ) -> Result<Vec<u8>, String> {
+    ) -> Result<(Vec<u8>, Option<Duration>), String> {
         let deadline =
             (self.timeout_ms > 0).then(|| Instant::now() + Duration::from_millis(self.timeout_ms));
         self.attempt(query, client_tcp, deadline, pioneer).await
@@ -639,7 +642,7 @@ impl Entry {
         client_tcp: bool,
         deadline: Option<Instant>,
         pioneer: Option<&AtomicBool>,
-    ) -> Result<Vec<u8>, String> {
+    ) -> Result<(Vec<u8>, Option<Duration>), String> {
         match &self.backend {
             Backend::Legacy {
                 host,
@@ -650,6 +653,7 @@ impl Entry {
                 deny,
             } => {
                 if let Some(ip) = ip {
+                    let started = Instant::now();
                     return legacy::query_with_deadline(
                         SocketAddr::new(*ip, *port),
                         query,
@@ -657,6 +661,7 @@ impl Entry {
                         deadline,
                     )
                     .await
+                    .map(|response| (response, Some(started.elapsed())))
                     .map_err(|err| {
                         if err == "timeout" {
                             format!("timeout after {}ms", self.timeout_ms)
@@ -679,10 +684,10 @@ impl Entry {
                 .await
             }
             Backend::Encrypted(channel) => {
-                let response = channel.query(query, deadline, pioneer).await?;
+                let (response, send_rtt) = channel.query_timed(query, deadline, pioneer).await?;
                 crate::wire::validate_response(query, &response)
                     .map_err(|err| format!("rejected response: {err}"))?;
-                Ok(response)
+                Ok((response, send_rtt))
             }
         }
     }
@@ -699,7 +704,7 @@ async fn legacy_bootstrap_attempt(
     client_tcp: bool,
     deadline: Option<Instant>,
     timeout_ms: u64,
-) -> Result<Vec<u8>, String> {
+) -> Result<(Vec<u8>, Option<Duration>), String> {
     let run = async {
         let ips = bootstrap.resolve(host, stack).await?;
         let count = ips.len();
@@ -712,8 +717,9 @@ async fn legacy_bootstrap_attempt(
             }
             let candidate_deadline = (deadline.is_some() || count > 1)
                 .then(|| encrypted::dial_deadline(deadline, count - index));
+            let started = Instant::now();
             match legacy::query_with_deadline(addr, query, client_tcp, candidate_deadline).await {
-                Ok(response) => return Ok(response),
+                Ok(response) => return Ok((response, Some(started.elapsed()))),
                 Err(err) if err == "timeout" => last_err = Some(format!("timeout querying {addr}")),
                 Err(err) => last_err = Some(err),
             }
@@ -1884,5 +1890,93 @@ mod tests {
                 .is_none()
         );
         assert!(primary.try_recv_from(&mut [0u8; 512]).is_err());
+    }
+
+    #[tokio::test]
+    async fn adaptive_hedging_races_warm_fast_primary_below_300ms_and_keeps_300ms_when_cold() {
+        // 1) Warm fast primary (5 quick replies -> EWMA ~1ms) hedges at ~50ms when blackholed.
+        let primary = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
+        let primary_addr = primary.local_addr().unwrap();
+        let backup = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
+        let backup_addr = backup.local_addr().unwrap();
+
+        let p_sock = primary.clone();
+        let p_task = tokio::spawn(async move {
+            let mut buf = [0u8; 512];
+            for _ in 0..5 {
+                let (n, peer) = p_sock.recv_from(&mut buf).await.unwrap();
+                buf[2] |= 0x80;
+                p_sock.send_to(&buf[..n], peer).await.unwrap();
+            }
+            let _ = p_sock.recv_from(&mut buf).await;
+        });
+        let b_sock = backup.clone();
+        let b_task = tokio::spawn(async move {
+            let mut buf = [0u8; 512];
+            let (n, peer) = b_sock.recv_from(&mut buf).await.unwrap();
+            buf[2] |= 0x80;
+            b_sock.send_to(&buf[..n], peer).await.unwrap();
+        });
+
+        let manager = Manager::new(
+            vec![
+                test_upstream("primary", primary_addr, 2000),
+                test_upstream("backup", backup_addr, 2000),
+            ],
+            &[],
+            Vec::new(),
+        )
+        .unwrap();
+
+        for i in 0..5 {
+            assert!(manager.forward(&labeled_query(i), false).await.is_some());
+        }
+        let started = Instant::now();
+        let ans = manager.forward(&labeled_query(6), false).await.unwrap();
+        let elapsed = started.elapsed();
+        assert_eq!(ans[3] & 0x0f, 0);
+        assert!(
+            elapsed < Duration::from_millis(200),
+            "warm adaptive hedge should fire around 50ms; took {elapsed:?}"
+        );
+        assert_eq!(manager.upstream_snapshots()[1].hedges_won, 1);
+        p_task.abort();
+        b_task.await.unwrap();
+
+        // 2) Cold encrypted primary with warmed EWMA stats MUST still wait full 300ms
+        // so TCP/QUIC + X25519MLKEM768 handshakes do not falsely trigger backup hedging.
+        let (backup2_addr, backup2_task) = udp_responder(false).await;
+        let cold_enc = Upstream {
+            name: "cold-doq".into(),
+            proto: Proto::Doq,
+            host: "resolver.test".into(),
+            port: 853,
+            path: String::new(),
+            bootstrap_ip: Some("192.0.2.53".parse().unwrap()),
+            timeout_ms: 2000,
+            ip_stack: IpStack::V4,
+        };
+        let mgr2 = Manager::new(
+            vec![cold_enc, test_upstream("backup2", backup2_addr, 2000)],
+            &[],
+            Vec::new(),
+        )
+        .unwrap();
+        // Pre-warm EWMA to 10ms, while encrypted slot has no active connection (is_warm == false).
+        for _ in 0..10 {
+            mgr2.entries[0]
+                .stats
+                .record_ok(Some(Duration::from_millis(10)));
+        }
+        assert!(!mgr2.entries[0].is_warm());
+        let t0 = Instant::now();
+        let ans2 = mgr2.forward(&labeled_query(7), false).await.unwrap();
+        let cold_hedge = t0.elapsed();
+        assert_eq!(ans2[3] & 0x0f, 0);
+        assert!(
+            cold_hedge >= HEDGE_DELAY,
+            "cold encrypted primary must keep full 300ms handshake margin; hedged in {cold_hedge:?}"
+        );
+        backup2_task.await.unwrap();
     }
 }

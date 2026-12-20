@@ -167,6 +167,7 @@ fn post_request(uri: &Uri, version: Version, body_len: usize) -> Result<Request<
         .body(())
         .map_err(|_| SendFailure::Request(RequestError::Static("invalid DoH request")))?;
     let headers = req.headers_mut();
+    headers.reserve(3);
     headers.insert(header::CONTENT_TYPE, DNS_HEADER);
     headers.insert(header::ACCEPT, DNS_HEADER);
     headers.insert(header::CONTENT_LENGTH, HeaderValue::from(body_len));

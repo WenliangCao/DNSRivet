@@ -7,7 +7,7 @@
 //! - Zero external dependencies and zero idle wakeups (kqueue `accept`).
 
 use crate::metrics::Snapshot as MetricsSnapshot;
-use crate::upstream::UpstreamSnapshot;
+use crate::upstream::stats::UpstreamSnapshot;
 use std::io::{BufRead, BufReader, ErrorKind, Read, Write};
 use std::os::unix::fs::{FileTypeExt, MetadataExt, PermissionsExt};
 use std::os::unix::net::UnixStream as StdUnixStream;
@@ -272,9 +272,15 @@ fn format_stats_text(s: &StatusSnapshot) -> String {
     ));
     out.push_str("Upstreams:\n");
     for up in &s.upstreams {
+        let srtt = up
+            .srtt_ms
+            .map_or_else(|| "-".into(), |v| format!("{v:.2}ms"));
+        let last = up
+            .last_rtt_ms
+            .map_or_else(|| "-".into(), |v| format!("{v:.2}ms"));
         out.push_str(&format!(
-            "  {:<18} {:<6} {:<9} ok={} err={} servfail={}\n",
-            up.name, up.proto, up.state, up.ok, up.err, up.servfail
+            "  {:<18} {:<6} {:<9} srtt={:<9} last={:<9} ok={} err={} servfail={} hedge_wins={}\n",
+            up.name, up.proto, up.state, srtt, last, up.ok, up.err, up.servfail, up.hedges_won
         ));
     }
     out
@@ -298,6 +304,10 @@ fn json_escape(s: &str) -> String {
     out
 }
 
+fn format_opt_f64(v: Option<f64>) -> String {
+    v.map_or_else(|| "null".into(), |x| format!("{x:.3}"))
+}
+
 fn format_stats_json(s: &StatusSnapshot) -> String {
     let m = &s.metrics;
     let mut ups = String::from("[");
@@ -306,13 +316,16 @@ fn format_stats_json(s: &StatusSnapshot) -> String {
             ups.push(',');
         }
         ups.push_str(&format!(
-            "{{\"name\":{},\"proto\":{},\"state\":{},\"ok\":{},\"err\":{},\"servfail\":{}}}",
+            "{{\"name\":{},\"proto\":{},\"state\":{},\"srtt_ms\":{},\"last_rtt_ms\":{},\"ok\":{},\"err\":{},\"servfail\":{},\"hedges_won\":{}}}",
             json_escape(&up.name),
             json_escape(up.proto),
             json_escape(up.state),
+            format_opt_f64(up.srtt_ms),
+            format_opt_f64(up.last_rtt_ms),
             up.ok,
             up.err,
             up.servfail,
+            up.hedges_won,
         ));
     }
     ups.push(']');
@@ -371,9 +384,12 @@ mod tests {
                     name: "up0".into(),
                     proto: "doh",
                     state: "warm",
+                    srtt_ms: Some(12.5),
+                    last_rtt_ms: Some(11.0),
                     ok: 7,
                     err: 1,
                     servfail: 0,
+                    hedges_won: 0,
                 }],
             }
         }
