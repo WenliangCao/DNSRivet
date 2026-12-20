@@ -239,17 +239,20 @@ cargo test.
 
 The three-round medians are 234.8 and 193.2 us for HTTP/2, and 373.2 and 332.8
 us for HTTP/3. These are warm loopback requests with TLS and Hickory parsing,
-not public resolver latency. Opt-level 2 was also measured at 139.2 us for the
-parser and 221.3 us for HTTP/2, so opt-level 3 was retained for the larger but
-faster result. Compiling hickory-net at opt-level 3 added another 49 KiB and
-did not improve the parser, so it was rejected.
+not public resolver latency. Size level s was 139.2 us for the parser and
+221.3 us for HTTP/2. Speed levels 2 and 3 had the same 3,229,552-byte binary,
+with level 3 giving the fastest parser sample, so level 3 was retained.
+Compiling hickory-net at opt-level 3 added another 49 KiB and did not improve
+the parser, so it was rejected. The raw rows are in
+[verification/doh.csv](verification/doh.csv).
 
 ## Rejected experiments
 
-Changing the release profile to opt-level 3, consuming the encrypted message on
-the first attempt, adding a second semaphore permit, duplicating the DNS wire
-decoder and changing Tokio's current-thread event interval to 8, 16 or 32 were
-measured. The event-interval grid was noisy and included a 26% two-upstream
-throughput regression. Those changes are not retained. The branch makes no
-universal 100x speed claim. It records the actual workload-specific gains and
-regressions above.
+Changing the entire release profile to opt-level 3, consuming the encrypted
+message on the first attempt, adding a second semaphore permit, duplicating the
+DNS wire decoder and changing Tokio's current-thread event interval to 8, 16 or
+32 were measured. The event-interval grid was noisy and included a 26%
+two-upstream throughput regression. The package-specific Hickory parser setting
+is retained because its encrypted response gain was repeatable. The other
+changes are not retained. The branch makes no universal 100x speed claim. It
+records the actual workload-specific gains and regressions above.
