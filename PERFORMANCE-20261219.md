@@ -180,6 +180,19 @@ cooldown fallback fell from 24.7 to 2.1 us by avoiding route probing while a
 channel is already cooling down. Component values do not represent public DNS
 latency.
 
+### Suspended task state
+
+The forwarding-size test also measures the compiler layout of the futures that
+hold an upstream request while it is waiting. The refactor keeps bootstrap
+resolution and connection setup in a boxed cold-dial future, and lets internal
+UDP callers use the exchange future directly. The public query_udp entry point
+keeps its two-argument API. In the debug test build, the forwarding future fell
+from 1,600 to 1,416 bytes and its upstream attempt from 1,352 to 1,168 bytes.
+The borrowed forwarding state fell from 2,344 to 2,160 bytes. These are task
+state sizes, rather than a claim about total process RSS. The paired 128/512
+in-flight RSS run was within run-to-run noise for one upstream and varied in
+both directions, so no daemon RSS reduction is claimed from this change alone.
+
 ## Correctness and formal checks
 
 At 9db5da9, 290 unit tests, 7 configuration tests and 9 packaging tests passed.
