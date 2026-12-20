@@ -27,6 +27,9 @@ CONTROLS = {
         'question_comparison': ('&& sent_fields == echoed_fields', ''),
         'suffix_boundaries': ('p.is_empty() || p.ends_with(b".")', 'p.is_empty()'),
     },
+    'probe': {
+        'alias_conflicts': ('&& previous != answer', '&& false'),
+    },
     'upstream/mod': {
         'saturated_dispatch': ('has_encrypted: needs_tls,', 'has_encrypted: false,'),
     },

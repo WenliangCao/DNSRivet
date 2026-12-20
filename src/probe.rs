@@ -71,55 +71,72 @@ mod tests {
     };
 
     #[test]
-    fn probe_follows_aliases_and_rejects_nodata_unrelated_addresses_and_loops() {
+    fn verify_alias_conflicts() {
         let mut reply = Message::from_vec(QUERY).unwrap();
         reply.metadata.message_type = MessageType::Response;
-        let name = reply.queries[0].name().clone();
-        let mid = Name::from_ascii("alias.example.").unwrap();
-        let end = Name::from_ascii("target.example.").unwrap();
-        let alias = |from, to| Record::from_rdata(from, 30, RData::CNAME(CNAME(to)));
-        let address =
-            |owner| Record::from_rdata(owner, 30, RData::A(A("192.0.2.1".parse().unwrap())));
-        reply.add_answer(alias(name.clone(), mid.clone()));
-        let result = |m: &Message| check_response(&m.to_vec().unwrap());
-        assert_eq!(result(&reply), Err("no terminal A answer"));
-        reply.add_answer(address(end.clone()));
-        assert_eq!(result(&reply), Err("no terminal A answer"));
-        let mut cycle = reply.clone();
-        cycle.add_answer(alias(mid.clone(), name));
-        assert_eq!(result(&cycle), Err("no terminal A answer"));
-        reply.add_answer(alias(mid, end));
-        assert_eq!(result(&reply), Ok(()));
-        reply.answers[1].dns_class = DNSClass::CH;
-        assert!(result(&reply).is_err());
-    }
-
-    #[test]
-    fn probe_rejects_conflicting_answers_in_either_order() {
-        let mut reply = Message::from_vec(QUERY).unwrap();
-        reply.metadata.message_type = MessageType::Response;
-        let owner = reply.queries[0].name().clone();
-        let first = Name::from_ascii("first.example.").unwrap();
-        let second = Name::from_ascii("second.example.").unwrap();
-        let address = |n| RData::A(A(std::net::Ipv4Addr::new(192, 0, 2, n)));
-        // Both aliases resolve, so either one alone would pass the probe.
-        reply.add_answer(Record::from_rdata(first.clone(), 30, address(1)));
-        reply.add_answer(Record::from_rdata(second.clone(), 30, address(2)));
-        let alias = RData::CNAME(CNAME(first));
-        let other = RData::CNAME(CNAME(second));
-        let conflict = Err("conflicting A/CNAME answer");
-        for (left, right, expected) in [
-            (address(1), address(2), Ok(())),
-            (alias.clone(), alias.clone(), Ok(())),
-            (address(1), alias.clone(), conflict),
-            (alias, other, conflict),
-        ] {
-            let mut message = reply.clone();
-            message.add_answer(Record::from_rdata(owner.clone(), 30, left));
-            message.add_answer(Record::from_rdata(owner.clone(), 30, right));
-            assert_eq!(check_response(&message.to_vec().unwrap()), expected);
-            message.answers.reverse();
-            assert_eq!(check_response(&message.to_vec().unwrap()), expected);
+        let names = [
+            reply.queries[0].name().clone(),
+            Name::from_ascii("mid.example.").unwrap(),
+            Name::from_ascii("end.example.").unwrap(),
+        ];
+        // Each owner can have an address or point to any of the three names.
+        // Include a second address at the root and an unrelated class at the end.
+        let mut alphabet = Vec::new();
+        for (owner, name) in names.iter().enumerate() {
+            for target in 0..=3 {
+                let data = match names.get(target) {
+                    Some(alias) => RData::CNAME(CNAME(alias.clone())),
+                    None => RData::A(A(std::net::Ipv4Addr::new(192, 0, 2, 1))),
+                };
+                alphabet.push((
+                    owner,
+                    1u8 << target,
+                    Record::from_rdata(name.clone(), 30, data),
+                ));
+            }
         }
+        let second = RData::A(A(std::net::Ipv4Addr::new(192, 0, 2, 2)));
+        alphabet.push((0, 8, Record::from_rdata(names[0].clone(), 30, second)));
+        let mut other = alphabet[11].2.clone();
+        other.dns_class = DNSClass::CH;
+        alphabet.push((2, 0, other));
+        let mut checked = 0;
+        for count in 0..=4 {
+            for sequence in 0..alphabet.len().pow(count) {
+                let mut edges = [0u8; 3];
+                let mut code = sequence;
+                reply.answers.clear();
+                for _ in 0..count {
+                    let (owner, edge, record) = &alphabet[code % alphabet.len()];
+                    code /= alphabet.len();
+                    edges[*owner] |= edge;
+                    reply.add_answer(record.clone());
+                }
+                // Independent oracle. Compute reachability from the question by
+                // set union. Bit 3 represents any terminal IN address.
+                let mut reachable = 1u8;
+                for _ in 0..3 {
+                    for (i, edge) in edges.iter().enumerate() {
+                        if reachable & (1 << i) != 0 {
+                            reachable |= edge;
+                        }
+                    }
+                }
+                let expected = if edges.iter().any(|v| v.count_ones() > 1) {
+                    Err("conflicting A/CNAME answer")
+                } else if reachable & 8 != 0 {
+                    Ok(())
+                } else {
+                    Err("no terminal A answer")
+                };
+                assert_eq!(
+                    check_response(&reply.to_vec().unwrap()),
+                    expected,
+                    "{count} records, sequence {sequence}, edges {edges:?}"
+                );
+                checked += 1;
+            }
+        }
+        assert_eq!(checked, 41_371);
     }
 }
