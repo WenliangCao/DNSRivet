@@ -42,7 +42,7 @@ CONTROLS = {
         'udp_payload': ('IoSlice::new(&query[2..])', 'IoSlice::new(&query[3..])'),
     },
     'upstream/bootstrap': {
-        'candidate_order': ('ips.truncate(unique);', ''),
+        'candidate_order': ('ips.sort_by_key(IpAddr::is_ipv6);', 'ips.sort_by_key(|_| false);'),
         'bootstrap_snapshots': ('return Plan::Answer(Ok(entry.ips.clone()));',
                                 'return Plan::Answer(Ok(Arc::from(&*entry.ips)));'),
         'bootstrap_reset': ('slot.active = None;', ''),

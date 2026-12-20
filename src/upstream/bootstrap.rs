@@ -325,6 +325,15 @@ fn order_candidates(ips: &mut Vec<IpAddr>) {
     ips.sort_by_key(IpAddr::is_ipv6);
     let mut unique = 0;
     for index in 0..ips.len() {
+        // Keep small and repetitive answers allocation-free. Once a linear
+        // search gets expensive, discard the gap between the compacted
+        // prefix and unread tail and retain first occurrences in order.
+        if unique == 16 && ips.len() > 32 {
+            ips.drain(unique..index);
+            let mut seen = std::collections::HashSet::with_capacity(ips.len());
+            ips.retain(|ip| seen.insert(*ip));
+            return;
+        }
         if !ips[..unique].contains(&ips[index]) {
             ips.swap(unique, index);
             unique += 1;
@@ -609,7 +618,23 @@ mod tests {
                 cases += 1;
             }
         }
-        assert_eq!(cases, 21845);
+        // Exercise the large-answer path, where the linear prefix switches to
+        // a hash set after 16 distinct addresses. Keep duplicate addresses in
+        // the tail so first-occurrence order remains part of the property.
+        let mut long: Vec<_> = (0..40)
+            .map(|i| IpAddr::V4(Ipv4Addr::new(192, 0, 2, i)))
+            .collect();
+        long.extend_from_within(..8);
+        let expected: Vec<_> = long.iter().copied().fold(Vec::new(), |mut out, ip| {
+            if !out.contains(&ip) {
+                out.push(ip);
+            }
+            out
+        });
+        order_candidates(&mut long);
+        assert_eq!(long, expected);
+        cases += 1;
+        assert_eq!(cases, 21846);
     }
 
     #[test]

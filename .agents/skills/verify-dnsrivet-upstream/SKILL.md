@@ -32,9 +32,10 @@ From the repo root run the affected commands below.
   `verify_udp_payload` property checks every byte after the randomized ID
   for 4,063 EDNS lengths on IPv4 loopback. Skipping one byte in the second
   slice must fail the check.
-* In src/upstream/bootstrap.rs, `verify_candidate_order` checks 21,845
-  lists of up to seven addresses over four choices. Preserve order within
-  each family and remove interleaved repeats so dial budgets stay available.
+* In src/upstream/bootstrap.rs, `verify_candidate_order` checks 21,846
+  lists of up to seven addresses over four choices plus a 48-entry list that
+  crosses the large-answer deduplication path. Preserve order within each
+  family and remove interleaved repeats so dial budgets stay available.
   `verify_bootstrap_snapshots` checks Bootstrap::resolve across three stack
   choices, case variants and replacements. A shared result must stay immutable.
   `verify_bootstrap_reset` checks Bootstrap::reset with an old success or
