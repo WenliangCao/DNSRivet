@@ -31,6 +31,15 @@ ANSWER = (
 )
 
 
+# Populate with a 4096-byte EDNS budget. A subsequent 512-byte client for
+# the same key must receive exactly one question, TC and a minimal OPT.
+OPT = struct.pack("!BHHIH", 0, 41, 4096, 0, 0)
+WIDE = QUERY[:11] + b"\x01" + QUERY[12:] + OPT
+NARROW = WIDE[:-8] + struct.pack("!H", 512) + WIDE[-6:]
+LARGE = ANSWER[:6] + struct.pack("!H", 250) + ANSWER[8:len(QUERY)] + ANSWER[-16:] * 250
+TRUNCATED = struct.pack("!6H", 0, 0x8380, 1, 0, 0, 1) + QUERY[12:] + OPT
+
+
 def query_template(padding):
     if not padding:
         return QUERY
@@ -40,6 +49,8 @@ def query_template(padding):
 
 
 def valid_answer(packet, query):
+    if query == WIDE:
+        return packet == LARGE
     # Only TTL aging is allowed to change the answer.
     return (len(packet) == len(ANSWER) and packet[:2] == query[:2]
             and packet[2:12] == ANSWER[2:12] and packet[12:len(QUERY)] == query[12:len(QUERY)]
@@ -58,7 +69,10 @@ class Responder(asyncio.DatagramProtocol):
         if packet[2:13] != self.template[2:13] or packet[18:] != self.template[18:]:
             raise ValueError("unexpected benchmark query")
         self.queries += 1
-        reply = packet[:2] + ANSWER[2:12] + packet[12:len(QUERY)] + ANSWER[len(QUERY):]
+        if self.template == WIDE:
+            reply = packet[:2] + LARGE[2:]
+        else:
+            reply = packet[:2] + ANSWER[2:12] + packet[12:len(QUERY)] + ANSWER[len(QUERY):]
         if self.held is not None:
             self.held.put_nowait((reply, peer))
         elif self.delay:
@@ -183,12 +197,13 @@ async def inflight(binary, upstreams, concurrency, responder, client, directory)
     return {"idle_kib": idle, "busy_kib": busy, "growth_kib": busy - idle, "forwarded": len(replies)}
 
 
-def udp_window(port, concurrency, queries):
+def udp_window(port, concurrency, queries, truncated):
     """Closed-loop UDP load without per-message asyncio tasks or timers."""
     with socket.socket(type=socket.SOCK_DGRAM) as sock:
         sock.connect(("127.0.0.1", port))
         sock.settimeout(3)
-        packets = [(i + 1).to_bytes(2, "big") + QUERY[2:] for i in range(min(queries, concurrency))]
+        template = NARROW if truncated else QUERY
+        packets = [(i + 1).to_bytes(2, "big") + template[2:] for i in range(min(queries, concurrency))]
         sent = {}
         samples = []
         start = time.perf_counter_ns()
@@ -202,7 +217,10 @@ def udp_window(port, concurrency, queries):
             key = response[:2]
             samples.append(received - sent.pop(key))
             packet = packets[int.from_bytes(key, "big") - 1]
-            if not valid_answer(response, packet):
+            if truncated:
+                if response != key + TRUNCATED[2:]:
+                    raise ValueError("unexpected truncated UDP answer")
+            elif not valid_answer(response, packet):
                 raise ValueError("unexpected windowed UDP answer")
             if remaining:
                 remaining -= 1
@@ -263,8 +281,8 @@ async def run_case(binary, mode, concurrency, queries, responder, client, direct
                 for _ in range(worker, queries, concurrency):
                     samples.append(await client.exchange(port, worker + 1, responder.template))
             return samples
-        if mode == "window":
-            batches, elapsed = await asyncio.to_thread(udp_window, port, concurrency, queries)
+        if mode in ("window", "truncated"):
+            batches, elapsed = await asyncio.to_thread(udp_window, port, concurrency, queries, mode == "truncated")
         else:
             started = time.perf_counter_ns()
             batches = await asyncio.wait_for(
@@ -304,11 +322,11 @@ async def benchmark(args):
     loop = asyncio.get_running_loop()
     server_transport, responder = await loop.create_datagram_endpoint(Responder, local_addr=("127.0.0.1", 0))
     client_transport, client = await loop.create_datagram_endpoint(Client, local_addr=("127.0.0.1", 0))
-    responder.template = query_template(args.padding)
     rows = []
     try:
         with tempfile.TemporaryDirectory(prefix="dnsrivet-bench-") as temporary:
             for mode in args.mode:
+                responder.template = WIDE if mode == "truncated" else query_template(args.padding)
                 for concurrency in args.concurrency:
                     for sample in range(args.samples):
                         # Alternate order to reduce drift from warmup and thermal effects.
@@ -330,7 +348,7 @@ async def benchmark(args):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--binary", action="append", required=True, help="LABEL=PATH; repeat to compare")
-    parser.add_argument("--mode", nargs="+", choices=["cached", "window", "tcp-cached", "legacy1", "legacy2", "burst", "pipeline", "inflight", "inflight2"], default=["cached", "legacy1", "legacy2"])
+    parser.add_argument("--mode", nargs="+", choices=["cached", "window", "truncated", "tcp-cached", "legacy1", "legacy2", "burst", "pipeline", "inflight", "inflight2"], default=["cached", "legacy1", "legacy2"])
     parser.add_argument("--concurrency", nargs="+", type=int, default=[1, 32])
     parser.add_argument("--queries", type=int, default=20000)
     parser.add_argument("--padding", type=int, default=0, help="EDNS padding bytes for uncached UDP or inflight")
