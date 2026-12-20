@@ -24,6 +24,15 @@ const MAX_SYSTEM_ATTEMPTS: usize = 64;
 /// UDP/443 loss breaking DoH3 while DoH still works).
 const HEDGE_DELAY: Duration = Duration::from_millis(300);
 
+/// Let connect choose an ephemeral port and a source for this specific peer.
+fn udp_socket(peer: SocketAddr) -> std::io::Result<socket2::Socket> {
+    socket2::Socket::new(
+        socket2::Domain::for_address(peer),
+        socket2::Type::DGRAM,
+        Some(socket2::Protocol::UDP),
+    )
+}
+
 /// Ordered-failover view over the configured upstreams.
 pub struct Manager {
     entries: Vec<Arc<Entry>>,

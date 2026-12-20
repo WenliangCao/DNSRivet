@@ -38,7 +38,7 @@ use hickory_net::xfer::{
     FirstAnswer,
 };
 use std::future::Future;
-use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant, SystemTime};
@@ -101,14 +101,9 @@ impl Stamp {
 /// The kernel's source address for `peer`. `connect` on a UDP socket only
 /// consults the routing table; nothing is sent. None means no route now.
 pub(crate) fn route_source(peer: SocketAddr) -> Option<IpAddr> {
-    let unspecified = if peer.is_ipv4() {
-        IpAddr::V4(Ipv4Addr::UNSPECIFIED)
-    } else {
-        IpAddr::V6(Ipv6Addr::UNSPECIFIED)
-    };
-    let socket = std::net::UdpSocket::bind((unspecified, 0)).ok()?;
-    socket.connect(peer).ok()?;
-    socket.local_addr().ok().map(|local| local.ip())
+    let socket = super::udp_socket(peer).ok()?;
+    socket.connect(&peer.into()).ok()?;
+    Some(socket.local_addr().ok()?.as_socket()?.ip())
 }
 
 /// Where a connection was dialed to, and from which route-selected source.
@@ -730,6 +725,7 @@ mod tests {
     use rustls::pki_types::{
         CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer, ServerName, UnixTime,
     };
+    use std::net::Ipv4Addr;
     use std::pin::Pin;
     use std::sync::atomic::AtomicU64;
     use std::task::{Context, Poll};
@@ -1680,8 +1676,16 @@ mod tests {
 
     #[test]
     fn route_lookup_finds_the_local_source_without_sending() {
-        let peer = SocketAddr::from((Ipv4Addr::LOCALHOST, 9));
-        assert_eq!(route_source(peer), Some(IpAddr::V4(Ipv4Addr::LOCALHOST)));
+        for local in ["127.0.0.1:0", "[::1]:0"] {
+            let receiver = std::net::UdpSocket::bind(local).unwrap();
+            receiver.set_nonblocking(true).unwrap();
+            let peer = receiver.local_addr().unwrap();
+            assert_eq!(route_source(peer), Some(peer.ip()));
+            assert_eq!(
+                receiver.recv(&mut [0]).unwrap_err().kind(),
+                std::io::ErrorKind::WouldBlock
+            );
+        }
     }
 
     #[test]

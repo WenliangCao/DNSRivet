@@ -87,11 +87,7 @@ pub(super) async fn query_udp_with_retry(
 // Connecting an unbound UDP socket selects a new ephemeral port and
 // filters replies by peer. Never share the socket across transactions.
 fn connected_udp(addr: SocketAddr, interface: Option<NonZeroU32>) -> std::io::Result<UdpSocket> {
-    let socket = socket2::Socket::new(
-        socket2::Domain::for_address(addr),
-        socket2::Type::DGRAM,
-        Some(socket2::Protocol::UDP),
-    )?;
+    let socket = super::udp_socket(addr)?;
     socket.set_nonblocking(true)?;
     if let Some(index) = interface {
         bind_interface(&socket, addr, index).map_err(std::io::Error::other)?;
