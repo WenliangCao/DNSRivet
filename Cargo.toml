@@ -47,10 +47,13 @@ objc2-system-configuration = { version = "0.3.2", default-features = false, feat
 tokio = { version = "1", default-features = false, features = ["test-util"] }
 
 [profile.release]
-# "z" also enables aws-lc-sys size-optimized mode (OPENSSL_SMALL): about 0.6 MiB
-# smaller on arm64 and 1.2 MiB on x86_64, at a sub-millisecond cost per TLS handshake.
-opt-level = "z"
+# Keep dnsrivet's own hot paths at -O3 (NEON vectorization & inlining) while
+# keeping dependency crates — especially aws-lc-sys (OPENSSL_SMALL) — at "z".
+opt-level = 3
 lto = true
 codegen-units = 1
 panic = "abort"
 strip = "symbols"
+
+[profile.release.package."*"]
+opt-level = "z"
