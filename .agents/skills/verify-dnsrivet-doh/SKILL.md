@@ -22,14 +22,14 @@ models as well.
   unrelated record or EDNS flags. The first `Age` header must win and aging
   must saturate at zero. A removed `cap_negative_ttl` operation is a registered
   negative control and fails the property.
-* `negative_cache` and `doh_body_bounds` in `verification/invariants.py` check
-  (1) the arithmetic relationship between normalized SOA TTL, `SOA.MINIMUM`,
-  other-record TTL, HTTP `Age` and the ten-minute cap, and (2) that
-  `append_bounded` + `finalize_body` enforce `12 <= len <= 65535` regardless
-  of whether `Content-Length` is present. Z3 checks satisfiable premises and
-  emits counterexamples for both broken equations. The models do not prove the
-  Rust HTTP/2 or HTTP/3 framing crates, which real loopback tests in
-  `src/upstream/encrypted/doh_tests.rs` exercise.
+* `negative_cache` in `verification/invariants.py` checks the arithmetic
+  relationship between normalized SOA TTL, `SOA.MINIMUM`, other-record TTL,
+  HTTP `Age` and the ten-minute cap as a standalone model (not mechanically
+  bound to Rust). Body size bounds (`12..=65535` with and without
+  `Content-Length`) are tested directly on production code by
+  `body_collection_enforces_size_and_content_length_bounds`, and HTTP/2 and
+  HTTP/3 framing are exercised by loopback tests in
+  `src/upstream/encrypted/doh_tests.rs`.
 
 ## Maintenance
 

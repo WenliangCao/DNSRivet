@@ -50,10 +50,8 @@ From the repo root run the affected commands below.
   channel. A lost route check can block recovery.
 * In `src/upstream/encrypted/dot.rs`, `verify_dot_mux` exhaustively checks
   46,656 six-step `Mux` traces (allocate, complete, cancel, close) plus
-  `u16::MAX` wrap-around collision avoidance. Overwriting an active ID drops
-  an in-flight caller. `dot_mux_pigeonhole` in `verification/invariants.py`
-  proves that scanning `0..=u16::MAX` covers all 65,536 IDs bijectively with
-  a guaranteed free slot whenever `active < max_active <= 512`.
+  `u16::MAX` wrap-around collision avoidance directly on production code.
+  Overwriting an active ID drops an in-flight caller.
 
 These are whole-operation interleavings, consistent with the single-threaded
 runtime. They exclude weak memory, generation wrap, all orderings of kernel

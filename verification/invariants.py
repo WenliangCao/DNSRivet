@@ -1,5 +1,5 @@
 """Inductive and bounded arithmetic checks with Z3 4.15.4. See verification/README.md."""
-from z3 import And, BitVec, If, Implies, Ints, Not, Or, Solver, ULT, URem, sat, unsat
+from z3 import And, BitVec, If, Implies, Ints, Not, Or, Solver, ULT, sat, unsat
 
 
 def check(name, premises, conclusion, broken):
@@ -125,144 +125,6 @@ def backward_shift_deletion():
     )
 
 
-def arena_lru_conservation():
-    # ArenaLru capacity, freelist partition, and <=50% load factor invariant
-    # across put (update / evict / reuse-free / push-new) and remove_at.
-    cap, length, nodes, free, table = Ints("cap length nodes free table")
-    inv = [
-        cap >= 1,
-        0 <= length,
-        length <= cap,
-        free >= 0,
-        length + free == nodes,
-        nodes <= cap,
-        table >= 0,
-        Implies(length > 0, And(table >= 16, 2 * length <= table)),
-        Implies(length == 0, Or(table == 0, table >= 16)),
-    ]
-
-    # Transition: insert a new distinct key into ArenaLru::put.
-    evict = (length == cap)
-    next_table = If(evict, table,
-                    If(2 * (length + 1) > table,
-                       If(table * 2 > 16, table * 2, 16),
-                       table))
-    next_len = If(evict, length, length + 1)
-    next_free = If(evict, free, If(free > 0, free - 1, free))
-    next_nodes = If(evict, nodes, If(free > 0, nodes, nodes + 1))
-
-    post = And(
-        0 <= next_len,
-        next_len <= cap,
-        next_free >= 0,
-        next_len + next_free == next_nodes,
-        next_nodes <= cap,
-        next_table >= 16,
-        2 * next_len <= next_table,
-        next_len < next_table,  # guarantees at least one EMPTY bucket
-    )
-    # Mutant: grow only when length + 1 > table (violates the inductive <=50%
-    # load-factor invariant that guarantees an EMPTY slot after repeated puts).
-    broken_table = If(evict, table,
-                      If(length + 1 > table,
-                         If(table * 2 > 16, table * 2, 16),
-                         table))
-    broken_post = And(
-        0 <= next_len,
-        next_len <= cap,
-        broken_table >= 16,
-        2 * next_len <= broken_table,
-    )
-    check(
-        "ArenaLru put preserves capacity, freelist partition, and empty-slot termination",
-        inv,
-        post,
-        broken_post,
-    )
-
-
-def dot_mux_pigeonhole():
-    # dot::Mux::allocate (src/upstream/encrypted/dot.rs):
-    # Scanning `0..=u16::MAX` (65,536 steps) starting from `next_id` covers
-    # every u16 ID bijectively, so any free ID `target` is guaranteed to be
-    # visited within the loop. A classic `0..u16::MAX` (65,535-step) range bug
-    # skips `(next_id - 1) mod 65536`.
-    max_active, active, next_id, target, step_a, step_b = Ints(
-        "max_active active next_id target step_a step_b"
-    )
-    premises = [
-        1 <= max_active,
-        max_active <= 512,
-        0 <= active,
-        active < max_active,
-        0 <= next_id,
-        next_id < 65536,
-        0 <= target,
-        target < 65536,
-        0 <= step_a,
-        step_a < 65536,
-        0 <= step_b,
-        step_b < 65536,
-    ]
-    id_a = (next_id + step_a) % 65536
-    id_b = (next_id + step_b) % 65536
-    hit_step = (target - next_id) % 65536
-    conclusion = And(
-        Implies(step_a != step_b, id_a != id_b),
-        hit_step < 65536,
-        (next_id + hit_step) % 65536 == target,
-        65536 - active > 0,
-    )
-    # Mutant: `0..u16::MAX` (65,535 steps) misses `target = (next_id - 1) mod 65536`.
-    broken = And(
-        Implies(step_a != step_b, id_a != id_b),
-        hit_step < 65535,
-        (next_id + hit_step) % 65536 == target,
-        65536 - active > 0,
-    )
-    check(
-        "DoT Mux ID scan visits every u16 bijectively with guaranteed free ID",
-        premises,
-        conclusion,
-        broken,
-    )
-
-
-def doh_body_bounds():
-    # doh::check_response_headers, append_bounded, and finalize_body
-    # (src/upstream/encrypted/doh.rs).
-    cur, chunk, expected, has_cl = Ints("cur chunk expected has_cl")
-    premises = [
-        0 <= cur,
-        cur <= 65535,
-        0 <= chunk,
-        chunk <= 2**32,
-        0 <= expected,
-        expected <= 2**32,
-        Or(has_cl == 0, has_cl == 1),
-        Implies(has_cl == 1, expected <= 65535),  # checked in check_response_headers
-    ]
-    total = cur + chunk
-    accepted = And(
-        total <= 65535,
-        Implies(has_cl == 1, total == expected),
-        total >= 12,
-    )
-    # Mutant: omit append_bounded check when Content-Length is absent.
-    broken_accepted = And(
-        Implies(has_cl == 1, And(total <= 65535, total == expected)),
-        total >= 12,
-    )
-    safe = Implies(accepted, And(12 <= total, total <= 65535))
-    broken_safe = Implies(broken_accepted, And(12 <= total, total <= 65535))
-    check(
-        "DoH body collection enforces 12..=65535 regardless of Content-Length",
-        premises,
-        safe,
-        broken_safe,
-    )
-
-
 def wire_suffix_label_boundary():
     # wire::wire_matches_dotted & SuffixTable (src/wire.rs):
     # A 2-label rule "L1.L2" has wire length (1 + l1) + (1 + l2) = l1 + l2 + 2
@@ -345,8 +207,5 @@ if __name__ == "__main__":
     aging()
     negative_cache()
     backward_shift_deletion()
-    arena_lru_conservation()
-    dot_mux_pigeonhole()
-    doh_body_bounds()
     wire_suffix_label_boundary()
     tcp_permit_conservation()

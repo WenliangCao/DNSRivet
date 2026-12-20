@@ -18,8 +18,9 @@ from the repository root.
 
 Read verification/README.md for the subsystem matrix and assumptions. The
 runner executes production Rust functions, checks all registered property names, and
-compiles every listed production mutation in the negative run. Z3 proves the
-three arithmetic properties with explicit satisfiable negative controls.
+compiles every listed production mutation in the negative run. `verification/invariants.py`
+adds seven standalone arithmetic and bitvector model checks with satisfiable
+negative controls; they are not mechanically linked to Rust code.
 
 The checks are bounded. They do not prove arbitrary client counts, weak memory,
 all kernel schedules, TLS internals, operating system behavior, or the

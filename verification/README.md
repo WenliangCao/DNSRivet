@@ -30,11 +30,13 @@ output. No privileged networking or system DNS changes are required.
 | [DoT](../.agents/skills/verify-dnsrivet-upstream/SKILL.md) | upstream/encrypted/dot | 46,656 ID multiplexer traces + u16 wrap-around collision check |
 | [Restore](../.agents/skills/verify-dnsrivet-restore/SKILL.md) | osdns/macos | 500 inventory and fault combinations |
 
-The state enumerators execute 31 production Rust verification properties. Socket,
-Tokio and file tests cover selected schedules. The ten Z3 checks in
-`verification/invariants.py` use mathematical integers and 16-bit bitvectors,
-check satisfiability of the premises and produce a witness against each broken
-equation. They do not verify the Rust translation automatically.
+The primary correctness evidence comes from the 31 production Rust verification
+properties (with 31 negative-control mutations in `verification/check.py`) that
+run directly against production functions. Socket, Tokio and file tests cover
+selected schedules. The seven standalone Z3 checks in `verification/invariants.py`
+check mathematical integer and 16-bit bitvector equations with satisfiable
+premises and witnesses against broken equations; they are not mechanically bound
+to the Rust implementation and must be kept aligned by manual review.
 
 Follow [Lauren Tan's workflow](https://github.com/cursor/plugins/blob/main/pstack/skills/create-formal-verification-skill/SKILL.md)
 when changing these checks. Each guide records the last code revision it was

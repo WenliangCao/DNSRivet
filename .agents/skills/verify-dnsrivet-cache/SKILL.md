@@ -41,10 +41,9 @@ Run the Z3 command in [verification/README.md](../../../verification/README.md) 
   After every step it asserts forward MRU-to-LRU and reverse LRU-to-MRU list
   links, freelist partition conservation, and full key reachability. Disabling
   backward-shift deletion breaks wrap-around key lookup.
-  `backward_shift_deletion` (16-bit bitvectors across power-of-2 table masks
-  $2^4..2^{15}$) and `arena_lru_conservation` in `verification/invariants.py`
-  prove the cyclic shift predicate and the $\le 50\%$ load-factor empty-slot
-  termination invariant.
+  `backward_shift_deletion` in `verification/invariants.py` checks the cyclic
+  16-bit bitvector shift predicate across power-of-2 table masks $2^4..2^{15}$
+  as a standalone bitvector model (not mechanically bound to Rust).
 
 ## Maintenance
 
