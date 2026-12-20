@@ -1524,6 +1524,27 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "manual idle route probe benchmark"]
+    fn benchmark_route_source() {
+        for addr in ["127.0.0.1:53", "[::1]:53"] {
+            let peer: SocketAddr = addr.parse().unwrap();
+            let mut times = [0.; 9];
+            for time in &mut times {
+                let start = Instant::now();
+                for _ in 0..2000 {
+                    assert_eq!(route_source(std::hint::black_box(peer)), Some(peer.ip()));
+                }
+                *time = start.elapsed().as_nanos() as f64 / 2000.;
+            }
+            times.sort_by(f64::total_cmp);
+            println!(
+                "route source {addr} median={:.1} ns min={:.1} max={:.1}",
+                times[4], times[0], times[8]
+            );
+        }
+    }
+
+    #[test]
     fn verify_probe_ownership() {
         // Two attempts, either claiming generation 0/1 or dropping the guard.
         // A new claim after drop creates a new guard for that client.
