@@ -1,9 +1,9 @@
 use crate::ttl_now;
-use crate::wire::{self, QueryMeta};
+use crate::wire::{self, OwnedQueryMeta, QueryKey, QueryMeta};
 use lru::LruCache;
 use std::collections::HashMap;
 use std::num::NonZeroUsize;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 use tokio::sync::watch;
@@ -17,7 +17,7 @@ struct Entry {
 }
 
 struct Entries {
-    lru: LruCache<Box<[u8]>, Entry>,
+    lru: LruCache<Arc<[u8]>, Entry>,
     // Conservative after replacement, expiry or scoped eviction. False
     // means no entry depends on the route, so a scan would do nothing.
     may_depend_on_route: bool,
@@ -26,7 +26,7 @@ struct Entries {
 // A leader never publishes wire data to waiters. Dropping its guard closes
 // the channel and asks them to retry the normal cache, even on cancellation.
 // Only a contended name needs a channel. The listener permits bound the map.
-type Pending = Mutex<HashMap<Box<[u8]>, Option<watch::Sender<()>>>>;
+type Pending = Mutex<HashMap<Arc<[u8]>, Option<watch::Sender<()>>>>;
 
 pub(super) struct Fill<'a> {
     pending: &'a Pending,
@@ -65,16 +65,16 @@ impl Cache {
 
     pub(super) fn begin_fill<'a>(
         &'a self,
-        meta: &'a QueryMeta,
+        meta: &'a OwnedQueryMeta,
     ) -> Result<Fill<'a>, watch::Receiver<()>> {
-        let key = meta.key();
+        let key = meta.as_key().key();
         let mut pending = self.pending.lock().unwrap();
         if let Some(signal) = pending.get_mut(key) {
             return Err(signal
                 .get_or_insert_with(|| watch::Sender::new(()))
                 .subscribe());
         }
-        pending.insert(key.into(), None);
+        pending.insert(meta.shared_key(), None);
         Ok(Fill {
             pending: &self.pending,
             key,
@@ -118,24 +118,25 @@ impl Cache {
     }
 
     /// Copy a hit into caller-owned storage; a miss leaves it unchanged.
-    pub fn get_into(
+    pub fn get_into<'a>(
         &self,
-        meta: &QueryMeta,
+        meta: impl Into<QueryKey<'a>>,
         request_id: [u8; 2],
         tcp: bool,
         response: &mut Vec<u8>,
     ) -> bool {
-        self.get_into_at(meta, request_id, tcp, response, ttl_now)
+        self.get_into_at(meta.into(), request_id, tcp, response, ttl_now)
     }
 
-    fn get_into_at(
+    fn get_into_at<'a>(
         &self,
-        meta: &QueryMeta,
+        meta: impl Into<QueryKey<'a>>,
         request_id: [u8; 2],
         tcp: bool,
         response: &mut Vec<u8>,
         now: impl FnOnce() -> Duration,
     ) -> bool {
+        let meta = meta.into();
         let Some(entries) = &self.entries else {
             return false;
         };
@@ -182,16 +183,20 @@ impl Cache {
     #[cfg(test)]
     fn get(&self, meta: &QueryMeta, request_id: [u8; 2]) -> Option<Vec<u8>> {
         let mut response = Vec::new();
-        self.get_into(meta, request_id, true, &mut response)
+        self.get_into(meta.as_key(), request_id, true, &mut response)
             .then_some(response)
     }
 
     #[cfg(test)]
     pub fn insert(&self, meta: &QueryMeta, response: &[u8]) {
-        self.store(meta, response, false);
+        self.store_key(meta.as_key(), Arc::from(meta.key()), response, false);
     }
 
-    pub fn store(&self, meta: &QueryMeta, response: &[u8], split: bool) {
+    pub fn store(&self, meta: &OwnedQueryMeta, response: &[u8], split: bool) {
+        self.store_key(meta.as_key(), meta.shared_key(), response, split);
+    }
+
+    fn store_key(&self, meta: QueryKey<'_>, owned_key: Arc<[u8]>, response: &[u8], split: bool) {
         if response.len() > 4096
             || response.get(4..6) != Some(&[0, 1])
             || !response
@@ -235,7 +240,7 @@ impl Cache {
         let route_dependent = split || failure;
         entries.may_depend_on_route |= route_dependent;
         entries.lru.put(
-            meta.key().into(),
+            owned_key,
             Entry {
                 route_dependent,
                 response: stored,
@@ -328,8 +333,8 @@ mod tests {
         let mut other = query(1);
         other[13] = b'b';
         let keys = [
-            wire::parse_query_meta(&query(1)).unwrap(),
-            wire::parse_query_meta(&other).unwrap(),
+            wire::parse_query_meta(&query(1)).unwrap().into_owned(),
+            wire::parse_query_meta(&other).unwrap().into_owned(),
         ];
         let mut traces = 0;
         for mut order in 0..6usize.pow(6) {
@@ -531,7 +536,7 @@ mod tests {
             let mut answer = response(1, 60);
             answer[13] = name;
             (
-                wire::parse_query_meta(&q).unwrap(),
+                wire::parse_query_meta(&q).unwrap().into_owned(),
                 [answer, wire::servfail_response(&q)],
             )
         });
@@ -974,7 +979,7 @@ mod tests {
                 assert_eq!(wire::match_domain_suffix(&q, rules).is_some(), i < split);
                 let mut answer = response(1, 60);
                 answer.splice(12..14, name);
-                let meta = cache.query_meta(&q).unwrap();
+                let meta = cache.query_meta(&q).unwrap().into_owned();
                 cache.store(&meta, &answer, i < split);
                 if i < split {
                     rows.push((meta, answer));

@@ -11,7 +11,7 @@ const TYPE_OPT: u16 = 41;
 pub const MAX_NEGATIVE_TTL: u32 = 600;
 
 /// A canonical, length-delimited wire name, QTYPE, QCLASS and flags. Keep
-/// lookup storage on the stack. The LRU owns only the used bytes on insert.
+/// lookup storage on the stack. Convert to `OwnedQueryMeta` only on a miss.
 #[derive(Debug)]
 pub struct QueryMeta {
     bytes: [u8; 255 + 4 + 1],
@@ -19,26 +19,102 @@ pub struct QueryMeta {
     pub udp_size: usize,
 }
 
+/// Compact heap-backed cache key retained by in-flight misses so a pending
+/// task does not carry a 260-byte inline buffer across `.await` points.
+#[derive(Debug, Clone)]
+pub struct OwnedQueryMeta {
+    key: std::sync::Arc<[u8]>,
+    name_len: u8,
+    pub udp_size: u16,
+}
+
+/// Borrowed view over either a stack `QueryMeta` or an `OwnedQueryMeta`.
+#[derive(Clone, Copy, Debug)]
+pub struct QueryKey<'a> {
+    key: &'a [u8],
+    name_len: u8,
+    pub udp_size: usize,
+}
+
 impl QueryMeta {
+    pub fn as_key(&self) -> QueryKey<'_> {
+        QueryKey {
+            key: self.key(),
+            name_len: self.name_len,
+            udp_size: self.udp_size,
+        }
+    }
+
+    pub fn into_owned(self) -> OwnedQueryMeta {
+        OwnedQueryMeta {
+            key: std::sync::Arc::from(self.key()),
+            name_len: self.name_len,
+            udp_size: self.udp_size as u16,
+        }
+    }
+
     pub fn key(&self) -> &[u8] {
         &self.bytes[..self.name_len as usize + 5]
     }
 
+    #[cfg(test)]
     pub fn qname(&self) -> &[u8] {
         &self.bytes[..self.name_len as usize]
     }
 
+    #[cfg(test)]
     pub fn qtype(&self) -> u16 {
         let n = self.name_len as usize;
         u16::from_be_bytes([self.bytes[n], self.bytes[n + 1]])
     }
+}
 
-    pub fn edns(&self) -> bool {
-        self.bytes[self.name_len as usize + 4] & 0x40 != 0
+impl OwnedQueryMeta {
+    pub fn as_key(&self) -> QueryKey<'_> {
+        QueryKey {
+            key: &self.key,
+            name_len: self.name_len,
+            udp_size: usize::from(self.udp_size),
+        }
     }
 
-    pub fn do_bit(&self) -> bool {
-        self.bytes[self.name_len as usize + 4] & 0x80 != 0
+    pub fn shared_key(&self) -> std::sync::Arc<[u8]> {
+        std::sync::Arc::clone(&self.key)
+    }
+}
+
+impl<'a> From<&'a QueryMeta> for QueryKey<'a> {
+    fn from(meta: &'a QueryMeta) -> Self {
+        meta.as_key()
+    }
+}
+
+impl<'a> From<&'a OwnedQueryMeta> for QueryKey<'a> {
+    fn from(meta: &'a OwnedQueryMeta) -> Self {
+        meta.as_key()
+    }
+}
+
+impl<'a> QueryKey<'a> {
+    pub fn key(self) -> &'a [u8] {
+        self.key
+    }
+
+    pub fn qname(self) -> &'a [u8] {
+        &self.key[..self.name_len as usize]
+    }
+
+    pub fn qtype(self) -> u16 {
+        let n = self.name_len as usize;
+        u16::from_be_bytes([self.key[n], self.key[n + 1]])
+    }
+
+    pub fn edns(self) -> bool {
+        self.key[self.name_len as usize + 4] & 0x40 != 0
+    }
+
+    pub fn do_bit(self) -> bool {
+        self.key[self.name_len as usize + 4] & 0x80 != 0
     }
 }
 

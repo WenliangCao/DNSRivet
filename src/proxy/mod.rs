@@ -546,7 +546,7 @@ enum Destination {
 struct Miss {
     generation: u64,
     target: Destination,
-    meta: Option<wire::QueryMeta>,
+    meta: Option<wire::OwnedQueryMeta>,
 }
 
 fn scoped_route<'a>(
@@ -604,17 +604,18 @@ fn lookup(
     Some(Miss {
         generation: cache.generation(),
         target,
-        meta,
+        meta: meta.map(wire::QueryMeta::into_owned),
     })
 }
 
-fn cached_reply(
+fn cached_reply<'a>(
     cache: &Cache,
-    meta: &wire::QueryMeta,
+    meta: impl Into<wire::QueryKey<'a>>,
     query: &[u8],
     tcp: bool,
     response: &mut Vec<u8>,
 ) -> bool {
+    let meta = meta.into();
     if !cache.get_into(meta, [query[0], query[1]], tcp, response) {
         return false;
     }
@@ -663,24 +664,9 @@ impl Miss {
         client_tcp: bool,
     ) -> Vec<u8> {
         let _fill = match self.meta.as_ref().map(|meta| cache.begin_fill(meta)) {
-            Some(Err(mut wait)) => {
-                let _ = tokio::time::timeout(FILL_WAIT, wait.changed()).await;
-                // A route may have changed while this query was asleep. Only
-                // use an ordinary cache hit after rechecking the destination.
-                let current = match &self.target {
-                    Destination::Manual(_) => self.generation == cache.generation(),
-                    Destination::Default => manager
-                        .scoped
-                        .as_ref()
-                        .is_none_or(|routes| scoped_route(query, &routes.borrow()) == Ok(None)),
-                    Destination::Scoped(_) => false,
-                };
-                if !current {
-                    return wire::servfail_response(query);
-                }
-                let mut reply = Vec::new();
-                if let Some(meta) = &self.meta
-                    && cached_reply(cache, meta, query, client_tcp, &mut reply)
+            Some(Err(wait)) => {
+                if let Some(reply) =
+                    Box::pin(self.wait_for_fill(manager, cache, query, client_tcp, wait)).await
                 {
                     return reply;
                 }
@@ -689,13 +675,78 @@ impl Miss {
             other => other.and_then(Result::ok),
         };
         let answer = match &self.target {
+            Destination::Default if manager.scoped.is_none() => {
+                manager.forward_answer(query, client_tcp).await
+            }
+            _ => Box::pin(self.forward_non_default(manager, cache, query, client_tcp)).await,
+        };
+        let Some(mut answer) = answer else {
+            return wire::servfail_response(query);
+        };
+        if self.target != Destination::Default
+            && let Some(cap) = cache.split_negative_ttl
+        {
+            wire::cap_negative_ttl(&mut answer.bytes, cap);
+        }
+        if answer.cacheable
+            && let Some(meta) = &self.meta
+            && (answer.bytes[3] & 15 != 2 || self.generation == cache.generation())
+        {
+            cache.store(meta, &answer.bytes, self.target != Destination::Default);
+        }
+        if client_tcp {
+            answer.bytes
+        } else {
+            udp_response(query, self.meta.as_ref(), answer.bytes)
+        }
+    }
+
+    async fn wait_for_fill(
+        &self,
+        manager: &Manager,
+        cache: &Cache,
+        query: &Bytes,
+        client_tcp: bool,
+        mut wait: tokio::sync::watch::Receiver<()>,
+    ) -> Option<Vec<u8>> {
+        let _ = tokio::time::timeout(FILL_WAIT, wait.changed()).await;
+        // A route may have changed while this query was asleep. Only
+        // use an ordinary cache hit after rechecking the destination.
+        let current = match &self.target {
+            Destination::Manual(_) => self.generation == cache.generation(),
+            Destination::Default => manager
+                .scoped
+                .as_ref()
+                .is_none_or(|routes| scoped_route(query, &routes.borrow()) == Ok(None)),
+            Destination::Scoped(_) => false,
+        };
+        if !current {
+            return Some(wire::servfail_response(query));
+        }
+        let mut reply = Vec::new();
+        if let Some(meta) = &self.meta
+            && cached_reply(cache, meta, query, client_tcp, &mut reply)
+        {
+            return Some(reply);
+        }
+        None
+    }
+
+    async fn forward_non_default(
+        &self,
+        manager: &Manager,
+        cache: &Cache,
+        query: &Bytes,
+        client_tcp: bool,
+    ) -> Option<crate::upstream::Answer> {
+        match &self.target {
             Destination::Manual(target) => {
                 if self.generation != cache.generation() {
-                    return wire::servfail_response(query);
+                    return None;
                 }
                 let result = manager.forward_split(query, client_tcp, *target).await;
                 if self.generation != cache.generation() {
-                    return wire::servfail_response(query);
+                    return None;
                 }
                 result
             }
@@ -723,33 +774,19 @@ impl Miss {
                     request.await
                 }
             }
-        };
-        let Some(mut answer) = answer else {
-            return wire::servfail_response(query);
-        };
-        if self.target != Destination::Default
-            && let Some(cap) = cache.split_negative_ttl
-        {
-            wire::cap_negative_ttl(&mut answer.bytes, cap);
-        }
-        if answer.cacheable
-            && let Some(meta) = &self.meta
-            && (answer.bytes[3] & 15 != 2 || self.generation == cache.generation())
-        {
-            cache.store(meta, &answer.bytes, self.target != Destination::Default);
-        }
-        if client_tcp {
-            answer.bytes
-        } else {
-            udp_response(query, self.meta.as_ref(), answer.bytes)
         }
     }
 }
 
-fn udp_response(query: &[u8], meta: Option<&wire::QueryMeta>, mut response: Vec<u8>) -> Vec<u8> {
+fn udp_response(
+    query: &[u8],
+    meta: Option<&wire::OwnedQueryMeta>,
+    mut response: Vec<u8>,
+) -> Vec<u8> {
     // All clients may receive at least 512 bytes, even without EDNS.
     if response.len() > 512 {
-        let max_payload = meta.map_or_else(|| wire::udp_payload_size(query), |meta| meta.udp_size);
+        let max_payload =
+            meta.map_or_else(|| wire::udp_payload_size(query), |meta| usize::from(meta.udp_size));
         wire::truncate_to(&mut response, max_payload, query);
     }
     response
@@ -1554,7 +1591,7 @@ mod tests {
         // Poll the follower until it subscribes, then change the routing
         // table before it can see a cache hit. No wall-clock races.
         let query = named_a_query(1, &[b"Host", b"corp"]);
-        let meta = wire::parse_query_meta(&query).unwrap();
+        let owned_meta = wire::parse_query_meta(&query).unwrap().into_owned();
         for manual in [false, true] {
             for changed in [false, true] {
                 for cancel in [false, true] {
@@ -1569,7 +1606,7 @@ mod tests {
                         vec![]
                     };
                     let cache = Cache::new(true, 2);
-                    let leader = cache.begin_fill(&meta).unwrap();
+                    let leader = cache.begin_fill(&owned_meta).unwrap();
                     let mut wait =
                         std::pin::pin!(resolve_query(&manager, &cache, &rules, &query, false));
                     assert!(
@@ -1597,7 +1634,7 @@ mod tests {
                     answer[7] = 1;
                     answer
                         .extend_from_slice(&[192, 12, 0, 1, 0, 1, 0, 0, 0, 60, 0, 4, 192, 0, 2, 1]);
-                    cache.insert(&meta, &answer);
+                    cache.insert(&wire::parse_query_meta(&query).unwrap(), &answer);
                     let start = tokio::time::Instant::now();
                     if cancel {
                         drop(leader);

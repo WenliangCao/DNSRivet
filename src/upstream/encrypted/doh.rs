@@ -17,22 +17,28 @@ const MAX_DNS_MESSAGE: usize = u16::MAX as usize;
 
 #[derive(Clone)]
 pub(super) struct H2Client {
+    inner: Arc<H2Inner>,
+}
+
+struct H2Inner {
     uri: Uri,
     sender: h2::client::SendRequest<Bytes>,
 }
 
 #[derive(Clone)]
 pub(super) struct H3Client {
-    uri: Uri,
-    sender: h3::client::SendRequest<h3_quinn::OpenStreams, Bytes>,
-    _conn: Arc<H3ConnGuard>,
+    inner: Arc<H3Inner>,
 }
 
-struct H3ConnGuard(quinn::Connection);
+struct H3Inner {
+    uri: Uri,
+    sender: h3::client::SendRequest<h3_quinn::OpenStreams, Bytes>,
+    conn: quinn::Connection,
+}
 
-impl Drop for H3ConnGuard {
+impl Drop for H3Inner {
     fn drop(&mut self) {
-        self.0.close(0u32.into(), b"");
+        self.conn.close(0u32.into(), b"");
     }
 }
 
@@ -79,7 +85,12 @@ pub(super) async fn connect_h2(
         let _guard = guard;
         let _ = driver.await;
     });
-    Ok((H2Client { uri, sender }, alive))
+    Ok((
+        H2Client {
+            inner: Arc::new(H2Inner { uri, sender }),
+        },
+        alive,
+    ))
 }
 
 pub(super) async fn connect_h3(
@@ -124,9 +135,11 @@ pub(super) async fn connect_h3(
     });
     Ok((
         H3Client {
-            uri,
-            sender,
-            _conn: Arc::new(H3ConnGuard(quic)),
+            inner: Arc::new(H3Inner {
+                uri,
+                sender,
+                conn: quic,
+            }),
         },
         alive,
     ))
@@ -160,13 +173,14 @@ fn post_request(uri: &Uri, version: Version, body_len: usize) -> Result<Request<
 impl H2Client {
     pub(super) async fn send(&self, query: &Bytes) -> Result<Vec<u8>, SendFailure> {
         let mut sender = self
+            .inner
             .sender
             .clone()
             .ready()
             .await
             .map_err(classify_h2_error)?;
         let body = zero_id_body(query);
-        let request = post_request(&self.uri, Version::HTTP_2, body.len())?;
+        let request = post_request(&self.inner.uri, Version::HTTP_2, body.len())?;
         let (reply, mut stream) = sender
             .send_request(request, false)
             .map_err(classify_h2_error)?;
@@ -193,8 +207,8 @@ impl H2Client {
 impl H3Client {
     pub(super) async fn send(&self, query: &Bytes) -> Result<Vec<u8>, SendFailure> {
         let body = zero_id_body(query);
-        let request = post_request(&self.uri, Version::HTTP_3, body.len())?;
-        let mut sender = self.sender.clone();
+        let request = post_request(&self.inner.uri, Version::HTTP_3, body.len())?;
+        let mut sender = self.inner.sender.clone();
         let mut stream = sender
             .send_request(request)
             .await

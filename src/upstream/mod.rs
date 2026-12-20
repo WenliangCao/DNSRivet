@@ -208,7 +208,7 @@ impl Manager {
                 ConfiguredOutcome::BudgetExhausted
             }
         } else {
-            self.forward_hedged(share_query(query), client_tcp).await
+            Box::pin(self.forward_hedged(share_query(query), client_tcp)).await
         };
         match outcome {
             ConfiguredOutcome::Answered(bytes) => Some(Answer {
@@ -221,8 +221,7 @@ impl Manager {
             }),
             // Overload on configured upstreams must fail closed, never via plaintext DNS.
             ConfiguredOutcome::BudgetExhausted => None,
-            ConfiguredOutcome::AllFailed => self
-                .query_system_servers(query, client_tcp, true)
+            ConfiguredOutcome::AllFailed => Box::pin(self.query_system_servers(query, client_tcp, true))
                 .await
                 .map(|bytes| Answer {
                     bytes,
@@ -541,16 +540,7 @@ impl Entry {
     ) -> Result<Vec<u8>, String> {
         let deadline =
             (self.timeout_ms > 0).then(|| Instant::now() + Duration::from_millis(self.timeout_ms));
-        let attempt = self.attempt(query, client_tcp, deadline, pioneer);
-        if matches!(self.backend, Backend::Legacy { .. })
-            && let Some(at) = deadline
-        {
-            tokio::time::timeout_at(at.into(), attempt)
-                .await
-                .unwrap_or_else(|_| Err(format!("timeout after {}ms", self.timeout_ms)))
-        } else {
-            attempt.await
-        }
+        self.attempt(query, client_tcp, deadline, pioneer).await
     }
 
     async fn attempt(
@@ -570,32 +560,33 @@ impl Entry {
                 deny,
             } => {
                 if let Some(ip) = ip {
-                    return legacy::query(SocketAddr::new(*ip, *port), query, client_tcp).await;
+                    return legacy::query_with_deadline(
+                        SocketAddr::new(*ip, *port),
+                        query,
+                        client_tcp,
+                        deadline,
+                    )
+                    .await
+                    .map_err(|err| {
+                        if err == "timeout" {
+                            format!("timeout after {}ms", self.timeout_ms)
+                        } else {
+                            err
+                        }
+                    });
                 }
-                let ips = bootstrap.resolve(host, *stack).await?;
-                let count = ips.len();
-                let mut last_err = None;
-                for (index, &ip) in ips.iter().enumerate() {
-                    let addr = SocketAddr::new(ip, *port);
-                    if is_self_address(addr, deny) {
-                        last_err = Some(format!("{addr} points back at our own listener"));
-                        continue;
-                    }
-                    let attempt = legacy::query(addr, query, client_tcp);
-                    let result = if deadline.is_some() || count > 1 {
-                        let candidate_deadline = encrypted::dial_deadline(deadline, count - index);
-                        tokio::time::timeout_at(candidate_deadline.into(), attempt)
-                            .await
-                            .unwrap_or_else(|_| Err(format!("timeout querying {addr}")))
-                    } else {
-                        attempt.await
-                    };
-                    match result {
-                        Ok(response) => return Ok(response),
-                        Err(err) => last_err = Some(err),
-                    }
-                }
-                Err(last_err.unwrap_or_else(|| "no addresses".into()))
+                Box::pin(legacy_bootstrap_attempt(
+                    host,
+                    *port,
+                    *stack,
+                    bootstrap,
+                    deny,
+                    query,
+                    client_tcp,
+                    deadline,
+                    self.timeout_ms,
+                ))
+                .await
             }
             Backend::Encrypted(channel) => {
                 let response = channel.query(query, deadline, pioneer).await?;
@@ -604,6 +595,47 @@ impl Entry {
                 Ok(response)
             }
         }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn legacy_bootstrap_attempt(
+    host: &str,
+    port: u16,
+    stack: IpStack,
+    bootstrap: &Arc<Bootstrap>,
+    deny: &[SocketAddr],
+    query: &[u8],
+    client_tcp: bool,
+    deadline: Option<Instant>,
+    timeout_ms: u64,
+) -> Result<Vec<u8>, String> {
+    let run = async {
+        let ips = bootstrap.resolve(host, stack).await?;
+        let count = ips.len();
+        let mut last_err = None;
+        for (index, &ip) in ips.iter().enumerate() {
+            let addr = SocketAddr::new(ip, port);
+            if is_self_address(addr, deny) {
+                last_err = Some(format!("{addr} points back at our own listener"));
+                continue;
+            }
+            let candidate_deadline = (deadline.is_some() || count > 1)
+                .then(|| encrypted::dial_deadline(deadline, count - index));
+            match legacy::query_with_deadline(addr, query, client_tcp, candidate_deadline).await {
+                Ok(response) => return Ok(response),
+                Err(err) if err == "timeout" => last_err = Some(format!("timeout querying {addr}")),
+                Err(err) => last_err = Some(err),
+            }
+        }
+        Err(last_err.unwrap_or_else(|| "no addresses".into()))
+    };
+    if let Some(at) = deadline {
+        tokio::time::timeout_at(at.into(), run)
+            .await
+            .unwrap_or_else(|_| Err(format!("timeout after {timeout_ms}ms")))
+    } else {
+        run.await
     }
 }
 

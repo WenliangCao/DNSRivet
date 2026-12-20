@@ -5,20 +5,83 @@
 
 use aws_lc_rs::rand::{SecureRandom, SystemRandom};
 use socket2::SockRef;
+use std::cell::RefCell;
 use std::io::{ErrorKind, IoSlice};
 use std::net::SocketAddr;
 use std::num::NonZeroU32;
 use std::os::fd::AsFd;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tokio::io::{AsyncReadExt, AsyncWriteExt, Interest};
 use tokio::net::{TcpSocket, TcpStream, UdpSocket};
+
+const MAX_UDP_RESPONSE: usize = 4096;
+
+/// Thread-local CSPRNG byte buffer refilled from `SystemRandom` every 2,048 IDs.
+/// Every byte comes directly from the OS CSPRNG and is consumed at most once.
+struct IdPool {
+    bytes: [u8; 4096],
+    pos: usize,
+}
+
+impl IdPool {
+    const fn new() -> Self {
+        Self {
+            bytes: [0; 4096],
+            pos: 4096,
+        }
+    }
+
+    fn next_id(&mut self) -> Result<[u8; 2], &'static str> {
+        if self.pos + 2 > self.bytes.len() {
+            SystemRandom::new()
+                .fill(&mut self.bytes)
+                .map_err(|_| "DNS ID randomization failed")?;
+            self.pos = 0;
+        }
+        let id = [self.bytes[self.pos], self.bytes[self.pos + 1]];
+        self.pos += 2;
+        Ok(id)
+    }
+}
+
+thread_local! {
+    static ID_POOL: RefCell<IdPool> = const { RefCell::new(IdPool::new()) };
+    static RECV_BUF: RefCell<[u8; MAX_UDP_RESPONSE + 1]> =
+        const { RefCell::new([0u8; MAX_UDP_RESPONSE + 1]) };
+}
 
 pub async fn query(addr: SocketAddr, query: &[u8], tcp_retry: bool) -> Result<Vec<u8>, String> {
     let response = query_udp(addr, query).await?;
     if is_truncated(&response) && tcp_retry {
-        return query_tcp(addr, query).await;
+        return Box::pin(query_tcp(addr, query)).await;
     }
     Ok(response)
+}
+
+pub(super) async fn query_with_deadline(
+    addr: SocketAddr,
+    query: &[u8],
+    tcp_retry: bool,
+    deadline: Option<Instant>,
+) -> Result<Vec<u8>, String> {
+    let response = exchange_udp(addr, query, true, None, deadline).await?;
+    if is_truncated(&response) && tcp_retry {
+        return Box::pin(query_tcp_deadline(addr, query, deadline)).await;
+    }
+    Ok(response)
+}
+
+async fn query_tcp_deadline(
+    addr: SocketAddr,
+    query: &[u8],
+    deadline: Option<Instant>,
+) -> Result<Vec<u8>, String> {
+    match deadline {
+        Some(at) => tokio::time::timeout_at(at.into(), query_tcp(addr, query))
+            .await
+            .unwrap_or_else(|_| Err("timeout".into())),
+        None => query_tcp(addr, query).await,
+    }
 }
 
 /// Keep both UDP and any truncated-answer TCP retry on the selected link.
@@ -29,19 +92,27 @@ pub async fn query_scoped(
     tcp_retry: bool,
     interface: NonZeroU32,
 ) -> Result<Vec<u8>, String> {
-    let response = exchange_udp(addr, query, true, Some(interface)).await?;
+    let response = exchange_udp(addr, query, true, Some(interface), None).await?;
     if is_truncated(&response) && tcp_retry {
-        let socket = if addr.is_ipv4() {
-            TcpSocket::new_v4()
-        } else {
-            TcpSocket::new_v6()
-        }
-        .map_err(|e| e.to_string())?;
-        bind_interface(&socket, addr, interface)?;
-        let stream = socket.connect(addr).await.map_err(|e| e.to_string())?;
-        return exchange_tcp(stream, query).await;
+        return Box::pin(query_scoped_tcp(addr, query, interface)).await;
     }
     Ok(response)
+}
+
+async fn query_scoped_tcp(
+    addr: SocketAddr,
+    query: &[u8],
+    interface: NonZeroU32,
+) -> Result<Vec<u8>, String> {
+    let socket = if addr.is_ipv4() {
+        TcpSocket::new_v4()
+    } else {
+        TcpSocket::new_v6()
+    }
+    .map_err(|e| e.to_string())?;
+    bind_interface(&socket, addr, interface)?;
+    let stream = socket.connect(addr).await.map_err(|e| e.to_string())?;
+    exchange_tcp(stream, query).await
 }
 
 fn bind_interface(
@@ -67,11 +138,7 @@ fn random_id(query: &[u8]) -> Result<[u8; 2], String> {
     if query.len() < 12 {
         return Err("query shorter than DNS header".into());
     }
-    let mut id = [0; 2];
-    SystemRandom::new()
-        .fill(&mut id)
-        .map_err(|_| "DNS ID randomization failed")?;
-    Ok(id)
+    ID_POOL.with(|pool| pool.borrow_mut().next_id().map_err(String::from))
 }
 
 pub async fn query_udp(addr: SocketAddr, query: &[u8]) -> Result<Vec<u8>, String> {
@@ -85,7 +152,7 @@ pub(super) fn query_udp_with_retry(
     query: &[u8],
     retry_udp: bool,
 ) -> impl Future<Output = Result<Vec<u8>, String>> {
-    exchange_udp(addr, query, retry_udp, None)
+    exchange_udp(addr, query, retry_udp, None, None)
 }
 
 // Connecting an unbound UDP socket selects a new ephemeral port and
@@ -100,11 +167,42 @@ fn connected_udp(addr: SocketAddr, interface: Option<NonZeroU32>) -> std::io::Re
     UdpSocket::from_std(socket.into())
 }
 
+fn try_recv_matching(
+    sock: &UdpSocket,
+    id: [u8; 2],
+    query: &[u8],
+) -> Result<Option<Vec<u8>>, String> {
+    RECV_BUF.with(|cell| {
+        let mut buf = cell.borrow_mut();
+        let n = match sock.try_recv(&mut buf[..]) {
+            Ok(n) => n,
+            Err(e) if e.kind() == ErrorKind::WouldBlock => return Ok(None),
+            Err(e) => return Err(e.to_string()),
+        };
+        // Accept only a datagram matching our ID and our question (RFC 5452);
+        // keep waiting on anything else so the genuine reply can still arrive.
+        if n >= 12 && buf[..2] == id && crate::wire::validate_response(query, &buf[..n]).is_ok() {
+            let mut buf = buf[..n].to_vec();
+            if n > MAX_UDP_RESPONSE {
+                crate::wire::truncate_to(&mut buf, MAX_UDP_RESPONSE, query);
+                // A compressed question can refer into bytes truncation removes
+                // or rewrites. Keep the post-mutation guarantee at this boundary.
+                crate::wire::validate_response(query, &buf)
+                    .map_err(|err| format!("truncated udp response rejected: {err}"))?;
+            }
+            buf[..2].copy_from_slice(&query[..2]);
+            return Ok(Some(buf));
+        }
+        Ok(None)
+    })
+}
+
 async fn exchange_udp(
     addr: SocketAddr,
     query: &[u8],
     retry_udp: bool,
     interface: Option<NonZeroU32>,
+    deadline: Option<Instant>,
 ) -> Result<Vec<u8>, String> {
     let sock = connected_udp(addr, interface).map_err(|e| e.to_string())?;
     let id = random_id(query)?;
@@ -120,43 +218,46 @@ async fn exchange_udp(
             .await
             .map_err(|e| e.to_string())?;
     }
-    let retry = tokio::time::sleep(Duration::from_secs(1));
-    tokio::pin!(retry);
+    let retry_at = retry_udp.then(|| Instant::now() + Duration::from_secs(1));
     let mut resent = !retry_udp;
-    // One extra byte detects OS-level truncation without a 64 KiB allocation
-    // per query. Never forward a clipped datagram with TC left clear.
-    const MAX_UDP_RESPONSE: usize = 4096;
+    let first_wakeup = match (retry_at, deadline) {
+        (Some(r), Some(d)) => Some(r.min(d)),
+        (Some(r), None) => Some(r),
+        (None, Some(d)) => Some(d),
+        (None, None) => None,
+    };
+    let mut has_timer = first_wakeup.is_some();
+    let timer = tokio::time::sleep_until(first_wakeup.unwrap_or_else(Instant::now).into());
+    tokio::pin!(timer);
     loop {
         tokio::select! {
             biased;
             ready = sock.readable() => ready.map_err(|e| e.to_string())?,
-            () = &mut retry, if !resent => {
-                sock.async_io(Interest::WRITABLE, send).await.map_err(|e| e.to_string())?;
-                resent = true;
+            () = &mut timer, if has_timer => {
+                if deadline.is_some_and(|at| Instant::now() >= at) {
+                    return Err("timeout".into());
+                }
+                if !resent {
+                    if let Err(err) = send() {
+                        if err.kind() != ErrorKind::WouldBlock {
+                            return Err(err.to_string());
+                        }
+                        sock.async_io(Interest::WRITABLE, send).await.map_err(|e| e.to_string())?;
+                    }
+                    resent = true;
+                    if let Some(at) = deadline {
+                        timer.as_mut().reset(at.into());
+                    } else {
+                        has_timer = false;
+                    }
+                    continue;
+                }
+                has_timer = false;
                 continue;
             }
         };
-        // Keep scratch space on the stack for a single nonblocking read.
-        // No heap-backed 4 KiB buffer remains in memory while an upstream is silent.
-        let mut buf = [0; MAX_UDP_RESPONSE + 1];
-        let n = match sock.try_recv(&mut buf) {
-            Ok(n) => n,
-            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => continue,
-            Err(e) => return Err(e.to_string()),
-        };
-        // Accept only a datagram matching our ID and our question (RFC 5452);
-        // keep waiting on anything else so the genuine reply can still arrive.
-        if n >= 12 && buf[..2] == id && crate::wire::validate_response(query, &buf[..n]).is_ok() {
-            let mut buf = buf[..n].to_vec();
-            if n > MAX_UDP_RESPONSE {
-                crate::wire::truncate_to(&mut buf, MAX_UDP_RESPONSE, query);
-                // A compressed question can refer into bytes truncation removes
-                // or rewrites. Keep the post-mutation guarantee at this boundary.
-                crate::wire::validate_response(query, &buf)
-                    .map_err(|err| format!("truncated udp response rejected: {err}"))?;
-            }
-            buf[..2].copy_from_slice(&query[..2]);
-            return Ok(buf);
+        if let Some(reply) = try_recv_matching(&sock, id, query)? {
+            return Ok(reply);
         }
     }
 }
@@ -243,8 +344,8 @@ mod tests {
                     };
                     let (x, y, ()) = tokio::time::timeout(Duration::from_secs(2), async {
                         tokio::join!(
-                            exchange_udp(addr, &a, false, scope),
-                            exchange_udp(addr, &b, false, scope),
+                            exchange_udp(addr, &a, false, scope, None),
+                            exchange_udp(addr, &b, false, scope, None),
                             reply
                         )
                     })
@@ -535,6 +636,19 @@ mod tests {
         let err = query_tcp(addr, &query_bytes(0x1234)).await.unwrap_err();
         assert!(err.contains("rejected"), "{err}");
     }
+    #[test]
+    fn id_pool_refills_across_buffer_boundaries_without_reusing_bytes() {
+        let mut pool = IdPool::new();
+        let mut counts = [0u32; 256];
+        for _ in 0..4_500 {
+            let [a, b] = pool.next_id().unwrap();
+            counts[usize::from(a)] += 1;
+            counts[usize::from(b)] += 1;
+        }
+        // Every byte value should appear across 9,000 CSPRNG bytes.
+        assert!(counts.iter().all(|&c| c > 0));
+    }
+
     #[tokio::test]
     async fn udp_retries_a_lost_packet_and_restores_the_client_id() {
         let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();

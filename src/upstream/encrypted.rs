@@ -175,9 +175,9 @@ enum Connection {
 impl Connection {
     async fn send(&self, query: &Bytes) -> Result<Vec<u8>, SendFailure> {
         match self {
-            Connection::Doh(client) => client.send(query).await,
-            // H3 and DoQ carry large QUIC stream futures; keep them out of
-            // every non-QUIC forwarding task's state machine.
+            // Keep HTTP/2, HTTP/3, and QUIC stream futures out of every
+            // forwarding task's inline state machine.
+            Connection::Doh(client) => Box::pin(client.send(query)).await,
             Connection::Doh3(client) => Box::pin(client.send(query)).await,
             Connection::Dot(client) => client.send(query).await,
             Connection::Doq(client) => Box::pin(client.send(query)).await,
