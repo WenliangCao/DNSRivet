@@ -211,7 +211,7 @@ async fn response<E: Into<NetError>>(
             return Err(NetError::Message("invalid aged DNS response"));
         }
     }
-    Ok(DnsResponse::from_buffer(bytes.to_vec())?)
+    Ok(DnsResponse::from_buffer(bytes.into())?)
 }
 
 /// RFC 9111 §§1.2.2, 5.1. Use the first value, ignore invalid syntax and
@@ -230,6 +230,147 @@ fn age_seconds(headers: &HeaderMap) -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    struct OneFrame(Option<Bytes>);
+
+    impl Stream for OneFrame {
+        type Item = Result<Bytes, NetError>;
+
+        fn poll_next(mut self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+            Poll::Ready(self.0.take().map(Ok))
+        }
+    }
+
+    #[tokio::test]
+    #[ignore = "manual local DoH body and DNS decoding benchmark"]
+    async fn benchmark_doh_body() {
+        use std::hint::black_box;
+        use std::time::Instant;
+
+        for size in [0u16, 4096, 48000] {
+            let mut dns = crate::probe::QUERY.to_vec();
+            dns[2] |= 0x80;
+            if size > 0 {
+                dns[11] = 1;
+                dns.extend_from_slice(&wire::minimal_opt(0)[..9]);
+                dns.extend_from_slice(&(size + 4).to_be_bytes());
+                dns.extend_from_slice(&12u16.to_be_bytes());
+                dns.extend_from_slice(&size.to_be_bytes());
+                dns.resize(dns.len() + usize::from(size), 0);
+            }
+            let frame = Bytes::from(dns);
+            let iterations = if size > 4096 { 400 } else { 10000 };
+            let mut times = [0.; 7];
+            for time in &mut times {
+                let start = Instant::now();
+                for _ in 0..iterations {
+                    let (parts, _) = http::Response::new(()).into_parts();
+                    let stream = OneFrame(Some(black_box(frame.clone())));
+                    let answer = response(parts, stream).await.unwrap();
+                    black_box(answer.into_buffer());
+                }
+                *time = start.elapsed().as_nanos() as f64 / f64::from(iterations);
+            }
+            times.sort_by(f64::total_cmp);
+            println!(
+                "DoH body bytes={} median={:.1} ns min={:.1} max={:.1}",
+                frame.len(),
+                times[3],
+                times[0],
+                times[6]
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn verify_http_age() {
+        // Independent wire oracle. Every packet ends with an additional A
+        // and an OPT whose flag word looks like a nonzero TTL.
+        const VALUES: [u32; 8] = [0, 1, 599, 600, 601, 900, 0x7fff_ffff, 0x8000_0001];
+        let mut checked = 0;
+        for kind in [0, 1, 3] {
+            // A, NODATA, NXDOMAIN with a CNAME
+            for ttl in VALUES {
+                let minima: &[u32] = if kind == 0 { &[0] } else { &[0, 1, 600, 900] };
+                for &minimum in minima {
+                    let mut dns = crate::probe::QUERY.to_vec();
+                    dns[2] |= 0x80;
+                    dns[3] = if kind == 3 { 0x83 } else { 0x80 };
+                    dns[7] = u8::from(kind != 1);
+                    dns[9] = u8::from(kind != 0);
+                    dns[11] = 2;
+                    let alias = dns.len() + 6;
+                    if kind == 3 {
+                        dns.extend_from_slice(&[
+                            0xc0, 12, 0, 5, 0, 1, 0, 0, 2, 189, 0, 4, 1, b'x', 0xc0, 12,
+                        ]);
+                    }
+                    let primary = dns.len() + 6;
+                    dns.extend_from_slice(&[0xc0, 12, 0, if kind == 0 { 1 } else { 6 }, 0, 1]);
+                    dns.extend_from_slice(&ttl.to_be_bytes());
+                    if kind == 0 {
+                        dns.extend_from_slice(&[0, 4, 192, 0, 2, 1]);
+                    } else {
+                        dns.extend_from_slice(&[0, 24, 0xc0, 12, 0xc0, 12]);
+                        dns.extend_from_slice(&[0; 16]);
+                        dns.extend_from_slice(&minimum.to_be_bytes());
+                    }
+                    let extra = dns.len() + 6;
+                    dns.extend_from_slice(&[
+                        0xc0, 12, 0, 1, 0, 1, 0, 0, 4, 176, 0, 4, 192, 0, 2, 2,
+                    ]);
+                    dns.extend_from_slice(&wire::minimal_opt(0x8000));
+                    for age in [
+                        0u64,
+                        1,
+                        599,
+                        600,
+                        601,
+                        701,
+                        900,
+                        0x7fff_ffff,
+                        1 << 32,
+                        u64::MAX,
+                    ] {
+                        let (parts, _) = http::Response::builder()
+                            .header(header::AGE, format!("{age}, 123"))
+                            .header(header::AGE, "888")
+                            .header(header::CONTENT_LENGTH, dns.len())
+                            .body(())
+                            .unwrap()
+                            .into_parts();
+                        let stream = OneFrame(Some(Bytes::copy_from_slice(&dns)));
+                        let actual = response(parts, stream).await.unwrap().into_buffer();
+                        let mut expected = dns.clone();
+                        let normal = if ttl < 1 << 31 { ttl } else { 0 };
+                        let lifetime = if kind == 0 {
+                            normal
+                        } else {
+                            normal.min(minimum)
+                        };
+                        let left = |v: u32| u64::from(v).saturating_sub(age) as u32;
+                        if age > 0 {
+                            let mut set = |at, v| {
+                                expected[at..at + 4].copy_from_slice(&left(v).to_be_bytes())
+                            };
+                            if kind == 3 {
+                                set(alias, 701);
+                            }
+                            set(primary, lifetime);
+                            set(extra, 1200);
+                        }
+                        assert_eq!(actual, expected, "{kind} ttl={ttl} min={minimum} age={age}");
+                        let limit = if kind == 0 { 86400 } else { 600 };
+                        let other = if kind == 3 { 701 } else { 1200 };
+                        let packet = left(lifetime.min(other)).min(limit);
+                        assert_eq!(wire::cache_ttl(&actual, 1), (packet > 0).then_some(packet));
+                        checked += 1;
+                    }
+                }
+            }
+        }
+        assert_eq!(checked, 720);
+    }
 
     #[test]
     fn age_uses_the_first_value_and_never_wraps() {

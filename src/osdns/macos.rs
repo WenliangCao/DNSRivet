@@ -1987,6 +1987,127 @@ resolver #1
     }
 
     #[test]
+    fn verify_restore_inventories() {
+        use Inventory::*;
+        #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+        enum Inventory {
+            Original,
+            Renamed,
+            Replacement,
+            Deleted,
+            Hidden,
+        }
+        impl Inventory {
+            fn visible(self) -> bool {
+                matches!(self, Original | Renamed)
+            }
+
+            fn network(self) -> Network {
+                let mut services = vec![identified("USB LAN", "lan-id")];
+                match self {
+                    Original => services.push(identified("Wi-Fi", "wifi-id")),
+                    Renamed => services.push(identified("Radio", "wifi-id")),
+                    Replacement => services.push(identified("Wi-Fi", "new-id")),
+                    Deleted | Hidden => {}
+                }
+                let mut service_ids: std::collections::HashSet<_> =
+                    services.iter().map(|s| s.id.clone().unwrap()).collect();
+                if self == Hidden {
+                    service_ids.insert("wifi-id".to_owned());
+                }
+                Network {
+                    location: "home-id".into(),
+                    services,
+                    service_ids,
+                    enabled: vec![],
+                }
+            }
+        }
+        let inventories = [Original, Renamed, Replacement, Deleted, Hidden];
+        let mut successes = 0;
+        let mut retained = 0;
+        // Three independent inventories: before writing, DNS readback and
+        // final re-list. The LAN service is always present, never vacuous.
+        for before in inventories {
+            for during in inventories {
+                for after in inventories {
+                    for fault in ["none", "write", "residual DNS", "moved"] {
+                        let fixture = RestoreFixture::new(&identified_backup(), &[]);
+                        let original = std::fs::read(&fixture.path).unwrap();
+                        let mut snapshots = [before, during, after].into_iter();
+                        let mut checks = 0;
+                        let mut writes = Vec::new();
+                        let result = restore_at(
+                            &fixture.path,
+                            None,
+                            |backup| restore_services(backup, snapshots.next().unwrap().network()),
+                            |name| {
+                                Ok(if name == "USB LAN" {
+                                    if fault == "residual DNS" {
+                                        vec!["127.0.0.1".into()]
+                                    } else {
+                                        vec![]
+                                    }
+                                } else {
+                                    vec!["192.0.2.53".into()]
+                                })
+                            },
+                            |_, target, servers| {
+                                writes.push(target.clone());
+                                assert_ne!(target.id.as_deref(), Some("new-id"));
+                                assert_eq!(servers.is_empty(), target.name == "USB LAN");
+                                if fault == "write" {
+                                    Err("write failed".into())
+                                } else {
+                                    Ok(())
+                                }
+                            },
+                            |backup| {
+                                checks += 1;
+                                verify_location(
+                                    backup,
+                                    if fault == "moved" && checks == 2 {
+                                        "other-id"
+                                    } else {
+                                        "home-id"
+                                    },
+                                )
+                            },
+                        );
+                        let expected = fault == "none"
+                            && before != Hidden
+                            && during != Hidden
+                            && during == after
+                            && (!before.visible() || during.visible());
+                        assert_eq!(
+                            result.is_ok(),
+                            expected,
+                            "{before:?} {during:?} {after:?} {fault} {result:?}"
+                        );
+                        assert_eq!(
+                            writes.len(),
+                            if before == Hidden {
+                                0
+                            } else {
+                                1 + usize::from(before.visible())
+                            }
+                        );
+                        if expected {
+                            assert_eq!(checks, 2);
+                            assert!(!fixture.path.exists());
+                            successes += 1;
+                        } else {
+                            assert_eq!(std::fs::read(&fixture.path).unwrap(), original);
+                            retained += 1;
+                        }
+                    }
+                }
+            }
+        }
+        assert_eq!((successes, retained), (12, 488));
+    }
+
+    #[test]
     fn same_name_replacement_keeps_its_own_dns() {
         for rollback in [None, Some(2)] {
             let fixture = RestoreFixture::new(

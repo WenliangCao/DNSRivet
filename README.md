@@ -110,6 +110,10 @@ development machine and network path; they are not universal guarantees.
 
 ### Repeatable local performance checks
 
+See the [loopback measurements](PERFORMANCE-20261219.md) for runtime comparisons,
+memory usage, regressions and raw samples. The [verification guide](verification/README.md)
+lists the bounded checks and their assumptions.
+
 Compare two release binaries without changing system DNS or using public resolvers:
 
 ```bash
@@ -122,7 +126,8 @@ python3 scripts/benchmark-local.py \
 
 This measures cached UDP and one-/two-upstream legacy forwarding, alternating
 binary order. Add `--mode tcp-cached` to measure persistent TCP cache hits.
-It reports p50/p95, throughput, daemon CPU time per query, and RSS.
+Use `--mode truncated` to measure a large cached answer with a 512-byte UDP limit.
+It reports p50/p95/p99, throughput, daemon CPU time per query, and RSS.
 The Python load generator and OS scheduling can limit throughput; compare repeated
 runs on the same machine rather than treating these as maximum-capacity results.
 CPU time includes startup and shutdown, amortized over the query count.
@@ -673,6 +678,9 @@ release 配置启用 LTO、单 codegen unit、符号剥离和 panic abort，以�
 二进制体积和 RSS 于 2026-12-11 测量，体积为 Developer ID 签名前的数值。延迟数据来自 Apple Silicon、
 macOS 27.0 开发机，测试包含 200 次缓存查询和 40 次
 经公共 DoH3 端点的唯一查询。具体数值会随机器与网络路径变化。
+
+[本地性能报告](PERFORMANCE-20261219.md) 收录了吞吐量、内存占用、性能回退和逐轮数据。
+[验证指南](verification/README.md) 列出了各个子系统的检查命令、覆盖范围和假设。
 
 ## 构建与前台运行
 

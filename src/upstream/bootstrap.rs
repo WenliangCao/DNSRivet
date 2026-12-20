@@ -45,7 +45,8 @@ const RETRY_AFTER_FAILURE: Duration = Duration::from_secs(30);
 type Key = (String, IpStack);
 
 struct Entry {
-    ips: Vec<IpAddr>,
+    // Readers keep their dial order even when a refresh replaces the entry.
+    ips: Arc<[IpAddr]>,
     expires: Duration,
 }
 
@@ -72,13 +73,16 @@ struct Slot {
     failure: Option<Failure>,
     /// Held for the whole lookup so one refresh runs per key at a time.
     refresh: Arc<tokio::sync::Mutex<()>>,
+    // Only the owner of refresh can register a lookup. Reset drops its
+    // sender to retire both the pending I/O and the right to publish.
+    active: Option<tokio::sync::oneshot::Sender<()>>,
 }
 
 enum Plan {
-    Answer(Result<Vec<IpAddr>, String>),
+    Answer(Result<Arc<[IpAddr]>, String>),
     Refresh {
         refresh: Arc<tokio::sync::Mutex<()>>,
-        stale: Option<Vec<IpAddr>>,
+        stale: Option<Arc<[IpAddr]>>,
     },
 }
 
@@ -108,9 +112,10 @@ impl Slot {
         &mut self,
         result: Result<(Vec<IpAddr>, u64), String>,
         now: Duration,
-    ) -> Result<Vec<IpAddr>, String> {
+    ) -> Result<Arc<[IpAddr]>, String> {
         match result {
             Ok((ips, ttl)) => {
+                let ips: Arc<[IpAddr]> = ips.into();
                 self.failure = None;
                 self.entry = Some(Entry {
                     ips: ips.clone(),
@@ -172,7 +177,7 @@ impl Bootstrap {
         self: &Arc<Self>,
         host: &str,
         stack: IpStack,
-    ) -> Result<Vec<IpAddr>, String> {
+    ) -> Result<Arc<[IpAddr]>, String> {
         let key = (host.to_ascii_lowercase(), stack);
         let (refresh, stale) = match self.plan(&key) {
             Plan::Answer(result) => return result,
@@ -193,6 +198,8 @@ impl Bootstrap {
                 guard
             }
         };
+        let (active, retired) = tokio::sync::oneshot::channel();
+        self.slots.lock().unwrap().get_mut(&key).unwrap().active = Some(active);
         // A full failed lookup outlasts typical upstream timeouts. Run it as
         // its own task so a cancelled caller still records the outcome, which
         // is what lets later callers use stale addresses and the retry pause.
@@ -200,9 +207,18 @@ impl Bootstrap {
         let host = host.to_owned();
         tokio::spawn(async move {
             let _refreshing = refreshing;
-            let result = this.lookup(&host, stack).await;
+            const RETIRED: &str = "network changed during bootstrap";
+            let result = tokio::select! {
+                biased;
+                _ = retired => return Err(RETIRED.into()),
+                result = this.lookup(&host, stack) => result,
+            };
             let mut slots = this.slots.lock().unwrap();
-            slots.entry(key).or_default().record(result, ttl_now())
+            let slot = slots.get_mut(&key).unwrap();
+            // Reset may have raced with the final poll. The refresh guard
+            // excludes another registration until this task returns.
+            slot.active.take().ok_or(RETIRED)?;
+            slot.record(result, ttl_now())
         })
         .await
         .unwrap_or_else(|err| Err(format!("bootstrap refresh aborted: {err}")))
@@ -211,30 +227,37 @@ impl Bootstrap {
     /// Force re-resolution after connect failures (host may have moved).
     /// The old addresses stay cached as a fallback if re-resolution fails.
     pub fn invalidate(&self, host: &str) {
-        let host = host.to_ascii_lowercase();
-        let now = ttl_now();
-        for ((name, _), slot) in self.slots.lock().unwrap().iter_mut() {
-            if *name == host
-                && let Some(entry) = &mut slot.entry
-            {
-                entry.expires = entry.expires.min(now);
-            }
-        }
+        self.expire(host, false);
     }
 
     /// A new network should not inherit the old network's failure pause.
     pub fn reset(&self, host: &str) {
-        self.invalidate(host);
+        self.expire(host, true);
+    }
+
+    fn expire(&self, host: &str, network_changed: bool) {
+        let now = ttl_now();
         for ((name, _), slot) in self.slots.lock().unwrap().iter_mut() {
-            if name.eq_ignore_ascii_case(host) {
+            if !name.eq_ignore_ascii_case(host) {
+                continue;
+            }
+            if let Some(entry) = &mut slot.entry {
+                entry.expires = entry.expires.min(now);
+            }
+            if network_changed {
                 slot.failure = None;
+                slot.active = None;
             }
         }
     }
 
     fn plan(&self, key: &Key) -> Plan {
         let mut slots = self.slots.lock().unwrap();
-        slots.entry(key.clone()).or_default().plan(ttl_now())
+        match slots.get_mut(key) {
+            Some(slot) => slot,
+            None => slots.entry(key.clone()).or_default(),
+        }
+        .plan(ttl_now())
     }
 
     /// Queries bootstrap servers in order; under `IpStack::Both`, queries
@@ -282,8 +305,7 @@ impl Bootstrap {
             }
         }
         if !ips.is_empty() {
-            ips.sort_by_key(|ip| ip.is_ipv6()); // prefer v4 dial order
-            ips.dedup();
+            order_candidates(&mut ips);
             let max_ttl = if a_errored || aaaa_errored {
                 PARTIAL_TTL_SECS
             } else {
@@ -295,6 +317,29 @@ impl Bootstrap {
         }
         Err(format!("bootstrap failed: {last_err}"))
     }
+}
+
+fn order_candidates(ips: &mut Vec<IpAddr>) {
+    // Prefer IPv4 while preserving the resolver's order within each family.
+    // Even non-adjacent repeats must consume just one share of the deadline.
+    ips.sort_by_key(IpAddr::is_ipv6);
+    let mut unique = 0;
+    for index in 0..ips.len() {
+        // Keep small and repetitive answers allocation-free. Once a linear
+        // search gets expensive, discard the gap between the compacted
+        // prefix and unread tail and retain first occurrences in order.
+        if unique == 16 && ips.len() > 32 {
+            ips.drain(unique..index);
+            let mut seen = std::collections::HashSet::with_capacity(ips.len());
+            ips.retain(|ip| seen.insert(*ip));
+            return;
+        }
+        if !ips[..unique].contains(&ips[index]) {
+            ips.swap(unique, index);
+            unique += 1;
+        }
+    }
+    ips.truncate(unique);
 }
 
 fn ordered_servers(servers: &[SocketAddr], stack: IpStack) -> Vec<SocketAddr> {
@@ -403,7 +448,7 @@ mod tests {
                 .entry((host.to_ascii_lowercase(), stack))
                 .or_default()
                 .entry = Some(Entry {
-                ips: ips.to_vec(),
+                ips: ips.into(),
                 expires: ttl_now() + Duration::from_secs(300),
             });
         }
@@ -489,7 +534,7 @@ mod tests {
             .entry(("dns.example".into(), IpStack::V4))
             .or_default()
             .entry = Some(Entry {
-            ips: ips.to_vec(),
+            ips: ips.into(),
             expires,
         });
     }
@@ -498,6 +543,108 @@ mod tests {
     async fn dead_server() -> SocketAddr {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         listener.local_addr().unwrap()
+    }
+
+    #[test]
+    #[ignore = "manual bootstrap candidate ordering benchmark"]
+    fn benchmark_candidate_order() {
+        use std::hint::black_box;
+        use std::time::Instant;
+        for count in [2, 8, 16, 32, 64, 128, 256, 1024, 4096] {
+            for distinct in [count, count.min(4)] {
+                let input: Vec<_> = (0..count)
+                    .map(|i| {
+                        let ix = i % distinct;
+                        if ix % 2 == 0 {
+                            IpAddr::V6(Ipv6Addr::from(ix as u128))
+                        } else {
+                            IpAddr::V4(Ipv4Addr::from(ix as u32))
+                        }
+                    })
+                    .collect();
+                let mut ips = Vec::with_capacity(count);
+                let repeats = (100_000 / count).max(8);
+                let mut times = [0.; 7];
+                for time in &mut times {
+                    let start = Instant::now();
+                    for _ in 0..repeats {
+                        ips.clone_from(&input);
+                        order_candidates(black_box(&mut ips));
+                        assert_eq!(black_box(&ips).len(), distinct);
+                    }
+                    *time = start.elapsed().as_nanos() as f64 / repeats as f64;
+                }
+                times.sort_by(f64::total_cmp);
+                println!(
+                    "addresses={count} distinct={distinct} median={:.1} ns",
+                    times[3]
+                );
+                if distinct == count && count <= 4 {
+                    break;
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn verify_candidate_order() {
+        // Every word of length 0..=7 over two IPv4 and two IPv6 addresses.
+        let addresses = [
+            IpAddr::V4(V4),
+            IpAddr::from([192, 0, 2, 2]),
+            IpAddr::V6(V6),
+            IpAddr::V6(Ipv6Addr::LOCALHOST),
+        ];
+        let mut cases = 0;
+        for n in 0..=7 {
+            for mut word in 0..4usize.pow(n) {
+                let mut ips: Vec<_> = (0..n)
+                    .map(|_| {
+                        let ip = addresses[word % 4];
+                        word /= 4;
+                        ip
+                    })
+                    .collect();
+                let mut expected = Vec::new();
+                for ipv6 in [false, true] {
+                    for &ip in &ips {
+                        if ip.is_ipv6() == ipv6 && !expected.contains(&ip) {
+                            expected.push(ip);
+                        }
+                    }
+                }
+                order_candidates(&mut ips);
+                assert_eq!(ips, expected);
+                cases += 1;
+            }
+        }
+        // Exercise the large-answer path, where the linear prefix switches to
+        // a hash set after 16 distinct addresses. Keep duplicate addresses in
+        // the tail so first-occurrence order remains part of the property.
+        let mut long: Vec<_> = (0..40)
+            .map(|i| {
+                let n = (i / 2 + 1) as u8;
+                if i % 2 == 0 {
+                    IpAddr::V4(Ipv4Addr::new(192, 0, 2, n))
+                } else {
+                    IpAddr::V6(Ipv6Addr::from(u128::from(n)))
+                }
+            })
+            .collect();
+        long.extend_from_within(..8);
+        let original = long.clone();
+        let mut expected = Vec::new();
+        for ipv6 in [false, true] {
+            for &ip in &original {
+                if ip.is_ipv6() == ipv6 && !expected.contains(&ip) {
+                    expected.push(ip);
+                }
+            }
+        }
+        order_candidates(&mut long);
+        assert_eq!(long, expected);
+        cases += 1;
+        assert_eq!(cases, 21846);
     }
 
     #[test]
@@ -519,7 +666,7 @@ mod tests {
         let boot = Arc::new(Bootstrap::with_servers(vec![udp_blackhole_server().await]));
         let started = std::time::Instant::now();
         let ips = boot.resolve("dns.example", IpStack::Both).await.unwrap();
-        assert_eq!(ips, [IpAddr::V4(V4), IpAddr::V6(V6)]);
+        assert_eq!(&*ips, [IpAddr::V4(V4), IpAddr::V6(V6)]);
         // Sequential A then AAAA would spend two full UDP timeouts.
         assert!(
             started.elapsed() < UDP_TIMEOUT * 2,
@@ -542,7 +689,7 @@ mod tests {
         };
         assert!(expired, "invalidate must expire the entry, not delete it");
         let ips = boot.resolve("dns.example", IpStack::V4).await.unwrap();
-        assert_eq!(ips, cached);
+        assert_eq!(&*ips, cached);
     }
 
     #[tokio::test]
@@ -569,6 +716,58 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn verify_bootstrap_snapshots() {
+        let boot = Arc::new(Bootstrap::with_servers(vec![]));
+        let v4 = IpAddr::V4(V4);
+        let v6 = IpAddr::V6(V6);
+        let both = [v4, v6];
+        let stacks = [
+            (IpStack::V4, &[v4][..]),
+            (IpStack::V6, &[v6][..]),
+            (IpStack::Both, &both[..]),
+        ];
+        for (stack, ips) in stacks {
+            boot.seed_test_ips("dns.example", stack, ips);
+        }
+        for (stack, ips) in stacks {
+            let first = boot.resolve("DNS.example", stack).await.unwrap();
+            let second = boot.resolve("dns.EXAMPLE", stack).await.unwrap();
+            assert!(Arc::ptr_eq(&first, &second));
+            boot.seed_test_ips("dns.example", stack, &[IpAddr::from([192, 0, 2, 2])]);
+            let replacement = boot.resolve("dns.example", stack).await.unwrap();
+            assert_eq!(first.as_ref(), ips);
+            assert_eq!(replacement.as_ref(), [IpAddr::from([192, 0, 2, 2])]);
+        }
+        assert_eq!(boot.slots.lock().unwrap().len(), 3);
+    }
+
+    #[tokio::test]
+    #[ignore = "manual warm hostname resolution benchmark"]
+    async fn benchmark_bootstrap_hit() {
+        use std::hint::black_box;
+        for n in [1, 8, 64] {
+            let boot = Arc::new(Bootstrap::with_servers(vec![]));
+            let ips = vec![IpAddr::V4(V4); n];
+            boot.seed_test_ips("dns.example", IpStack::V4, &ips);
+            let mut times = [0.; 7];
+            for time in &mut times {
+                let start = std::time::Instant::now();
+                for _ in 0..100_000 {
+                    let hit = boot
+                        .resolve(black_box("dns.example"), IpStack::V4)
+                        .await
+                        .unwrap();
+                    assert_eq!(hit.len(), n);
+                    black_box(hit);
+                }
+                *time = start.elapsed().as_nanos() as f64 / 100_000.;
+            }
+            times.sort_by(f64::total_cmp);
+            println!("cached bootstrap addresses={n} median={:.1} ns", times[3]);
+        }
+    }
+
+    #[tokio::test]
     async fn stale_callers_do_not_wait_for_an_inflight_refresh() {
         let (server, queries) = counting_blackhole_server().await;
         let boot = Arc::new(Bootstrap::with_servers(vec![server]));
@@ -582,8 +781,8 @@ mod tests {
             let ips = boot.resolve("dns.example", IpStack::V4).await;
             (ips, started.elapsed())
         });
-        assert_eq!(refreshing.unwrap(), cached);
-        assert_eq!(waiting.0.unwrap(), cached);
+        assert_eq!(&*refreshing.unwrap(), cached);
+        assert_eq!(&*waiting.0.unwrap(), cached);
         assert!(waiting.1 < UDP_TIMEOUT / 2, "{:?}", waiting.1);
         assert_eq!(queries.load(Ordering::Relaxed), 1);
     }
@@ -606,7 +805,7 @@ mod tests {
 
         let started = std::time::Instant::now();
         let ips = boot.resolve("dns.example", IpStack::V4).await.unwrap();
-        assert_eq!(ips, cached);
+        assert_eq!(&*ips, cached);
         assert!(
             started.elapsed() < UDP_TIMEOUT / 2,
             "{:?}",
@@ -688,7 +887,7 @@ mod tests {
     fn stale_entry_is_servable_for_one_day_after_expiry() {
         let expires = ttl_now();
         let entry = Entry {
-            ips: vec![IpAddr::V4(V4)],
+            ips: Arc::from([IpAddr::V4(V4)]),
             expires,
         };
         assert!(!entry.is_fresh(expires));
@@ -740,6 +939,57 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn verify_bootstrap_reset() {
+        // An old-network packet may be waiting on the socket when reset
+        // runs. A later success must not publish stale addresses, nor may a
+        // later failure delay the first refresh on the new network.
+        for fail in [false, true] {
+            for delivered in [false, true] {
+                let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+                let boot = Arc::new(Bootstrap::with_servers(vec![socket.local_addr().unwrap()]));
+                let client = boot.clone();
+                let first =
+                    tokio::spawn(async move { client.resolve("dns.example", IpStack::V4).await });
+                let mut packet = [0u8; 512];
+                let (n, peer) = tokio::time::timeout(UDP_TIMEOUT, socket.recv_from(&mut packet))
+                    .await
+                    .unwrap()
+                    .unwrap();
+                let old = if fail {
+                    rcode_answer(&packet[..n], ResponseCode::ServFail)
+                } else {
+                    answer(&packet[..n])
+                };
+                // No scheduler yield between the old reply and the reset.
+                socket.writable().await.unwrap();
+                if delivered {
+                    socket.try_send_to(&old, peer).unwrap();
+                }
+                boot.reset("DNS.EXAMPLE");
+                if !delivered {
+                    socket.try_send_to(&old, peer).unwrap();
+                }
+                let result = tokio::time::timeout(UDP_TIMEOUT / 2, first)
+                    .await
+                    .unwrap()
+                    .unwrap();
+                assert!(result.is_err(), "old answer escaped {result:?}");
+                assert!(!boot.has_active_failure("dns.example", IpStack::V4));
+                let fresh = async {
+                    let (n, peer) = socket.recv_from(&mut packet).await.unwrap();
+                    socket.send_to(&answer(&packet[..n]), peer).await.unwrap();
+                };
+                let (ips, ()) = tokio::time::timeout(UDP_TIMEOUT, async {
+                    tokio::join!(boot.resolve("dns.example", IpStack::V4), fresh)
+                })
+                .await
+                .unwrap();
+                assert_eq!(&ips.unwrap()[..], &[IpAddr::V4(V4)]);
+            }
+        }
+    }
+
+    #[tokio::test]
     async fn non_noerror_rcode_returns_error_and_fails_over() {
         let servfail_srv = mock_udp_dns(|_, req| rcode_answer(req, ResponseCode::ServFail)).await;
         let refused_srv = mock_udp_dns(|_, req| rcode_answer(req, ResponseCode::Refused)).await;
@@ -754,7 +1004,11 @@ mod tests {
 
         let failover = Arc::new(Bootstrap::with_servers(vec![servfail_srv, healthy_srv]));
         assert_eq!(
-            failover.resolve("dns.example", IpStack::V4).await.unwrap(),
+            failover
+                .resolve("dns.example", IpStack::V4)
+                .await
+                .unwrap()
+                .as_ref(),
             [IpAddr::V4(V4)]
         );
     }
@@ -779,7 +1033,7 @@ mod tests {
 
         let boot = Arc::new(Bootstrap::with_servers(vec![srv0, srv1]));
         let ips = boot.resolve("dns.example", IpStack::Both).await.unwrap();
-        assert_eq!(ips, [IpAddr::V4(V4), IpAddr::V6(V6)]);
+        assert_eq!(&*ips, [IpAddr::V4(V4), IpAddr::V6(V6)]);
         assert_eq!(
             srv1_a_queries.load(Ordering::Relaxed),
             0,
@@ -807,7 +1061,10 @@ mod tests {
         .await;
         let boot = Arc::new(Bootstrap::with_servers(vec![srv]));
         assert_eq!(
-            boot.resolve("dns.example", IpStack::V4).await.unwrap(),
+            boot.resolve("dns.example", IpStack::V4)
+                .await
+                .unwrap()
+                .as_ref(),
             [IpAddr::V4(V4)]
         );
         let slots = boot.slots.lock().unwrap();
@@ -829,7 +1086,7 @@ mod tests {
         .await;
         let boot = Arc::new(Bootstrap::with_servers(vec![srv0]));
         let ips = boot.resolve("dns.example", IpStack::Both).await.unwrap();
-        assert_eq!(ips, [IpAddr::V4(V4)]);
+        assert_eq!(&*ips, [IpAddr::V4(V4)]);
         let slots = boot.slots.lock().unwrap();
         let ttl = slots[&("dns.example".into(), IpStack::Both)]
             .entry

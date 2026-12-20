@@ -4,11 +4,12 @@ pub mod legacy;
 
 use crate::config::{IpStack, Proto, SplitTarget, Upstream};
 use bootstrap::Bootstrap;
+use bytes::Bytes;
 use hickory_net::proto::op::{Message, MessageType, OpCode};
 use std::borrow::Cow;
 use std::net::{IpAddr, SocketAddr};
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 use tokio::sync::{Semaphore, watch};
 use tokio::task::JoinSet;
@@ -24,9 +25,19 @@ const MAX_SYSTEM_ATTEMPTS: usize = 64;
 /// UDP/443 loss breaking DoH3 while DoH still works).
 const HEDGE_DELAY: Duration = Duration::from_millis(300);
 
+/// Let connect choose an ephemeral port and a source for this specific peer.
+fn udp_socket(peer: SocketAddr) -> std::io::Result<socket2::Socket> {
+    socket2::Socket::new(
+        socket2::Domain::for_address(peer),
+        socket2::Type::DGRAM,
+        Some(socket2::Protocol::UDP),
+    )
+}
+
 /// Ordered-failover view over the configured upstreams.
 pub struct Manager {
     entries: Vec<Arc<Entry>>,
+    has_encrypted: bool,
     listeners: Arc<Vec<SocketAddr>>,
     attempts: Arc<Semaphore>,
     system_attempts: Semaphore,
@@ -46,54 +57,45 @@ struct Entry {
     last_failure: std::sync::Mutex<String>,
 }
 
-/// Borrow on the single-upstream path; own only when tasks can outlive forward.
-/// Encrypted attempts share one lazy parse, including failed parses.
+/// Borrow on the single-upstream path. When attempts may outlive the caller,
+/// clone only the Bytes handle and keep the original immutable wire storage.
+/// Preflight is complete before dispatch. Every encrypted attempt borrows the
+/// same validated message. Plaintext-only routes never parse with Hickory.
 struct Request<'a> {
-    bytes: Cow<'a, [u8]>,
-    parsed: OnceLock<Result<Message, u8>>,
+    bytes: Cow<'a, Bytes>,
+    parsed: Option<Message>,
 }
 
 impl<'a> Request<'a> {
-    fn new(bytes: &'a [u8]) -> Self {
-        Self {
+    #[inline]
+    fn new(bytes: &'a Bytes, encrypted: bool) -> Result<Self, Answer> {
+        let parsed = if encrypted {
+            Some(Self::parse(bytes)?)
+        } else {
+            None
+        };
+        Ok(Self {
             bytes: Cow::Borrowed(bytes),
-            parsed: OnceLock::new(),
+            parsed,
+        })
+    }
+
+    fn parse(bytes: &[u8]) -> Result<Message, Answer> {
+        let rejected = |rcode| Answer {
+            bytes: crate::wire::error_response(bytes, rcode),
+            cacheable: false,
+        };
+        let message = Message::from_vec(bytes).map_err(|_| rejected(1))?;
+        if !safe_encrypted_query(&message) {
+            return Err(rejected(4));
         }
+        Ok(message)
     }
 
     fn into_owned(self) -> Request<'static> {
         Request {
             bytes: Cow::Owned(self.bytes.into_owned()),
             parsed: self.parsed,
-        }
-    }
-
-    fn message(&self) -> Result<&Message, u8> {
-        self.parsed
-            .get_or_init(|| {
-                let message = Message::from_vec(&self.bytes).map_err(|_| 1u8)?;
-                if !safe_encrypted_query(&message) {
-                    return Err(4u8);
-                }
-                Ok(message)
-            })
-            .as_ref()
-            .map_err(|&rcode| rcode)
-    }
-
-    fn encrypted_error(&self, entries: &[Arc<Entry>]) -> Option<Answer> {
-        let has_encrypted = entries
-            .iter()
-            .any(|entry| matches!(entry.backend, Backend::Encrypted(_)));
-        if !has_encrypted {
-            return None;
-        }
-        match self.message() {
-            Ok(_) => None,
-            Err(rcode) => Some(Answer {
-                bytes: crate::wire::error_response(&self.bytes, rcode),
-                cacheable: false,
-            }),
         }
     }
 }
@@ -111,6 +113,7 @@ enum Backend {
     Encrypted(Box<encrypted::Channel>),
 }
 
+#[derive(Debug)]
 pub struct Answer {
     pub bytes: Vec<u8>,
     pub cacheable: bool,
@@ -175,6 +178,7 @@ impl Manager {
         }
         Ok(Self {
             entries,
+            has_encrypted: needs_tls,
             listeners: deny,
             attempts: Arc::new(Semaphore::new(MAX_ATTEMPTS)),
             system_attempts: Semaphore::new(MAX_SYSTEM_ATTEMPTS),
@@ -204,14 +208,23 @@ impl Manager {
     /// An upstream silent for [`HEDGE_DELAY`] is raced against the next one
     /// rather than waited out. `client_tcp` enables the TC-triggered TCP
     /// retry on legacy upstreams.
-    pub async fn forward_answer(&self, query: &[u8], client_tcp: bool) -> Option<Answer> {
+    pub async fn forward_answer(&self, query: &Bytes, client_tcp: bool) -> Option<Answer> {
         if query.len() < 12 || query[2] & 0x80 != 0 {
             return None;
         }
-        let request = Request::new(query);
-        if let Some(answer) = request.encrypted_error(&self.entries) {
-            return Some(answer);
+        // Admission failure bypasses system fallback. An unsupported encrypted
+        // query must still receive its usual local error, even under load.
+        if !self.entries.is_empty() && self.attempts.available_permits() == 0 {
+            return if self.has_encrypted {
+                Request::parse(query).err()
+            } else {
+                None
+            };
         }
+        let request = match Request::new(query, self.has_encrypted) {
+            Ok(request) => request,
+            Err(answer) => return Some(answer),
+        };
         let outcome = if let [entry] = self.entries.as_slice() {
             // No task, owned query copy, or JoinSet for the common single-upstream case.
             if let Ok(_permit) = self.attempts.try_acquire() {
@@ -251,7 +264,7 @@ impl Manager {
     /// Forward a split-DNS query to its matched target without failover or fallback.
     pub async fn forward_split(
         &self,
-        query: &[u8],
+        query: &Bytes,
         client_tcp: bool,
         target: SplitTarget,
     ) -> Option<Answer> {
@@ -265,10 +278,11 @@ impl Manager {
             ),
             SplitTarget::Upstream(index) => {
                 let entry = self.entries.get(index)?;
-                let request = Request::new(query);
-                if let Some(answer) = request.encrypted_error(std::slice::from_ref(entry)) {
-                    return Some(answer);
-                }
+                let encrypted = matches!(entry.backend, Backend::Encrypted(_));
+                let request = match Request::new(query, encrypted) {
+                    Ok(request) => request,
+                    Err(answer) => return Some(answer),
+                };
                 let _permit = self.attempts.try_acquire().ok()?;
                 let result = entry.run(&request, client_tcp, None).await;
                 (self.configured_answer(entry, query, result, false)?, true)
@@ -288,7 +302,7 @@ impl Manager {
 
     #[cfg(test)]
     async fn forward(&self, query: &[u8], client_tcp: bool) -> Option<Vec<u8>> {
-        self.forward_answer(query, client_tcp)
+        self.forward_answer(&Bytes::copy_from_slice(query), client_tcp)
             .await
             .map(|answer| answer.bytes)
     }
@@ -596,7 +610,7 @@ impl Entry {
                 let ips = bootstrap.resolve(host, *stack).await?;
                 let count = ips.len();
                 let mut last_err = None;
-                for (index, ip) in ips.into_iter().enumerate() {
+                for (index, &ip) in ips.iter().enumerate() {
                     let addr = SocketAddr::new(ip, *port);
                     if is_self_address(addr, deny) {
                         last_err = Some(format!("{addr} points back at our own listener"));
@@ -620,8 +634,9 @@ impl Entry {
             }
             Backend::Encrypted(channel) => {
                 let message = request
-                    .message()
-                    .map_err(|rcode| format!("unsupported encrypted query (rcode {rcode})"))?;
+                    .parsed
+                    .as_ref()
+                    .ok_or("missing encrypted preflight")?;
                 let response = channel.query(message, deadline, pioneer).await?;
                 crate::wire::validate_response(query, &response)
                     .map_err(|err| format!("rejected response: {err}"))?;
@@ -663,25 +678,41 @@ mod tests {
     use tokio::net::UdpSocket;
 
     #[test]
-    fn requests_borrow_until_shared_and_parse_encrypted_queries_only_once() {
-        let query = labeled_query(1);
-        let request = Request::new(&query);
-        assert!(matches!(request.bytes, Cow::Borrowed(_)));
-        assert!(
-            request.parsed.get().is_none(),
-            "legacy forwarding must not parse"
-        );
-        let shared = Arc::new(request.into_owned());
-        let next_attempt = shared.clone();
-        assert!(std::ptr::eq(
-            shared.message().unwrap(),
-            next_attempt.message().unwrap()
-        ));
-        assert_eq!(shared.bytes.as_ref(), query);
-
-        let invalid = Request::new(&[0; 12]);
-        assert!(invalid.message().is_err());
-        assert!(invalid.parsed.get().unwrap().is_err());
+    fn verify_request_storage() {
+        let packet = labeled_query(1);
+        let mut checked = 0;
+        for encrypted in [false, true] {
+            for padding in [0, 1, 512, 4000] {
+                let mut wire = packet.to_vec();
+                if padding != 0 {
+                    wire[11] = 1;
+                    wire.extend_from_slice(&[0, 0, 41, 16, 0, 0, 0, 0, 0]);
+                    wire.extend_from_slice(&(padding + 4u16).to_be_bytes());
+                    wire.extend_from_slice(&12u16.to_be_bytes());
+                    wire.extend_from_slice(&padding.to_be_bytes());
+                    wire.resize(wire.len() + usize::from(padding), 0);
+                }
+                let mut frame = vec![0, 0];
+                frame.extend_from_slice(&wire);
+                for query in [Bytes::copy_from_slice(&wire), Bytes::from(frame).slice(2..)] {
+                    let request = Request::new(&query, encrypted).unwrap();
+                    assert!(matches!(request.bytes, Cow::Borrowed(_)));
+                    let first = Arc::new(request.into_owned());
+                    let second = Arc::clone(&first);
+                    assert_eq!(first.bytes.as_ptr(), query.as_ptr());
+                    assert_eq!(first.parsed.is_some(), encrypted);
+                    if let Some(parsed) = &first.parsed {
+                        assert!(std::ptr::eq(parsed, second.parsed.as_ref().unwrap()));
+                    }
+                    drop(query);
+                    drop(first);
+                    assert_eq!(second.bytes.as_ref().as_ref(), wire);
+                    checked += 1;
+                }
+            }
+        }
+        assert_eq!(checked, 16);
+        assert!(Request::new(&Bytes::from_static(&[0; 12]), true).is_err());
     }
 
     #[test]
@@ -720,7 +751,7 @@ mod tests {
         query.add_query(Query::query(name.clone(), RecordType::A));
         for edns in [None, Some(Edns::new())] {
             query.edns = edns;
-            assert!(Request::new(&query.to_vec().unwrap()).message().is_ok());
+            assert!(Request::new(&Bytes::from(query.to_vec().unwrap()), true).is_ok());
         }
 
         // Exercise the encoder and parser boundary, not only the in-memory guard:
@@ -771,7 +802,7 @@ mod tests {
             let parsed =
                 Message::from_vec(&bytes).expect("fixture must be a decodable DNS message");
             assert!(!safe_encrypted_query(&parsed), "{parsed:?}");
-            assert!(Request::new(&bytes).message().is_err());
+            assert!(Request::new(&Bytes::from(bytes), true).is_err());
         }
     }
 
@@ -780,7 +811,8 @@ mod tests {
         let old = UdpSocket::bind("127.0.0.1:0").await.unwrap();
         let addr = old.local_addr().unwrap();
         let manager = Manager::new(vec![], &[], vec![addr]).unwrap();
-        let request = manager.forward_split(&TEST_QUERY, false, SplitTarget::System);
+        let query = Bytes::from_static(&TEST_QUERY);
+        let request = manager.forward_split(&query, false, SplitTarget::System);
         tokio::pin!(request);
         let mut buf = [0; 512];
         tokio::select! {
@@ -797,7 +829,7 @@ mod tests {
         );
         assert!(
             manager
-                .forward_split(&TEST_QUERY, false, SplitTarget::System)
+                .forward_split(&query, false, SplitTarget::System)
                 .await
                 .is_none()
         );
@@ -897,11 +929,11 @@ mod tests {
         );
     }
 
-    fn labeled_query(id: u16) -> Vec<u8> {
+    fn labeled_query(id: u16) -> Bytes {
         let mut query = Vec::from(id.to_be_bytes());
         query.extend_from_slice(&[0x01, 0x00, 0, 1, 0, 0, 0, 0, 0, 0]);
         query.extend_from_slice(&[1, b'a', 0, 0, 1, 0, 1]);
-        query
+        query.into()
     }
 
     /// Spawn a UDP responder that echoes with QR set; `mutate_name` turns it
@@ -1356,7 +1388,10 @@ mod tests {
             (vec![0; 12], 4),
             (vec![0, 1, 1, 0, 0, 1, 0, 0, 0, 0, 0, 0], 1),
         ] {
-            let answer = manager.forward_answer(&query, false).await.unwrap();
+            let answer = manager
+                .forward_answer(&Bytes::from(query), false)
+                .await
+                .unwrap();
             assert_eq!(answer.bytes[3] & 15, rcode);
             assert!(!answer.cacheable);
         }
@@ -1364,27 +1399,116 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn exhausted_attempt_budget_never_reaches_system_fallback_on_single_or_multi_upstream() {
-        for count in [1, 2] {
-            let upstream = UdpSocket::bind("127.0.0.1:0").await.unwrap();
-            let fallback = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    #[ignore = "manual saturated preflight and admission benchmark"]
+    async fn benchmark_saturated_dispatch() {
+        use std::hint::black_box;
+        let query = Bytes::from_static(&TEST_QUERY);
+        for count in [1, 2, 32, 512] {
             let manager = Manager::new(
                 (0..count)
-                    .map(|i| test_upstream(&format!("u{i}"), upstream.local_addr().unwrap(), 100))
+                    .map(|_| test_upstream("test", "127.0.0.1:53".parse().unwrap(), 100))
                     .collect(),
                 &[],
-                vec![fallback.local_addr().unwrap()],
+                vec![],
             )
             .unwrap();
-            let _reserved = manager
+            let _held = manager
                 .attempts
                 .acquire_many(MAX_ATTEMPTS as u32)
                 .await
                 .unwrap();
-            assert!(manager.forward(&TEST_QUERY, false).await.is_none());
-            assert!(upstream.try_recv_from(&mut [0; 512]).is_err());
-            assert!(fallback.try_recv_from(&mut [0; 512]).is_err());
-            assert!(!manager.fallback_active.load(Ordering::Relaxed));
+            let mut times = [0.; 7];
+            for time in &mut times {
+                let start = Instant::now();
+                for _ in 0..100_000 {
+                    assert!(
+                        manager
+                            .forward_answer(black_box(&query), false)
+                            .await
+                            .is_none()
+                    );
+                }
+                *time = start.elapsed().as_nanos() as f64 / 100_000.;
+            }
+            times.sort_by(f64::total_cmp);
+            println!(
+                "saturated upstreams={count} median={:.1} ns/query",
+                times[3]
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn verify_saturated_dispatch() {
+        let upstream = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        let fallback = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        for socket in [&upstream, &fallback] {
+            socket.set_nonblocking(true).unwrap();
+        }
+        let mut checked = 0;
+        for count in 1..=4 {
+            for mask in 0..1usize << count {
+                let entries = (0..count).map(|i| {
+                    let mut up = test_upstream("test", upstream.local_addr().unwrap(), 100);
+                    if mask & (1 << i) != 0 {
+                        up.proto = [Proto::Dot, Proto::Doh, Proto::Doh3, Proto::Doq][i];
+                    }
+                    up
+                });
+                let manager =
+                    Manager::new(entries.collect(), &[], vec![fallback.local_addr().unwrap()])
+                        .unwrap();
+                let held = manager
+                    .attempts
+                    .acquire_many(MAX_ATTEMPTS as u32)
+                    .await
+                    .unwrap();
+                for tcp in [false, true] {
+                    for (query, expected) in [
+                        (&TEST_QUERY[..], None),
+                        (&[0; 12][..], Some(4)),
+                        (&TEST_QUERY[..12], Some(1)),
+                    ] {
+                        let query = &Bytes::copy_from_slice(query);
+                        for selected in std::iter::once(None).chain((0..count).map(Some)) {
+                            let (answer, encrypted) = match selected {
+                                Some(i) => (
+                                    manager
+                                        .forward_split(query, tcp, SplitTarget::Upstream(i))
+                                        .await,
+                                    mask & (1 << i) != 0,
+                                ),
+                                None => (manager.forward_answer(query, tcp).await, mask != 0),
+                            };
+                            let code = answer.map(|a| {
+                                assert!(!a.cacheable);
+                                assert_eq!(a.bytes[..2], query[..2]);
+                                a.bytes[3] & 15
+                            });
+                            assert_eq!(
+                                code,
+                                expected.filter(|_| encrypted),
+                                "n={count}, mask={mask}, route={selected:?}"
+                            );
+                            assert!(!manager.fallback_active.load(Ordering::Relaxed));
+                            assert_eq!(
+                                manager.system_attempts.available_permits(),
+                                MAX_SYSTEM_ATTEMPTS
+                            );
+                            checked += 1;
+                        }
+                    }
+                }
+                drop(held);
+                assert_eq!(manager.attempts.available_permits(), MAX_ATTEMPTS);
+            }
+        }
+        assert_eq!(checked, 768);
+        for socket in [&upstream, &fallback] {
+            assert_eq!(
+                socket.recv_from(&mut [0; 512]).unwrap_err().kind(),
+                std::io::ErrorKind::WouldBlock
+            );
         }
     }
 
