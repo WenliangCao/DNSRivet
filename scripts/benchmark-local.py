@@ -9,6 +9,7 @@ CPU includes daemon startup/shutdown; use enough queries to amortize those costs
 import argparse
 import asyncio
 import contextlib
+import errno
 import json
 import os
 from pathlib import Path
@@ -93,11 +94,25 @@ class Client(asyncio.DatagramProtocol):
             self.pending.pop(ident, None)
 
 
+def listener_port():
+    # TCP and UDP have independent port namespaces. Check both before the
+    # daemon takes over, including when a responder already owns a UDP port.
+    for _ in range(32):
+        with socket.socket() as tcp, socket.socket(type=socket.SOCK_DGRAM) as udp:
+            tcp.bind(("127.0.0.1", 0))
+            try:
+                udp.bind(tcp.getsockname())
+            except OSError as error:
+                if error.errno == errno.EADDRINUSE:
+                    continue
+                raise
+            return tcp.getsockname()[1]
+    raise OSError("no free loopback port for both TCP and UDP")
+
+
 @contextlib.asynccontextmanager
 async def daemon(binary, upstreams, cached, directory):
-    with socket.socket() as reservation:
-        reservation.bind(("127.0.0.1", 0))
-        port = reservation.getsockname()[1]
+    port = listener_port()
     args = [str(binary), "run", "--listen", f"127.0.0.1:{port}"]
     for upstream in upstreams:
         args += ["--upstream", f"legacy=127.0.0.1:{upstream}"]
@@ -173,10 +188,10 @@ async def run_case(binary, mode, concurrency, queries, responder, client, direct
     # The second responder shares the same endpoint; a healthy primary must
     # receive exactly one forwarded copy, never speculative background traffic.
     upstreams = [upstream] * (2 if mode in ("legacy2", "inflight2") else 1)
+    responder.delay = 0.010 if mode == "burst" else 0
     if mode in ("inflight", "inflight2"):
         return await inflight(binary, upstreams, concurrency, responder, client, directory)
     cached = mode not in ("legacy1", "legacy2")
-    responder.delay = 0.010 if mode == "burst" else 0
     before = responder.queries
     async with daemon(binary, upstreams, cached, directory) as (pid, port, metrics):
         await asyncio.wait_for(client.exchange(port, 0, responder.template), 5)
