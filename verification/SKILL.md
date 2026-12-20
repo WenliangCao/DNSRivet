@@ -1,6 +1,6 @@
 ---
 name: verify-dnsrivet
-description: Use when changing DNSRivet cache, proxy, wire, upstream, or macOS restoration code.
+description: Use when changing DNSRivet cache, proxy, wire, upstream, readiness probes or macOS restoration code.
 ---
 
 # DNSRivet formal verification index

@@ -13,7 +13,7 @@ From the repo root run the affected commands below.
     scripts/verify-proxy-fill.sh upstream/encrypted --negative
 
 * In src/upstream/mod.rs, `verify_saturated_dispatch` checks Manager::new,
-  forward_answer and forward_split with no available configured attempts.
+  Request::parse, forward_answer and forward_split with no available configured attempts.
   For one to four upstreams enumerate all 30 encrypted masks. Cross each
   default and explicit choice with three queries and two transports, giving
   768 cases. Encrypted preflight must still return local errors. Valid queries
@@ -46,7 +46,7 @@ packet delivery, TLS implementation internals and remote resolvers.
 
 ## Maintenance
 
-Last checked against `64d2def` on macOS with huacnlee/cargo 0.103.0-3.
+Last checked against `f8b1ba2` on macOS with huacnlee/cargo 0.103.0-3.
 If a check fails, replay the failing trace on unmodified production code.
 Compare the oracle with the protocol and the documented bounds. Preserve a
 real counterexample. If behavior intentionally changes, update the oracle,
