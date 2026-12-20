@@ -51,7 +51,10 @@ are capped at 64 and the launchd file descriptor soft limit is 4096. Cache respo
 A configured DNS response, including SERVFAIL, never triggers plaintext system fallback.
 Unsupported encrypted query shapes are answered locally with NOTIMP or FORMERR. System fallback
 responses and split-DNS `system` or direct `IP[:PORT]` answers are not stored in the shared cache,
-and direct split-DNS targets reject self-listener loops. Legacy UDP/TCP and bootstrap queries use
+and direct split-DNS targets reject self-listener loops. Outage-driven system fallback responses also
+cap non-OPT RR header TTLs at 5 seconds (preserving `SOA.MINIMUM` and leaving responses with
+additional `TSIG` or `SIG(0)` records untouched) and trigger an OS DNS cache flush when configured
+upstreams recover. Legacy UDP/TCP and bootstrap queries use
 per-query ephemeral UDP sockets and CSPRNG-generated transaction IDs (RFC 5452), with the client's
 original ID restored on return.
 

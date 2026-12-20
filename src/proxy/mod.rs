@@ -77,7 +77,9 @@ pub async fn serve(config: Config, managed: bool) -> Result<(), String> {
             }
         };
     let retry = saved || system_fallback.is_empty();
+    let flush = Arc::new(tokio::sync::Notify::new());
     let mut manager = Manager::new(config.upstreams, &config.listeners, system_fallback)?;
+    manager.set_recovery_flush(flush.clone());
     let options = network::Options::from(&config.service);
     if options.nat64 || options.vpn {
         let routes = network::discover(route, &config.listeners, options, &[])?;
@@ -89,7 +91,7 @@ pub async fn serve(config: Config, managed: bool) -> Result<(), String> {
     let resolver = Arc::new(Resolver {
         manager: Arc::new(manager),
         cache,
-        flush: tokio::sync::Notify::new(),
+        flush,
         rules: config.split_dns,
         rule_index,
         inflight: Arc::new(Semaphore::new(MAX_INFLIGHT)),
@@ -115,9 +117,7 @@ pub async fn serve(config: Config, managed: bool) -> Result<(), String> {
     // forever.
     if let Some(takeover_ip) = watchdog_address(managed, &config.listeners) {
         tokio::spawn(watchdog_loop(takeover_ip, resolver.clone()));
-        if !resolver.rules.is_empty() || resolver.manager.scoped.is_some() {
-            tokio::spawn(network::flush_loop(resolver.clone()));
-        }
+        tokio::spawn(network::flush_loop(resolver.clone()));
     }
 
     tokio::spawn(network::refresh_loop(
@@ -266,7 +266,7 @@ fn record_stable_tick(
 /// The listeners and in-flight requests share one immutable routing table
 /// and one global query budget. Clone a single handle on dispatch.
 struct Resolver {
-    flush: tokio::sync::Notify,
+    flush: Arc<tokio::sync::Notify>,
     manager: Arc<Manager>,
     cache: Cache,
     rules: Vec<SplitRule>,
@@ -1039,7 +1039,7 @@ mod tests {
         inflight: Arc<Semaphore>,
     ) -> Arc<Resolver> {
         Arc::new(Resolver {
-            flush: tokio::sync::Notify::new(),
+            flush: Arc::new(tokio::sync::Notify::new()),
             manager,
             cache,
             rules: vec![],
@@ -1247,9 +1247,11 @@ mod tests {
         });
         let cache = Cache::new(true, 2);
         let meta = cache.query_meta(&query).unwrap();
+        let mut expected_fallback = answer.clone();
+        wire::cap_all_ttls(&mut expected_fallback, 5);
         assert_eq!(
             resolve_query(&manager, &cache, &[], &query, false).await,
-            answer
+            expected_fallback
         );
         assert!(lookup(&manager, &cache, &[], &query, false, &mut Vec::new()).is_some());
         responder.await.unwrap();
@@ -2252,7 +2254,7 @@ mod tests {
         .config;
         let rule_index = wire::SuffixTable::new(&config.split_dns);
         let mut resolver = Resolver {
-            flush: tokio::sync::Notify::new(),
+            flush: Arc::new(tokio::sync::Notify::new()),
             manager: Arc::new(Manager::new(config.upstreams, &[], vec![]).unwrap()),
             cache: Cache::new(true, 4),
             rules: config.split_dns,

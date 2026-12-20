@@ -509,6 +509,30 @@ pub fn cap_negative_ttl(message: &mut [u8], cap: u32) {
     }
 }
 
+/// Cap every non-OPT RR header TTL in a validated response (positive or negative)
+/// to `cap` seconds, preserving `SOA.MINIMUM` and leaving responses with
+/// additional `SIG(0)` or `TSIG` records untouched.
+pub fn cap_all_ttls(message: &mut [u8], cap: u32) {
+    if read_u16(message, 4) != Some(1) {
+        return;
+    }
+    let Some(qtype) = skip_name(message, HEADER_LEN).and_then(|end| read_u16(message, end)) else {
+        return;
+    };
+    let Some(records) = response_ttls(message, qtype, true) else {
+        return;
+    };
+    for &offset in records.ttl_offsets.as_slice() {
+        let off = usize::from(offset);
+        let ttl = u32::from_be_bytes(message[off..off + 4].try_into().unwrap());
+        let normalized = if ttl & 0x8000_0000 == 0 { ttl } else { 0 };
+        let capped = normalized.min(cap);
+        if capped != ttl {
+            message[off..off + 4].copy_from_slice(&capped.to_be_bytes());
+        }
+    }
+}
+
 /// Root owner, local 4096-byte receive capacity and no EDNS options.
 pub fn minimal_opt(control: u32) -> [u8; 11] {
     let mut opt = [0, 0, TYPE_OPT as u8, 0x10, 0, 0, 0, 0, 0, 0, 0];
@@ -1495,6 +1519,85 @@ mod tests {
             let mut reply = original.clone();
             cap_negative_ttl(&mut reply, 5);
             assert_eq!(reply, original);
+        }
+    }
+
+    #[test]
+    fn cap_all_ttls_caps_positive_and_negative_while_preserving_soa_minimum_opt_and_signed() {
+        // Positive response with long A (300s), short A (3s), glue A (600s), and OPT with DO=1.
+        let mut positive = question(1, false);
+        positive[2] = 0x81;
+        positive[3] = 0x80;
+        positive[7] = 2;
+        positive[11] = 2;
+        let long_a_ttl = positive.len() + 6;
+        positive.extend_from_slice(&[0xc0, 12, 0, 1, 0, 1, 0, 0, 1, 44, 0, 4, 192, 0, 2, 1]);
+        let short_a_ttl = positive.len() + 6;
+        positive.extend_from_slice(&[0xc0, 12, 0, 1, 0, 1, 0, 0, 0, 3, 0, 4, 192, 0, 2, 2]);
+        let glue_a_ttl = positive.len() + 6;
+        positive.extend_from_slice(&[0xc0, 12, 0, 1, 0, 1, 0, 0, 2, 88, 0, 4, 192, 0, 2, 3]);
+        let opt_start = positive.len();
+        positive.extend_from_slice(&minimal_opt(0x8000));
+        let opt_bytes = positive[opt_start..].to_vec();
+
+        let mut capped = positive.clone();
+        cap_all_ttls(&mut capped, 5);
+        assert_eq!(&capped[long_a_ttl..long_a_ttl + 4], &5u32.to_be_bytes());
+        assert_eq!(&capped[short_a_ttl..short_a_ttl + 4], &3u32.to_be_bytes());
+        assert_eq!(&capped[glue_a_ttl..glue_a_ttl + 4], &5u32.to_be_bytes());
+        assert_eq!(&capped[opt_start..], opt_bytes.as_slice());
+
+        // Sign-bit TTL (RFC 2181 §8) is normalized to 0.
+        let mut sign_bit = positive_response(1, 0x8000_0064, false);
+        let ttl_off = question(1, false).len() + 6;
+        cap_all_ttls(&mut sign_bit, 5);
+        assert_eq!(&sign_bit[ttl_off..ttl_off + 4], &0u32.to_be_bytes());
+
+        // Negative NXDOMAIN with CNAME (600s), SOA RR TTL (3600s), SOA.MINIMUM (1800s), and OPT.
+        let mut negative = negative_response(3600, 1800);
+        negative[3] |= 3;
+        negative[7] = 1;
+        negative[11] = 1;
+        let qend = question(1, false).len();
+        let cname = [0xc0, 12, 0, 5, 0, 1, 0, 0, 2, 88, 0, 4, 1, b'x', 0xc0, 12];
+        negative.splice(qend..qend, cname);
+        let cname_ttl_off = qend + 6;
+        let soa_ttl_off = qend + cname.len() + 6;
+        let soa_min_off = negative.len() - 4;
+        let neg_opt_start = negative.len();
+        negative.extend_from_slice(&minimal_opt(0x8000));
+        let neg_opt_bytes = negative[neg_opt_start..].to_vec();
+
+        let mut capped_neg = negative.clone();
+        cap_all_ttls(&mut capped_neg, 5);
+        assert_eq!(
+            &capped_neg[cname_ttl_off..cname_ttl_off + 4],
+            &5u32.to_be_bytes()
+        );
+        assert_eq!(
+            &capped_neg[soa_ttl_off..soa_ttl_off + 4],
+            &5u32.to_be_bytes()
+        );
+        assert_eq!(
+            &capped_neg[soa_min_off..soa_min_off + 4],
+            &1800u32.to_be_bytes(),
+            "SOA.MINIMUM inside RDATA must remain unchanged"
+        );
+        assert_eq!(&capped_neg[neg_opt_start..], neg_opt_bytes.as_slice());
+
+        // Responses with additional SIG(0) (24) or TSIG (250) must pass through untouched.
+        for base in [
+            positive_response(7, 300, false),
+            negative_response(3600, 1800),
+        ] {
+            for kind in [24u8, 250] {
+                let mut signed = base.clone();
+                signed[11] = 1;
+                signed.extend_from_slice(&[0, 0, kind, 0, 255, 0, 0, 0, 0, 0, 0]);
+                let original = signed.clone();
+                cap_all_ttls(&mut signed, 5);
+                assert_eq!(signed, original);
+            }
         }
     }
 

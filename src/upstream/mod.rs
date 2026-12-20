@@ -15,6 +15,9 @@ use tokio::task::JoinSet;
 /// Includes hedged attempts still running after their client has been answered.
 const MAX_ATTEMPTS: usize = 512;
 const MAX_SYSTEM_ATTEMPTS: usize = 64;
+/// Cap TTLs on outage-driven system DNS fallback replies so the OS cache does
+/// not retain temporary fallback answers past upstream recovery.
+const FALLBACK_TTL_CAP: u32 = 5;
 
 /// How long an upstream may stay silent before the next one is queried in
 /// parallel. Well above a warm DoH/DoH3 round trip, so healthy upstreams
@@ -45,6 +48,7 @@ pub struct Manager {
     pub scoped: Option<watch::Sender<Vec<crate::osdns::ScopedRoute>>>,
     fallback_active: AtomicBool,
     fallback_failed: AtomicBool,
+    recovery_flush: Option<Arc<tokio::sync::Notify>>,
 }
 
 struct Entry {
@@ -156,7 +160,13 @@ impl Manager {
             scoped: None,
             fallback_active: AtomicBool::new(false),
             fallback_failed: AtomicBool::new(false),
+            recovery_flush: None,
         })
+    }
+
+    /// Notify the OS cache flush loop when configured upstreams recover from fallback.
+    pub fn set_recovery_flush(&mut self, flush: Arc<tokio::sync::Notify>) {
+        self.recovery_flush = Some(flush);
     }
 
     /// Replacing the list cancels outstanding retries, even on a route loss.
@@ -427,6 +437,9 @@ impl Manager {
             let fallback_had_failed = self.fallback_failed.swap(false, Ordering::Relaxed);
             if fallback_was_active {
                 log::info!("configured DNS upstreams recovered; system fallback inactive");
+                if let Some(flush) = &self.recovery_flush {
+                    flush.notify_one();
+                }
             } else if fallback_had_failed {
                 log::info!("configured DNS upstreams recovered after a SERVFAIL episode");
             }
@@ -504,14 +517,17 @@ impl Manager {
                 result = tokio::time::timeout(Duration::from_secs(2), attempt) => result,
             };
             match result {
-                Ok(Ok(response)) => {
+                Ok(Ok(mut response)) => {
                     // legacy::query already checks the ID and question, including TCP retries.
                     if response[3] & 0x0f == 2 {
                         log::debug!("system DNS fallback {server}: SERVFAIL");
                         continue;
                     }
-                    if track_fallback && self.fallback_failed.swap(false, Ordering::Relaxed) {
-                        log::info!("system DNS fallback recovered");
+                    if track_fallback {
+                        crate::wire::cap_all_ttls(&mut response, FALLBACK_TTL_CAP);
+                        if self.fallback_failed.swap(false, Ordering::Relaxed) {
+                            log::info!("system DNS fallback recovered");
+                        }
                     }
                     return Some(response);
                 }
@@ -856,6 +872,140 @@ mod tests {
         assert!(!manager.fallback_failed.load(Ordering::Relaxed));
         responder.await.unwrap();
         drop(dead);
+    }
+
+    #[tokio::test]
+    async fn fallback_caps_positive_and_negative_ttls_and_recovery_notifies_flush() {
+        let primary_down = Arc::new(AtomicBool::new(true));
+        let primary = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let primary_addr = primary.local_addr().unwrap();
+        let primary_flag = primary_down.clone();
+        let primary_task = tokio::spawn(async move {
+            let mut buf = [0u8; 512];
+            while let Ok((n, peer)) = primary.recv_from(&mut buf).await {
+                if primary_flag.load(Ordering::Relaxed) {
+                    continue;
+                }
+                let mut reply = buf[..n].to_vec();
+                reply[2] |= 0x80;
+                reply[3] |= 0x80;
+                reply[7] = 1;
+                reply
+                    .extend_from_slice(&[0xc0, 12, 0, 1, 0, 1, 0, 0, 1, 44, 0, 4, 198, 51, 100, 1]);
+                let _ = primary.send_to(&reply, peer).await;
+            }
+        });
+
+        let fallback = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let fallback_addr = fallback.local_addr().unwrap();
+        let fallback_task = tokio::spawn(async move {
+            let mut buf = [0u8; 512];
+            while let Ok((n, peer)) = fallback.recv_from(&mut buf).await {
+                let mut reply = buf[..n].to_vec();
+                reply[2] |= 0x80;
+                reply[3] |= 0x80;
+                if reply[13] == b'n' {
+                    // Negative NXDOMAIN with SOA RR TTL = 3600s and SOA.MINIMUM = 1800s.
+                    reply[3] |= 3;
+                    reply[9] = 1;
+                    reply.extend_from_slice(&[
+                        0xc0, 12, 0, 6, 0, 1, 0, 0, 14, 16, 0, 24, 0xc0, 12, 0xc0, 12,
+                    ]);
+                    reply.extend_from_slice(&[0; 16]);
+                    reply.extend_from_slice(&1800u32.to_be_bytes());
+                } else {
+                    // Positive A record with TTL = 300s.
+                    reply[7] = 1;
+                    reply.extend_from_slice(&[
+                        0xc0, 12, 0, 1, 0, 1, 0, 0, 1, 44, 0, 4, 192, 0, 2, 9,
+                    ]);
+                }
+                let _ = fallback.send_to(&reply, peer).await;
+            }
+        });
+
+        let flush = Arc::new(tokio::sync::Notify::new());
+        let mut manager = Manager::new(
+            vec![test_upstream("primary", primary_addr, 30)],
+            &[],
+            vec![fallback_addr],
+        )
+        .unwrap();
+        manager.set_recovery_flush(flush.clone());
+
+        let pos_q = [
+            0x12, 0x34, 0x01, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 1, b'p', 0, 0,
+            1, 0, 1,
+        ];
+        let neg_q = [
+            0x12, 0x35, 0x01, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 1, b'n', 0, 0,
+            1, 0, 1,
+        ];
+
+        // Intentional SplitTarget::System queries must keep their original 300s TTL.
+        let split = manager
+            .forward_split(&Bytes::copy_from_slice(&pos_q), false, SplitTarget::System)
+            .await
+            .unwrap();
+        assert_eq!(
+            &split.bytes[pos_q.len() + 6..pos_q.len() + 10],
+            &300u32.to_be_bytes()
+        );
+        assert!(!manager.fallback_active.load(Ordering::Relaxed));
+
+        // Outage fallback caps both positive (300 -> 5s) and negative SOA TTL (3600 -> 5s)
+        // while leaving SOA.MINIMUM (1800s) untouched.
+        let fb_pos = manager.forward(&pos_q, false).await.unwrap();
+        assert_eq!(
+            &fb_pos[pos_q.len() + 6..pos_q.len() + 10],
+            &FALLBACK_TTL_CAP.to_be_bytes()
+        );
+        assert!(manager.fallback_active.load(Ordering::Relaxed));
+
+        let fb_neg = manager.forward(&neg_q, false).await.unwrap();
+        assert_eq!(
+            &fb_neg[neg_q.len() + 6..neg_q.len() + 10],
+            &FALLBACK_TTL_CAP.to_be_bytes()
+        );
+        assert_eq!(
+            &fb_neg[fb_neg.len() - 4..],
+            &1800u32.to_be_bytes(),
+            "SOA.MINIMUM must stay intact on fallback replies"
+        );
+        assert!(
+            tokio::time::timeout(Duration::ZERO, flush.notified())
+                .await
+                .is_err(),
+            "flush must not fire before primary recovery"
+        );
+
+        // Once the configured upstream answers again, fallback clears, original TTL is
+        // preserved, and recovery_flush is notified exactly once.
+        primary_down.store(false, Ordering::Relaxed);
+        let recovered = manager.forward(&pos_q, false).await.unwrap();
+        assert_eq!(
+            &recovered[pos_q.len() + 6..pos_q.len() + 10],
+            &300u32.to_be_bytes()
+        );
+        assert!(!manager.fallback_active.load(Ordering::Relaxed));
+        tokio::time::timeout(Duration::from_secs(1), flush.notified())
+            .await
+            .expect("recovery from fallback must trigger an OS cache flush");
+
+        // Subsequent normal queries do not spuriously trigger another flush.
+        let steady = manager.forward(&pos_q, false).await.unwrap();
+        assert_eq!(
+            &steady[pos_q.len() + 6..pos_q.len() + 10],
+            &300u32.to_be_bytes()
+        );
+        assert!(
+            tokio::time::timeout(Duration::ZERO, flush.notified())
+                .await
+                .is_err()
+        );
+
+        primary_task.abort();
+        fallback_task.abort();
     }
 
     fn test_upstream(name: &str, addr: SocketAddr, timeout_ms: u64) -> Upstream {
