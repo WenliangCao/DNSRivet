@@ -537,6 +537,47 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "manual bootstrap candidate ordering benchmark"]
+    fn benchmark_candidate_order() {
+        use std::hint::black_box;
+        use std::time::Instant;
+        for count in [2, 8, 16, 32, 64, 128, 256, 1024, 4096] {
+            for distinct in [count, count.min(4)] {
+                let input: Vec<_> = (0..count)
+                    .map(|i| {
+                        let ix = i % distinct;
+                        if ix % 2 == 0 {
+                            IpAddr::V6(Ipv6Addr::from(ix as u128))
+                        } else {
+                            IpAddr::V4(Ipv4Addr::from(ix as u32))
+                        }
+                    })
+                    .collect();
+                let mut ips = Vec::with_capacity(count);
+                let repeats = (100_000 / count).max(8);
+                let mut times = [0.; 7];
+                for time in &mut times {
+                    let start = Instant::now();
+                    for _ in 0..repeats {
+                        ips.clone_from(&input);
+                        order_candidates(black_box(&mut ips));
+                        assert_eq!(black_box(&ips).len(), distinct);
+                    }
+                    *time = start.elapsed().as_nanos() as f64 / repeats as f64;
+                }
+                times.sort_by(f64::total_cmp);
+                println!(
+                    "addresses={count} distinct={distinct} median={:.1} ns",
+                    times[3]
+                );
+                if distinct == count && count <= 4 {
+                    break;
+                }
+            }
+        }
+    }
+
+    #[test]
     fn verify_candidate_order() {
         // Every word of length 0..=7 over two IPv4 and two IPv6 addresses.
         let addresses = [
