@@ -9,6 +9,7 @@ use crate::config::{Config, SplitRule, SplitTarget};
 use crate::osdns::ScopedRoute;
 use crate::upstream::Manager;
 use crate::wire;
+use bytes::Bytes;
 use cache::Cache;
 use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
@@ -346,7 +347,7 @@ async fn udp_loop(sock: Arc<UdpSocket>, resolver: Arc<Resolver>) {
             });
             continue;
         };
-        let query = query.to_vec();
+        let query = Bytes::copy_from_slice(query);
         let resolver = resolver.clone();
         tokio::spawn(async move {
             let response = miss
@@ -477,7 +478,7 @@ async fn serve_tcp(
         };
         if let Some(miss) = lookup_tcp(&query, &mut response) {
             let resolver = resolver.clone();
-            let query = std::mem::take(&mut query);
+            let query = Bytes::from(std::mem::take(&mut query));
             pending.spawn(async move {
                 let reply = miss
                     .forward(&resolver.manager, &resolver.cache, &query, true)
@@ -648,7 +649,10 @@ async fn resolve_query(
 ) -> Vec<u8> {
     let mut response = Vec::new();
     match lookup(manager, cache, rules, query, client_tcp, &mut response) {
-        Some(miss) => miss.forward(manager, cache, query, client_tcp).await,
+        Some(miss) => {
+            miss.forward(manager, cache, &Bytes::copy_from_slice(query), client_tcp)
+                .await
+        }
         None => response,
     }
 }
@@ -658,7 +662,7 @@ impl Miss {
         &self,
         manager: &Manager,
         cache: &Cache,
-        query: &[u8],
+        query: &Bytes,
         client_tcp: bool,
     ) -> Vec<u8> {
         let _fill = match self.meta.as_ref().map(|meta| cache.begin_fill(meta)) {
@@ -815,7 +819,7 @@ mod tests {
             Cache::new(true, 1),
             Arc::new(Semaphore::new(1)),
         );
-        let query = named_a_query(0, &[b"bench", b"invalid"]);
+        let query = Bytes::from(named_a_query(0, &[b"bench", b"invalid"]));
         let miss = lookup(
             &resolver.manager,
             &resolver.cache,
@@ -1668,7 +1672,7 @@ mod tests {
             Cache::new(true, 4),
             Arc::new(Semaphore::new(1)),
         );
-        let query = named_a_query(7, &[b"host", b"corp"]);
+        let query = Bytes::from(named_a_query(7, &[b"host", b"corp"]));
         let vpn = ScopedRoute {
             suffix: "corp".into(),
             interface: std::num::NonZeroU32::new(nix::net::if_::if_nametoindex("lo0").unwrap()),
@@ -2011,7 +2015,10 @@ mod tests {
         let stale = lookup(&manager, &cache, &rules, &corp, false, &mut Vec::new()).unwrap();
         cache.invalidate();
         assert_eq!(
-            stale.forward(&manager, &cache, &corp, false).await[3] & 15,
+            stale
+                .forward(&manager, &cache, &Bytes::from(corp), false)
+                .await[3]
+                & 15,
             2
         );
         assert_eq!(hits.load(Ordering::Relaxed), 3);

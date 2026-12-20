@@ -934,14 +934,14 @@ mod tests {
         };
         let manager = Manager::new(vec![upstream], &[], Vec::new()).unwrap();
         let message = encrypted_test_query(0);
-        let query = message.to_vec().unwrap();
+        let query = bytes::Bytes::from(message.to_vec().unwrap());
         let request = crate::upstream::Request::new(&query, true).unwrap();
         // The task body must be measured too: moving work into a spawned task
         // must not make this guard pass while the actual attempt grows.
         for (name, size) in [
             (
                 "forward",
-                std::mem::size_of_val(&manager.forward(&query, false)),
+                std::mem::size_of_val(&manager.forward_answer(&query, false)),
             ),
             (
                 "attempt",
@@ -1166,12 +1166,17 @@ mod tests {
             let (mut backup, second) = test_manager(TestTransport::default()).await;
             manager.entries.append(&mut backup.entries);
             tokio::spawn(async move {
-                let query = encrypted_test_query(padding).to_vec().unwrap();
+                let query = bytes::Bytes::from(encrypted_test_query(padding).to_vec().unwrap());
                 let mut times = [0.; 7];
                 for time in &mut times {
                     let start = Instant::now();
                     for _ in 0..5_000 {
-                        black_box(manager.forward(black_box(&query), false).await.unwrap());
+                        black_box(
+                            manager
+                                .forward_answer(black_box(&query), false)
+                                .await
+                                .unwrap(),
+                        );
                     }
                     *time = start.elapsed().as_nanos() as f64 / 5000.;
                 }
@@ -1205,15 +1210,15 @@ mod tests {
                 // Production queries run in spawned tasks, not in block_on's
                 // root future. The latter adds an artificial reactor poll per reply.
                 tokio::spawn(async move {
-                    let query = encrypted_test_query(padding).to_vec().unwrap();
+                    let query = bytes::Bytes::from(encrypted_test_query(padding).to_vec().unwrap());
                     for _ in 0..1000 {
-                        black_box(manager.forward(&query, false).await.unwrap());
+                        black_box(manager.forward_answer(&query, false).await.unwrap());
                     }
                     let mut samples = [0.0; 7];
                     for sample in &mut samples {
                         let started = Instant::now();
                         for _ in 0..20_000 {
-                            black_box(manager.forward(black_box(&query), false).await.unwrap());
+                            black_box(manager.forward_answer(black_box(&query), false).await.unwrap());
                         }
                         *sample = started.elapsed().as_nanos() as f64 / 20_000.0;
                     }

@@ -31,6 +31,8 @@ CONTROLS = {
         'alias_conflicts': ('&& previous != answer', '&& false'),
     },
     'upstream/mod': {
+        'request_storage': ('Cow::Owned(self.bytes.into_owned())',
+                            'Cow::Owned(Bytes::copy_from_slice(&self.bytes))'),
         'saturated_dispatch': ('has_encrypted: needs_tls,', 'has_encrypted: false,'),
     },
     'upstream/legacy': {

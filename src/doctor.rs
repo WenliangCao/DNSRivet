@@ -141,10 +141,10 @@ async fn probe(config: Config, lines: &mut Vec<String>) -> Result<bool, String> 
     let protocols: Vec<_> = config.upstreams.iter().map(|up| up.proto).collect();
     let manager = Manager::new(config.upstreams, &config.listeners, Vec::new())?;
     let mut failed = false;
+    let probe = bytes::Bytes::from_static(crate::probe::QUERY);
     for (index, (key, proto)) in config.upstream_keys.iter().zip(protocols).enumerate() {
         let start = Instant::now();
-        let request =
-            manager.forward_split(crate::probe::QUERY, true, SplitTarget::Upstream(index));
+        let request = manager.forward_split(&probe, true, SplitTarget::Upstream(index));
         let result = match tokio::time::timeout(PROBE_LIMIT, request).await {
             Err(_) => "timeout",
             Ok(None) => "no valid response (check transport, bootstrap and self-loops)",
