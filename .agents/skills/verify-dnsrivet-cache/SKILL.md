@@ -28,10 +28,16 @@ Run the Z3 command in [verification/README.md](../../../verification/README.md) 
   It proves the induction step and composition of saturating age adjustments.
   Compare the formula with get_into_at and wire::adjust_ttls on every change.
   Z3 does not interpret Rust, classify records, or prove the clock monotone.
+* verify_cached_udp_truncation compares get_into_at via cached_reply with
+  the normalized full answer and wire::truncate_to. The 1,200 combinations
+  cover two names, five EDNS/DO/OPT states, six answer counts, ten advertised
+  sizes and both transports. An exact-size answer must remain complete.
+  A comparison using >= would force an unnecessary TCP retry. This fixture
+  uses cacheable A answers, with a single plain question and no EDNS options.
 
 ## Maintenance
 
-Last checked against 57bcf69 on macOS with huacnlee/cargo 0.103.0-3.
+Last checked against 9db5da9 on macOS with huacnlee/cargo 0.103.0-3.
 If a check fails, replay the failing trace on unmodified production code.
 Compare the oracle with the protocol and the documented bounds. Preserve a
 real counterexample. If behavior intentionally changes, update the oracle,

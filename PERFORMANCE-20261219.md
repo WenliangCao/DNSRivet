@@ -5,10 +5,9 @@ from a checked-in command and reports a median over repeated process runs.
 
 ## End to end loopback comparison
 
-The baseline binary is commit a2f37e8. The runtime candidate is commit 7d2fddb.
+The baseline binary is commit a2f37e8. The initial comparison uses 7d2fddb.
 It contains the production hot-path changes, vectored UDP payloads and shared
-immutable query storage. The benchmark tooling is in later commits and does not
-change the release binary. Measurements ran on an Apple MacBook Air M5, arm64,
+immutable query storage. The separate truncation series uses 9db5da9. Measurements ran on an Apple MacBook Air M5, arm64,
 macOS 27.4, with huacnlee/cargo 0.103.0-3. The Python responder ran on loopback.
 Binary order alternated in seven process runs. Each process sent 12,000 queries.
 
@@ -22,7 +21,7 @@ Binary order alternated in seven process runs. Each process sent 12,000 queries.
 
 CPU is daemon CPU time per query, including startup and shutdown amortized over
 the workload. RSS is sampled just after the load, before daemon shutdown.
-The [440 process observations](verification/loopback.csv) include the primary
+The [521 process observations](verification/loopback.csv) include the primary
 comparison below and an earlier independent repeat. The TCP test uses batches
 of up to 32 requests per persistent connection. Latency starts at the batch
 write and ends with each complete answer. Calculate each column separately
@@ -74,6 +73,42 @@ load generator. It is useful for separating daemon work from client scheduling.
 | 1 | 53,181 | 56,291 | +5.8% | 25.04 | 24.46 |
 | 32 | 212,908 | 212,514 | -0.2% | 161.08 | 162.25 |
 | 128 | 212,260 | 212,186 | -0.03% | 627.96 | 627.46 |
+
+### Large cached answers sent to 512-byte UDP clients
+
+The `truncated` mode warms the cache with a 4,031-byte answer through a 4,096-byte
+EDNS query, then sends the same key with a 512-byte EDNS limit. The candidate
+constructs the TC reply from the normalized question and a minimal OPT instead
+of copying and scanning all 250 records. The command below produced 81 process
+observations, with order alternating across nine samples.
+
+    python3 scripts/benchmark-local.py \
+      --binary candidate=/path/to/9db5da9 \
+      --binary baseline=/path/to/a2f37e8 \
+      --binary prior=/path/to/7d2fddb \
+      --mode truncated --concurrency 1 32 128 \
+      --queries 60000 --samples 9 --json truncated-all.json
+
+| Clients | Baseline QPS | Candidate QPS | Change | Baseline p99 us | Candidate p99 us | Candidate CPU us/query |
+| ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 1 | 59,943 | 55,776 | -7.0% | 26.50 | 23.96 | 7.801 |
+| 32 | 167,042 | 215,675 | +29.1% | 205.62 | 159.58 | 5.281 |
+| 128 | 166,326 | 215,586 | +29.6% | 831.21 | 620.67 | 5.278 |
+
+The single-client row is slower in this fixed-window loopback run and is retained as
+measured. At 32 and 128 clients the candidate reduces p99 by 22% and 25% respectively.
+CPU per query drops by about 20%. Median RSS grows by 32 and 48 KiB. The prior
+candidate rows are in the CSV to isolate this change from the earlier branch.
+
+Run the in-process benchmark on b3d7ddf and 9db5da9 with seven samples of 20,000 iterations.
+
+    cargo -V | grep -F huacnlee/cargo && cargo test --release --locked --bin dnsrivet benchmark_cached_reply -- --ignored --nocapture --test-threads 1
+
+For 250 records and a 512-byte UDP limit, the median changed from 99.3 to 43.6
+ns without EDNS and from 1,121.8 to 45.3 ns with EDNS. Full TCP replies still copy the packet. With EDNS,
+the TCP medians were 82.3 and 84.4 ns. A bounded property compares the direct path
+against `wire::truncate_to` for 1,200 combinations and includes the exact-limit
+boundary.
 
 ## Memory and admission measurements
 
@@ -147,11 +182,11 @@ latency.
 
 ## Correctness and formal checks
 
-At 7d2fddb, 289 unit tests, 7 configuration tests and 9 packaging tests passed.
-The default run skips 12 benchmarks and a read-only live macOS check. The verification runner
-passes 23 production properties. Every property has an independent negative
+At 9db5da9, 290 unit tests, 7 configuration tests and 9 packaging tests passed.
+The default run skips 13 benchmarks and a read-only live macOS check. The verification runner
+passes 24 production properties. Every property has an independent negative
 control. The full negative run changes one production operation at a time in an
-isolated source copy and all 23 mutations fail. Three Z3 arithmetic properties
+isolated source copy and all 24 mutations fail. Three Z3 arithmetic properties
 also pass with satisfiable negative controls.
 
 Run the checks from the repository root.
@@ -166,7 +201,8 @@ boundaries and partial writes, DNS key and suffix boundaries, UDP transaction
 identity, shared immutable query storage and every tested vectored payload
 length, bootstrap ordering and reset publication, encrypted connection
 generations and cooldown route checks, saturated mixed transport admission,
-41,371 readiness probe answer sequences and macOS DNS restoration. The project
+41,371 readiness probe answer sequences, direct cached UDP truncation for 1,200
+combinations, and macOS DNS restoration. The project
 skills under .agents/skills/verify-dnsrivet-* state each bound and counterexample.
 
 The checks do not prove arbitrary client counts, weak memory, every kernel packet

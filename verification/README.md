@@ -18,7 +18,7 @@ output. No privileged networking or system DNS changes are required.
 
 | Subsystem guide | Argument for an individual run | Main bounds |
 | --- | --- | --- |
-| [Cache](../.agents/skills/verify-dnsrivet-cache/SKILL.md) | proxy/cache | 720 ownership traces, 576 transitions, 7,986 timing traces |
+| [Cache](../.agents/skills/verify-dnsrivet-cache/SKILL.md) | proxy/cache | 720 ownership traces, 576 transitions, 7,986 timing traces, 1,200 reply comparisons |
 | [Proxy](../.agents/skills/verify-dnsrivet-proxy/SKILL.md) | proxy/mod | 65,536 length fields and every cut of selected frames |
 | [DNS](../.agents/skills/verify-dnsrivet-wire/SKILL.md) | wire | 75,776 question comparisons, 4,665 route cases |
 | [Probe](../.agents/skills/verify-dnsrivet-probe/SKILL.md) | probe | 41,371 ordered A/CNAME replies |
