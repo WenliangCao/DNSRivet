@@ -1,11 +1,17 @@
 //! Refresh runtime resolvers without changing the DNS restoration snapshot.
+//!
+//! Uses Darwin `AF_ROUTE` and `kqueue(EVFILT_VNODE)` notifications for sub-100ms
+//! reaction to route, interface, VPN, and DNS configuration changes, paired with
+//! `/private/var/run/resolv.conf` fingerprint filtering and a 60s safety-net check.
 
-use super::Resolver;
+use super::{Resolver, events};
+use crate::metrics::Metrics;
 use crate::osdns::ScopedRoute;
 use crate::upstream::encrypted::route_source;
 use std::net::{IpAddr, SocketAddr};
+use std::path::Path;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tokio::task::JoinSet;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -152,6 +158,26 @@ impl Discovery {
     }
 }
 
+/// Coalesce rapid kernel routing/interface bursts (Wi-Fi roam, DHCP + RA, VPN bring-up).
+const KERNEL_EVENT_DEBOUNCE: Duration = Duration::from_millis(75);
+/// Low-frequency safety backstop when `AF_ROUTE` is active: catches rare kernel
+/// route-socket buffer drops (`ENOBUFS`) or sleep edge cases at 60x lower wakeup
+/// rate than 1 Hz polling, without spawning subprocesses unless state changed.
+const SAFETY_CHECK_INTERVAL: Duration = Duration::from_secs(60);
+/// Fallback poll cadence used only if `AF_ROUTE` cannot open.
+const FALLBACK_POLL_INTERVAL: Duration = Duration::from_secs(1);
+/// Fallback scoped-DNS scan cadence used only if `VnodeWatcher` cannot open.
+const FALLBACK_SCOPED_REFRESH: Duration = Duration::from_secs(15);
+const RESOLV_CONF_DIR: &str = "/private/var/run";
+const RESOLV_CONF_PATH: &str = "/private/var/run/resolv.conf";
+
+async fn wait_optional_deadline(deadline: Option<Instant>) {
+    match deadline {
+        Some(at) => tokio::time::sleep_until(at.into()).await,
+        None => std::future::pending().await,
+    }
+}
+
 pub(super) async fn refresh_loop(
     listeners: Vec<SocketAddr>,
     resolver: Arc<Resolver>,
@@ -166,8 +192,32 @@ pub(super) async fn refresh_loop(
         due: retry.then_some(Duration::ZERO),
         ..Discovery::default()
     };
-    let mut interval = tokio::time::interval(Duration::from_secs(1));
-    interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    let route_watcher = match events::RouteWatcher::open() {
+        Ok(w) => {
+            log::debug!("route monitor: event-driven AF_ROUTE active (60s safety backstop)");
+            Some(w)
+        }
+        Err(err) => {
+            log::warn!("AF_ROUTE unavailable ({err}); falling back to 1s route polling");
+            None
+        }
+    };
+    let dns_vnode = if options.vpn || options.nat64 {
+        match events::VnodeWatcher::watch(Path::new(RESOLV_CONF_DIR)) {
+            Ok(w) => {
+                log::debug!("scoped DNS monitor: event-driven kqueue VNODE on resolv.conf active");
+                Some(w)
+            }
+            Err(err) => {
+                log::debug!("kqueue VNODE on {RESOLV_CONF_DIR} unavailable: {err}");
+                None
+            }
+        }
+    } else {
+        None
+    };
+    let mut last_resolv = events::file_fingerprint(Path::new(RESOLV_CONF_PATH));
+
     let mut probes = JoinSet::new();
     let mut generation = 0;
     let mut scoped = JoinSet::new();
@@ -184,26 +234,114 @@ pub(super) async fn refresh_loop(
         suspend(&resolver, route, options);
     }
     let mut link_generation = 0;
-    // Recheck local DNS independently of default route changes.
-    const SCOPED_REFRESH: Duration = Duration::from_secs(15);
-    let mut next_scan = crate::ttl_now() + SCOPED_REFRESH;
+    let mut next_scan: Option<Duration> = if (options.vpn || options.nat64) && dns_vnode.is_none() {
+        Some(crate::ttl_now() + FALLBACK_SCOPED_REFRESH)
+    } else {
+        None
+    };
+    let mut debounce_until: Option<Instant> = None;
+    let check_cadence = if route_watcher.is_some() {
+        SAFETY_CHECK_INTERVAL
+    } else {
+        FALLBACK_POLL_INTERVAL
+    };
+    let mut safety_tick = Instant::now() + check_cadence;
+
     loop {
-        // At most one blocking probe. Keep observing while networksetup runs.
+        let now_ttl = crate::ttl_now();
+        let now_inst = Instant::now();
+        let mut next_timer = safety_tick;
+        if let Some(at) = debounce_until {
+            next_timer = next_timer.min(at);
+        }
+        if probes.is_empty()
+            && let Some(due) = discovery.due
+        {
+            next_timer = next_timer.min(now_inst + due.saturating_sub(now_ttl));
+        }
+        if scoped.is_empty()
+            && let Some(due) = next_scan
+        {
+            next_timer = next_timer.min(now_inst + due.saturating_sub(now_ttl));
+        }
+
         let mut scan = None;
-        let result = tokio::select! {
+        let mut probe_result = None;
+        let mut kernel_event = false;
+
+        tokio::select! {
             result = scoped.join_next(), if !scoped.is_empty() => {
                 scan = result;
-                None
             }
-            _ = interval.tick() => None,
-            result = probes.join_next(), if !probes.is_empty() => result,
-        };
+            result = probes.join_next(), if !probes.is_empty() => {
+                probe_result = result;
+            }
+            ev = async {
+                match &route_watcher {
+                    Some(w) => w.wait_change().await,
+                    None => std::future::pending().await,
+                }
+            } => {
+                if ev.is_ok() {
+                    Metrics::inc(&resolver.metrics.kernel_route_events);
+                    kernel_event = true;
+                }
+            }
+            ev = async {
+                match &dns_vnode {
+                    Some(w) => w.wait_change().await,
+                    None => std::future::pending().await,
+                }
+            } => {
+                if ev.is_ok() {
+                    // Filter unrelated `/private/var/run` churn (pid/sock files):
+                    // only react when `resolv.conf` actually changed.
+                    let current = events::file_fingerprint(Path::new(RESOLV_CONF_PATH));
+                    if current != last_resolv {
+                        last_resolv = current;
+                        Metrics::inc(&resolver.metrics.kernel_vnode_events);
+                        if options.vpn || options.nat64 {
+                            next_scan = Some(Duration::ZERO);
+                        }
+                        kernel_event = true;
+                    } else {
+                        continue;
+                    }
+                }
+            }
+            () = wait_optional_deadline(Some(next_timer)) => {
+                let now = Instant::now();
+                if debounce_until.is_some_and(|at| now >= at) {
+                    debounce_until = None;
+                }
+                if now >= safety_tick {
+                    safety_tick = now + check_cadence;
+                    // On the 60s safety tick, also check if resolv.conf moved without an event.
+                    if options.vpn || options.nat64 {
+                        let current = events::file_fingerprint(Path::new(RESOLV_CONF_PATH));
+                        if current != last_resolv {
+                            last_resolv = current;
+                            next_scan = Some(Duration::ZERO);
+                        }
+                    }
+                }
+            }
+        }
+
+        if kernel_event {
+            if debounce_until.is_none() {
+                debounce_until = Some(Instant::now() + KERNEL_EVENT_DEBOUNCE);
+            }
+            continue;
+        }
+
         let route = Route::current();
         let moved = discovery.observe(route);
         if moved {
             resolver.manager.set_system_fallback(Vec::new());
+            resolver.manager.notify_route_change();
             resolver.route_changed();
-            log::info!("route changed; previous system DNS retired");
+            log::info!("route changed; previous system DNS retired and in-flight queries woken");
         }
         let current_links = tunnel_links();
         let now = crate::ttl_now();
@@ -211,7 +349,9 @@ pub(super) async fn refresh_loop(
             links = current_links;
             link_generation += 1;
             suspend(&resolver, route, options);
-            next_scan = Duration::ZERO;
+            if options.vpn || options.nat64 {
+                next_scan = Some(Duration::ZERO);
+            }
         }
         if let Some(scan) = scan
             && scoped_generation == link_generation
@@ -226,9 +366,9 @@ pub(super) async fn refresh_loop(
         if let Some(active) = &resolver.manager.scoped
             && links.is_some()
             && scoped.is_empty()
-            && now >= next_scan
+            && next_scan.is_some_and(|due| now >= due)
         {
-            next_scan = now + SCOPED_REFRESH;
+            next_scan = dns_vnode.is_none().then_some(now + FALLBACK_SCOPED_REFRESH);
             scoped_generation = link_generation;
             let listeners = listeners.clone();
             let known: Vec<_> = active
@@ -239,7 +379,7 @@ pub(super) async fn refresh_loop(
                 .collect();
             scoped.spawn_blocking(move || discover(route, &listeners, options, &known));
         }
-        if let Some(result) = result
+        if let Some(result) = probe_result
             && generation == discovery.generation
         {
             match result {

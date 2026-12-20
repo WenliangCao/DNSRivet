@@ -16,6 +16,8 @@ pub struct Metrics {
     pub servfail_sent: AtomicU64,
     pub local_errors: AtomicU64,
     pub dropped_inflight: AtomicU64,
+    pub kernel_route_events: AtomicU64,
+    pub kernel_vnode_events: AtomicU64,
 }
 
 impl Default for Metrics {
@@ -38,6 +40,8 @@ impl Metrics {
             servfail_sent: AtomicU64::new(0),
             local_errors: AtomicU64::new(0),
             dropped_inflight: AtomicU64::new(0),
+            kernel_route_events: AtomicU64::new(0),
+            kernel_vnode_events: AtomicU64::new(0),
         }
     }
 
@@ -64,6 +68,8 @@ impl Metrics {
             servfail_sent: load(&self.servfail_sent),
             local_errors: load(&self.local_errors),
             dropped_inflight: load(&self.dropped_inflight),
+            kernel_route_events: load(&self.kernel_route_events),
+            kernel_vnode_events: load(&self.kernel_vnode_events),
         }
     }
 }
@@ -81,6 +87,8 @@ pub struct Snapshot {
     pub servfail_sent: u64,
     pub local_errors: u64,
     pub dropped_inflight: u64,
+    pub kernel_route_events: u64,
+    pub kernel_vnode_events: u64,
 }
 
 impl Snapshot {

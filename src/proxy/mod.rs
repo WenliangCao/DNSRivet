@@ -1,6 +1,7 @@
 //! UDP + TCP DNS listener loops feeding the cache and upstream manager.
 
 mod cache;
+mod events;
 mod network;
 
 pub(crate) use network::Route;
@@ -14,7 +15,7 @@ use crate::wire;
 use bytes::Bytes;
 use cache::Cache;
 use std::net::{IpAddr, SocketAddr};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::sync::Arc;
 #[cfg(test)]
@@ -40,6 +41,8 @@ const TCP_IDLE_TIMEOUT: Duration = Duration::from_secs(10);
 
 const WATCHDOG_INTERVAL: Duration = Duration::from_secs(120);
 const WATCHDOG_SLOW_INTERVAL: Duration = Duration::from_secs(1800);
+/// Coalesce macOS atomic `preferences.plist` writes before reading back.
+const WATCHDOG_VNODE_DEBOUNCE: Duration = Duration::from_millis(150);
 /// A reassert followed by renewed drift within this many ticks counts as one
 /// flap strike; this many strikes switch to the slow cadence.
 const FLAP_WINDOW_TICKS: u32 = 3;
@@ -171,14 +174,37 @@ async fn watchdog_loop(server: IpAddr, resolver: Arc<Resolver>) {
         log::info!("takeover watchdog inactive: not running as root");
         return;
     }
+    let prefs_watcher =
+        events::VnodeWatcher::watch(Path::new("/Library/Preferences/SystemConfiguration")).ok();
+    if prefs_watcher.is_some() {
+        log::debug!("takeover watchdog: kqueue VNODE active on SystemConfiguration");
+    }
     let mut interval = tokio::time::interval(WATCHDOG_INTERVAL);
     interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     let mut ticks_since_reassert: Option<u32> = None;
     let mut flap_strikes = 0u32;
     let mut slow_mode = false;
     let mut last_stamp = None;
+    let mut first = true;
     loop {
-        interval.tick().await;
+        if first {
+            first = false;
+            interval.tick().await;
+        } else {
+            let vnode_triggered = tokio::select! {
+                _ = interval.tick() => false,
+                ev = async {
+                    match &prefs_watcher {
+                        Some(w) if !slow_mode => w.wait_change().await,
+                        _ => std::future::pending().await,
+                    }
+                } => ev.is_ok(),
+            };
+            if vnode_triggered {
+                Metrics::inc(&resolver.metrics.kernel_vnode_events);
+                tokio::time::sleep(WATCHDOG_VNODE_DEBOUNCE).await;
+            }
+        }
         let stamp = crate::osdns::watchdog_stamp();
         if stamp.is_some() && stamp == last_stamp {
             if record_stable_tick(&mut ticks_since_reassert, &mut flap_strikes, &mut slow_mode) {

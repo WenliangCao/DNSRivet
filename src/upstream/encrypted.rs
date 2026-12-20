@@ -350,6 +350,7 @@ impl std::fmt::Display for RequestError {
 #[derive(Debug)]
 pub(super) enum SendFailure {
     Deadline,
+    RouteChanged,
     Transport(&'static str),
     Request(RequestError),
 }
@@ -438,6 +439,7 @@ pub struct Channel {
     state: std::sync::Mutex<Slot<Connection>>,
     dial_lock: Mutex<()>,
     probing_gen: AtomicU64,
+    route_epoch: tokio::sync::watch::Receiver<u64>,
 }
 
 impl Channel {
@@ -446,6 +448,7 @@ impl Channel {
         tls: Arc<rustls::ClientConfig>,
         bootstrap: Arc<Bootstrap>,
         deny: Arc<Vec<SocketAddr>>,
+        route_epoch: tokio::sync::watch::Receiver<u64>,
     ) -> Self {
         Self {
             up,
@@ -455,6 +458,7 @@ impl Channel {
             state: std::sync::Mutex::new(Slot::default()),
             dial_lock: Mutex::new(()),
             probing_gen: AtomicU64::new(NO_PIONEER),
+            route_epoch,
         }
     }
 
@@ -481,10 +485,21 @@ impl Channel {
             guard.claim(self.state.lock().unwrap().generation);
         }
         let mut lease = self.acquire(deadline).await?;
+        let mut route_rx = self.route_epoch.clone();
+        route_rx.borrow_and_update();
         let mut retried = false;
         loop {
             guard.claim(lease.generation);
-            match send(&lease.exchange, query, deadline).await {
+            let result = if !retried {
+                tokio::select! {
+                    biased;
+                    res = send(&lease.exchange, query, deadline) => res,
+                    () = wait_for_stale_route(&mut route_rx, &lease) => Err(SendFailure::RouteChanged),
+                }
+            } else {
+                send(&lease.exchange, query, deadline).await
+            };
+            match result {
                 Ok(buffer) => {
                     let mut state = self.state.lock().unwrap();
                     if state.generation == lease.generation {
@@ -493,6 +508,25 @@ impl Channel {
                     return Ok(buffer);
                 }
                 Err(SendFailure::Request(err)) => return Err(err.to_string()),
+                Err(SendFailure::RouteChanged) => {
+                    self.state.lock().unwrap().fail(lease.generation, false);
+                    log::info!(
+                        "upstream {}: route changed during an in-flight query; retrying immediately on a fresh connection",
+                        self.up.name
+                    );
+                    if self.up.bootstrap_ip.is_none() {
+                        self.bootstrap.reset(&self.up.host);
+                    }
+                    retried = true;
+                    deadline = retry_budget.map(|budget| {
+                        let min_at = Instant::now() + budget;
+                        deadline.map_or(min_at, |cur| cur.max(min_at))
+                    });
+                    lease = self.acquire(deadline).await.map_err(|err| {
+                        format!("route changed during query; redial failed: {err}")
+                    })?;
+                    route_rx.borrow_and_update();
+                }
                 Err(SendFailure::Deadline) => {
                     let stale = !retried && lease.went_stale();
                     {
@@ -758,6 +792,18 @@ pub(super) fn dial_deadline(deadline: Option<Instant>, remaining: usize) -> Inst
 
 fn budget_allows_redial(deadline: Option<Instant>) -> bool {
     deadline.is_none_or(|d| d.saturating_duration_since(Instant::now()) > MIN_REDIAL_BUDGET)
+}
+
+async fn wait_for_stale_route(rx: &mut tokio::sync::watch::Receiver<u64>, lease: &Lease) {
+    loop {
+        if rx.changed().await.is_err() {
+            std::future::pending::<()>().await;
+        }
+        // Only wake queries whose actual peer route moved (or mock leases with no path).
+        if lease.path.is_none() || lease.went_stale() {
+            return;
+        }
+    }
 }
 
 async fn send(
@@ -2010,7 +2056,13 @@ mod tests {
             timeout_ms: 100,
             ip_stack: IpStack::V4,
         };
-        let channel = Channel::new(up, Arc::new(base_tls_config()), boot, Arc::new(Vec::new()));
+        let channel = Channel::new(
+            up,
+            Arc::new(base_tls_config()),
+            boot,
+            Arc::new(Vec::new()),
+            tokio::sync::watch::channel(0).1,
+        );
         channel
             .bootstrap
             .seed_test_failure("dns.example", IpStack::V4);
@@ -2069,7 +2121,13 @@ mod tests {
             timeout_ms: 50,
             ip_stack: IpStack::V4,
         };
-        let channel = Channel::new(up, Arc::new(base_tls_config()), boot, Arc::new(Vec::new()));
+        let channel = Channel::new(
+            up,
+            Arc::new(base_tls_config()),
+            boot,
+            Arc::new(Vec::new()),
+            tokio::sync::watch::channel(0).1,
+        );
         let err = channel
             .acquire(Some(Instant::now() + Duration::from_millis(20)))
             .await
@@ -2386,6 +2444,7 @@ mod tests {
             client_tls,
             Arc::new(Bootstrap::new()),
             Arc::new(Vec::new()),
+            tokio::sync::watch::channel(0).1,
         );
 
         let q1 = encrypted_test_query(0);
@@ -2516,6 +2575,7 @@ mod tests {
             client_tls,
             Arc::new(Bootstrap::new()),
             Arc::new(Vec::new()),
+            tokio::sync::watch::channel(0).1,
         );
 
         let q1 = encrypted_test_query(0);
@@ -2589,5 +2649,61 @@ mod tests {
             manager.attempts.available_permits(),
             super::super::MAX_ATTEMPTS
         );
+    }
+
+    #[tokio::test]
+    async fn route_event_wakes_inflight_encrypted_query_and_retries_immediately() {
+        let up = Upstream {
+            name: "route-wake".into(),
+            proto: Proto::Dot,
+            host: "resolver.test".into(),
+            port: 853,
+            path: String::new(),
+            bootstrap_ip: Some("192.0.2.53".parse().unwrap()),
+            timeout_ms: 5000,
+            ip_stack: IpStack::V4,
+        };
+        let manager = Arc::new(Manager::new(vec![up], &[], Vec::new()).unwrap());
+        let Backend::Encrypted(channel) = &manager.entries[0].backend else {
+            unreachable!();
+        };
+        // Seed a blackholed old-route connection with a 5s deadline.
+        let (silent, alive) = MockClient::pair(MockState {
+            silent: true,
+            ..MockState::default()
+        });
+        channel.state.lock().unwrap().store(silent, alive);
+
+        let mgr = manager.clone();
+        let started = Instant::now();
+        let query_task = tokio::spawn(async move {
+            let query = encrypted_test_query(0);
+            mgr.forward(&query, false).await
+        });
+
+        // Wait briefly for the query to suspend on the dead connection, then
+        // deliver a route event and install the healthy successor before redial.
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        let (healthy, healthy_alive) = MockClient::pair(MockState::default());
+        {
+            let _dial = channel.dial_lock.lock().await;
+            manager.notify_route_change();
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            channel.state.lock().unwrap().store(healthy, healthy_alive);
+        }
+
+        let answer = tokio::time::timeout(Duration::from_secs(1), query_task)
+            .await
+            .expect("query must wake immediately on route event instead of waiting 5s")
+            .unwrap()
+            .expect("retried query must succeed on fresh connection");
+        let elapsed = started.elapsed();
+        assert_eq!(&answer[..2], &[0x12, 0x34]);
+        assert!(
+            elapsed < Duration::from_millis(500),
+            "expected fast route-change recovery, took {elapsed:?}"
+        );
+        // No backoff penalty after a route-change retry.
+        assert!(channel.state.lock().unwrap().cooldown_until.is_none());
     }
 }
