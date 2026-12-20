@@ -23,7 +23,7 @@ IDs, deadlines and restart rollback are left to integration tests.
 
 ## Maintenance
 
-Last checked against 57bcf69 on macOS with huacnlee/cargo 0.103.0-3.
+Last checked against 83dbd99 on macOS with huacnlee/cargo 0.103.0-3.
 Replay the failing sequence by its length and base-14 index. Check the
 independent reachability result and the wire message before changing the
 oracle. Keep a real counterexample. Advance the revision only after reviewing

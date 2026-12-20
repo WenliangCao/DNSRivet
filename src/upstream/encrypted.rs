@@ -1,8 +1,9 @@
 //! DoH / DoH3 / DoT / DoQ upstream channels.
 //!
-//! Each upstream keeps one lazily-connected `DnsExchange` (a multiplexed
-//! persistent connection) in a generation-tracked slot; queries clone the
-//! cheap handle. Failure handling follows a fixed event table:
+//! Each upstream keeps one lazily-connected multiplexed transport handle in a
+//! generation-tracked slot; queries clone the cheap handle and forward raw DNS
+//! wire bytes without parsing or re-encoding. Failure handling follows a fixed
+//! event table:
 //!
 //! - send failure on a REUSED connection: invalidate that generation, no
 //!   backoff, redial once while budget remains (QUIC's default 30s idle
@@ -25,18 +26,12 @@
 //!   backoff, one retry on a fresh connection with a short extra budget.
 
 mod doh;
+mod doq;
+mod dot;
 
 use crate::config::{IpStack, Proto, Upstream};
 use crate::upstream::bootstrap::Bootstrap;
-use hickory_net::NetError;
-use hickory_net::proto::op::{DnsRequest, DnsRequestOptions, Message};
-use hickory_net::quic::QuicClientStream;
-use hickory_net::runtime::{TokioRuntimeProvider, TokioTime};
-use hickory_net::tls::tls_client_connect;
-use hickory_net::xfer::{
-    BufDnsStreamHandle, DnsClientStream, DnsExchange, DnsHandle, DnsMultiplexer, DnsRequestSender,
-    FirstAnswer,
-};
+use bytes::Bytes;
 use std::future::Future;
 use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
@@ -114,7 +109,7 @@ struct RoutePath {
     checked: Instant,
 }
 
-struct AliveGuard(Arc<AtomicBool>);
+pub(super) struct AliveGuard(pub(super) Arc<AtomicBool>);
 
 impl Drop for AliveGuard {
     fn drop(&mut self) {
@@ -163,6 +158,32 @@ impl Pioneer<'_> {
 impl Drop for Pioneer<'_> {
     fn drop(&mut self) {
         self.claim(NO_PIONEER);
+    }
+}
+
+/// Cheaply cloneable handle to an active multiplexed encrypted transport.
+#[derive(Clone)]
+enum Connection {
+    Doh(doh::H2Client),
+    Doh3(doh::H3Client),
+    Dot(dot::DotClient),
+    Doq(doq::DoqClient),
+    #[cfg(test)]
+    Mock(tests::MockClient),
+}
+
+impl Connection {
+    async fn send(&self, query: &Bytes) -> Result<Vec<u8>, SendFailure> {
+        match self {
+            // Keep HTTP/2, HTTP/3, and QUIC stream futures out of every
+            // forwarding task's inline state machine.
+            Connection::Doh(client) => Box::pin(client.send(query)).await,
+            Connection::Doh3(client) => Box::pin(client.send(query)).await,
+            Connection::Dot(client) => client.send(query).await,
+            Connection::Doq(client) => Box::pin(client.send(query)).await,
+            #[cfg(test)]
+            Connection::Mock(client) => client.send(query).await,
+        }
     }
 }
 
@@ -293,7 +314,7 @@ impl<E: Clone> Slot<E> {
 }
 
 struct Lease {
-    exchange: DnsExchange<TokioRuntimeProvider>,
+    exchange: Connection,
     generation: u64,
     reused: bool,
     path: Option<RoutePath>,
@@ -311,10 +332,101 @@ impl Lease {
     }
 }
 
-enum SendFailure {
+#[derive(Debug, Clone, Copy)]
+pub(super) enum RequestError {
+    Static(&'static str),
+    HttpStatus(u16),
+}
+
+impl std::fmt::Display for RequestError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Static(msg) => f.write_str(msg),
+            Self::HttpStatus(code) => write!(f, "HTTP {code}"),
+        }
+    }
+}
+
+#[derive(Debug)]
+pub(super) enum SendFailure {
     Deadline,
-    Transport(String),
-    Request(String),
+    Transport(&'static str),
+    Request(RequestError),
+}
+
+/// Map TCP connect I/O errors to a fixed category without peer or local details.
+pub(super) fn classify_tcp_connect_error(err: &std::io::Error) -> &'static str {
+    use std::io::ErrorKind;
+    match err.kind() {
+        ErrorKind::ConnectionRefused => "connection refused",
+        ErrorKind::ConnectionReset
+        | ErrorKind::BrokenPipe
+        | ErrorKind::ConnectionAborted
+        | ErrorKind::UnexpectedEof => "connection closed",
+        ErrorKind::TimedOut => "connect timeout",
+        ErrorKind::AddrNotAvailable
+        | ErrorKind::NetworkUnreachable
+        | ErrorKind::HostUnreachable => "network unreachable",
+        _ => "tcp connect failed",
+    }
+}
+
+/// Map TLS handshake I/O errors to a fixed category so peer-supplied TLS
+/// names or certificate details can never enter logs or diagnostics.
+pub(super) fn classify_tls_io_error(err: &std::io::Error) -> &'static str {
+    if let Some(tls_err) = err
+        .get_ref()
+        .and_then(|inner| inner.downcast_ref::<rustls::Error>())
+    {
+        return classify_rustls_error(tls_err);
+    }
+    use std::io::ErrorKind;
+    match err.kind() {
+        ErrorKind::UnexpectedEof
+        | ErrorKind::ConnectionReset
+        | ErrorKind::BrokenPipe
+        | ErrorKind::ConnectionAborted => "tls handshake closed",
+        ErrorKind::TimedOut => "tls handshake timeout",
+        _ => "tls handshake failed",
+    }
+}
+
+fn classify_rustls_error(err: &rustls::Error) -> &'static str {
+    match err {
+        rustls::Error::InvalidCertificate(_) => "certificate rejected",
+        rustls::Error::NoApplicationProtocol => "tls alpn mismatch",
+        rustls::Error::AlertReceived(_) => "tls alert received",
+        _ => "tls handshake failed",
+    }
+}
+
+/// Map QUIC connection errors to a fixed category without retaining
+/// peer-supplied close reasons or certificate details from `TransportError`.
+pub(super) fn classify_quic_error(err: &quinn::ConnectionError) -> &'static str {
+    match err {
+        quinn::ConnectionError::TimedOut => "quic handshake timeout",
+        quinn::ConnectionError::VersionMismatch => "quic version mismatch",
+        quinn::ConnectionError::Reset => "quic connection reset",
+        quinn::ConnectionError::LocallyClosed
+        | quinn::ConnectionError::ConnectionClosed(_)
+        | quinn::ConnectionError::ApplicationClosed(_) => "connection closed",
+        quinn::ConnectionError::TransportError(te) => {
+            let code = u64::from(te.code);
+            if (0x0100..=0x01ff).contains(&code) {
+                // RFC 9001 §4.8: CRYPTO_ERROR = 0x0100 + TLS AlertDescription.
+                match code - 0x0100 {
+                    // bad_certificate(42)..=certificate_unknown(46), unknown_ca(48)
+                    42..=46 | 48 => "certificate rejected",
+                    // no_application_protocol(120)
+                    120 => "tls alpn mismatch",
+                    _ => "tls handshake failed",
+                }
+            } else {
+                "quic transport error"
+            }
+        }
+        quinn::ConnectionError::CidsExhausted => "quic connection failed",
+    }
 }
 
 pub struct Channel {
@@ -323,7 +435,7 @@ pub struct Channel {
     bootstrap: Arc<Bootstrap>,
     /// Our own listener addresses — refuse to dial ourselves.
     deny: Arc<Vec<SocketAddr>>,
-    state: std::sync::Mutex<Slot<DnsExchange<TokioRuntimeProvider>>>,
+    state: std::sync::Mutex<Slot<Connection>>,
     dial_lock: Mutex<()>,
     probing_gen: AtomicU64,
 }
@@ -346,13 +458,13 @@ impl Channel {
         }
     }
 
-    /// Send one query within `deadline` (None = no deadline, from
+    /// Send one validated wire query within `deadline` (None = no deadline, from
     /// `timeout = 0`). The channel owns its timeout so invalidation stays
     /// generation-precise; the manager's outer timeout is a scheduling
     /// backstop with no side effects here.
     pub async fn query(
         &self,
-        message: &Message,
+        query: &Bytes,
         mut deadline: Option<Instant>,
         pioneer: Option<&AtomicBool>,
     ) -> Result<Vec<u8>, String> {
@@ -372,7 +484,7 @@ impl Channel {
         let mut retried = false;
         loop {
             guard.claim(lease.generation);
-            match send(&lease.exchange, message.clone(), deadline).await {
+            match send(&lease.exchange, query, deadline).await {
                 Ok(buffer) => {
                     let mut state = self.state.lock().unwrap();
                     if state.generation == lease.generation {
@@ -380,7 +492,7 @@ impl Channel {
                     }
                     return Ok(buffer);
                 }
-                Err(SendFailure::Request(err)) => return Err(err),
+                Err(SendFailure::Request(err)) => return Err(err.to_string()),
                 Err(SendFailure::Deadline) => {
                     let stale = !retried && lease.went_stale();
                     {
@@ -415,7 +527,7 @@ impl Channel {
                     let redial = lease.reused && !retried && budget_allows_redial(deadline);
                     self.state.lock().unwrap().fail(lease.generation, !redial);
                     if !redial {
-                        return Err(err);
+                        return Err(err.into());
                     }
                     // A concurrent query may already have invalidated or
                     // replaced this generation. Share its successor without
@@ -434,9 +546,27 @@ impl Channel {
         }
     }
 
-    async fn acquire(&self, deadline: Option<Instant>) -> Result<Lease, String> {
+    fn try_reuse_warm(&self) -> Option<Lease> {
         let now = Stamp::now();
-        if let Some(slept) = self.state.lock().unwrap().drop_if_slept(now) {
+        // Fast path: check sleep, route interval, and lease under one lock.
+        let (slept, route_peer, lease) = {
+            let mut state = self.state.lock().unwrap();
+            let slept = state.drop_if_slept(now);
+            let route_peer = state.route_check_due(now.mono);
+            let lease = if route_peer.is_none() {
+                state.lease().map(|(exchange, generation)| Lease {
+                    exchange,
+                    generation,
+                    reused: true,
+                    path: state.path,
+                    taken: now,
+                })
+            } else {
+                None
+            };
+            (slept, route_peer, lease)
+        };
+        if let Some(slept) = slept {
             log::info!(
                 "upstream {}: host slept {:.0}s; renewing connection",
                 self.up.name,
@@ -446,21 +576,45 @@ impl Channel {
                 self.bootstrap.reset(&self.up.host);
             }
         }
-        let peer = self.state.lock().unwrap().route_check_due(now.mono);
-        if let Some(peer) = peer {
+        if lease.is_some() {
+            return lease;
+        }
+        if let Some(peer) = route_peer {
             let source = route_source(peer);
-            if let Some((from, to)) = self.state.lock().unwrap().drop_if_moved(source) {
+            let (moved, lease) = {
+                let mut state = self.state.lock().unwrap();
+                let moved = state.drop_if_moved(source);
+                let lease = state.lease().map(|(exchange, generation)| Lease {
+                    exchange,
+                    generation,
+                    reused: true,
+                    path: state.path,
+                    taken: now,
+                });
+                (moved, lease)
+            };
+            if let Some((from, to)) = moved {
                 log::info!(
                     "upstream {}: route source changed from {from:?} to {to}; renewing connection",
                     self.up.name
                 );
                 self.bootstrap.reset(&self.up.host);
             }
+            if lease.is_some() {
+                return lease;
+            }
         }
-        if let Some(lease) = self.reuse(now) {
+        None
+    }
+
+    async fn acquire(&self, deadline: Option<Instant>) -> Result<Lease, String> {
+        if let Some(lease) = self.try_reuse_warm() {
             return Ok(lease);
         }
+        Box::pin(self.acquire_cold(deadline)).await
+    }
 
+    async fn acquire_cold(&self, deadline: Option<Instant>) -> Result<Lease, String> {
         // Serializes cold dials so a burst cannot stampede-connect.
         let _dial = within(deadline, self.dial_lock.lock()).await?;
         if let Some(lease) = self.reuse(Stamp::now()) {
@@ -546,7 +700,7 @@ impl Channel {
                 }
                 Err(err) => {
                     log::debug!("upstream {}: dial {addr}: {err}", self.up.name);
-                    last_err = err;
+                    last_err = err.into();
                 }
             }
         }
@@ -592,48 +746,18 @@ fn budget_allows_redial(deadline: Option<Instant>) -> bool {
     deadline.is_none_or(|d| d.saturating_duration_since(Instant::now()) > MIN_REDIAL_BUDGET)
 }
 
-/// Keep diagnostics useful without retaining peer-supplied headers, response
-/// bodies, TLS names or URL fragments in the last failure or debug stream.
-fn transport_error(error: &NetError) -> String {
-    match error {
-        NetError::Http { status, .. } => format!("HTTP {status}"),
-        NetError::Message(text) => (*text).into(),
-        _ => error.as_metrics_label().into(),
-    }
-}
-
 async fn send(
-    exchange: &DnsExchange<TokioRuntimeProvider>,
-    message: Message,
+    exchange: &Connection,
+    query: &Bytes,
     deadline: Option<Instant>,
 ) -> Result<Vec<u8>, SendFailure> {
-    let request = DnsRequest::new(message, DnsRequestOptions::default());
-    let answer = exchange.send(request).first_answer();
-    let result = match deadline {
-        Some(at) => match tokio::time::timeout_at(at.into(), answer).await {
+    match deadline {
+        Some(at) => match tokio::time::timeout_at(at.into(), exchange.send(query)).await {
             Ok(result) => result,
-            Err(_) => return Err(SendFailure::Deadline),
+            Err(_) => Err(SendFailure::Deadline),
         },
-        None => answer.await,
-    };
-    result
-        .map(|response| response.into_buffer())
-        .map_err(|err| match err {
-            NetError::Timeout => SendFailure::Deadline,
-            NetError::ConnectionClosed => SendFailure::Transport("connection closed".into()),
-            // A full request queue or a per-request HTTP status leaves the
-            // connection usable; only the request failed.
-            NetError::Busy
-            | NetError::RequestTooLarge
-            | NetError::Proto(_)
-            | NetError::Http { .. } => SendFailure::Request(transport_error(&err)),
-            NetError::Msg(ref message)
-                if message == "mpsc::SendError send failed because channel is full" =>
-            {
-                SendFailure::Request(transport_error(&err))
-            }
-            _ => SendFailure::Transport(transport_error(&err)),
-        })
+        None => exchange.send(query).await,
+    }
 }
 
 async fn connect(
@@ -641,72 +765,35 @@ async fn connect(
     tls: &Arc<rustls::ClientConfig>,
     addr: SocketAddr,
     deadline: Option<Instant>,
-) -> Result<(DnsExchange<TokioRuntimeProvider>, Arc<AtomicBool>), String> {
-    let provider = TokioRuntimeProvider::new();
-    match up.proto {
-        Proto::Dot => {
-            let server_name = rustls::pki_types::ServerName::try_from(up.host.clone())
-                .map_err(|err| err.to_string())?;
-            let (conn, handle) = tls_client_connect(addr, server_name, tls.clone(), provider);
-            connect_dot(conn, handle, deadline).await
-        }
-        Proto::Doh | Proto::Doh3 => finish(doh::connect(up, tls, addr), deadline).await,
-        Proto::Doq => {
-            let builder = QuicClientStream::builder().crypto_config((**tls).clone());
-            finish(builder.build(addr, up.host.as_str().into()), deadline).await
-        }
-        Proto::Legacy => unreachable!("legacy upstreams don't use encrypted channels"),
-    }
-}
-
-/// Only Channel's deadline may expire a DoT query. Hickory's default
-/// multiplexer imposes a hidden 5s limit, including for `timeout = 0`.
-async fn connect_dot<F, S>(
-    conn: F,
-    handle: BufDnsStreamHandle,
-    deadline: Option<Instant>,
-) -> Result<(DnsExchange<TokioRuntimeProvider>, Arc<AtomicBool>), String>
-where
-    F: Future<Output = Result<S, NetError>> + Send + 'static,
-    S: DnsClientStream<Time = TokioTime>,
-{
-    finish(
-        async move {
-            // Hickory requires a duration; Tokio saturates MAX to its far-future
-            // timer. Cancellation and positive deadlines remain owned by Channel.
-            Ok(DnsMultiplexer::new(conn.await?, handle)
-                .with_max_active_requests(super::MAX_ATTEMPTS)
-                .with_timeout(Duration::MAX))
-        },
-        deadline,
-    )
-    .await
-}
-
-async fn finish<F, S>(
-    connect: F,
-    deadline: Option<Instant>,
-) -> Result<(DnsExchange<TokioRuntimeProvider>, Arc<AtomicBool>), String>
-where
-    F: Future<Output = Result<S, NetError>> + Send,
-    S: DnsRequestSender,
-{
+) -> Result<(Connection, Arc<AtomicBool>), &'static str> {
     let limit = match deadline {
         Some(at) => CONNECT_TIMEOUT.min(at.saturating_duration_since(Instant::now())),
         None => CONNECT_TIMEOUT,
     };
-    let stream = tokio::time::timeout(limit, connect)
+    let future = async {
+        match up.proto {
+            Proto::Dot => {
+                let (client, alive) = dot::connect(up, tls, addr).await?;
+                Ok((Connection::Dot(client), alive))
+            }
+            Proto::Doh => {
+                let (client, alive) = doh::connect_h2(up, tls, addr).await?;
+                Ok((Connection::Doh(client), alive))
+            }
+            Proto::Doh3 => {
+                let (client, alive) = doh::connect_h3(up, tls, addr).await?;
+                Ok((Connection::Doh3(client), alive))
+            }
+            Proto::Doq => {
+                let (client, alive) = doq::connect(up, tls, addr).await?;
+                Ok((Connection::Doq(client), alive))
+            }
+            Proto::Legacy => unreachable!("legacy upstreams don't use encrypted channels"),
+        }
+    };
+    tokio::time::timeout(limit, future)
         .await
-        .map_err(|_| "connect timeout".to_string())?
-        .map_err(|e| transport_error(&e))?;
-    let (exchange, background) = DnsExchange::from_stream(stream);
-    let alive = Arc::new(AtomicBool::new(true));
-    let guard = AliveGuard(alive.clone());
-    tokio::spawn(async move {
-        background.await;
-        drop(guard);
-    });
-    Ok((exchange, alive))
+        .map_err(|_| "connect timeout")?
 }
 
 #[cfg(test)]
@@ -717,59 +804,155 @@ mod tests {
     use super::*;
     use crate::config::IpStack;
     use crate::upstream::{Backend, Manager};
-    use futures_core::Stream;
-    use hickory_net::proto::op::{DnsResponse, Edns, MessageType, OpCode, Query};
-    use hickory_net::proto::rr::rdata::opt::EdnsOption;
-    use hickory_net::proto::rr::{Name, RecordType};
-    use hickory_net::xfer::DnsResponseStream;
     use rustls::DigitallySignedStruct;
     use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
     use rustls::pki_types::{
         CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer, ServerName, UnixTime,
     };
     use std::net::Ipv4Addr;
-    use std::pin::Pin;
     use std::sync::atomic::AtomicU64;
-    use std::task::{Context, Poll};
+    use std::task::Context;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::{TcpListener, TcpStream};
     use tokio::sync::{mpsc, oneshot};
-
-    fn spawn_background_alive(
-        background: impl Future<Output = ()> + Send + 'static,
-    ) -> (Arc<AtomicBool>, tokio::task::JoinHandle<()>) {
-        let alive = Arc::new(AtomicBool::new(true));
-        let guard = AliveGuard(alive.clone());
-        let handle = tokio::spawn(async move {
-            let _guard = guard;
-            background.await;
-        });
-        (alive, handle)
-    }
 
     fn store_live<E: Clone>(slot: &mut Slot<E>, exchange: E) -> u64 {
         slot.store(exchange, Arc::new(AtomicBool::new(true)))
     }
 
+    #[derive(Clone)]
+    pub(super) struct MockClient {
+        inner: Arc<std::sync::Mutex<MockState>>,
+    }
+
+    #[derive(Default)]
+    struct MockState {
+        failures: Option<mpsc::UnboundedSender<oneshot::Sender<()>>>,
+        silent: bool,
+        silent_first: bool,
+        request_error: Option<RequestError>,
+        wrong_question: bool,
+        closed: bool,
+    }
+
+    impl MockClient {
+        fn pair(state: MockState) -> (Connection, Arc<AtomicBool>) {
+            let alive = Arc::new(AtomicBool::new(!state.closed));
+            (
+                Connection::Mock(Self {
+                    inner: Arc::new(std::sync::Mutex::new(state)),
+                }),
+                alive,
+            )
+        }
+
+        pub(super) async fn send(&self, query: &Bytes) -> Result<Vec<u8>, SendFailure> {
+            let (silent, req_err, fail_tx, wrong_question, closed) = {
+                let mut state = self.inner.lock().unwrap();
+                let silent = state.silent || std::mem::take(&mut state.silent_first);
+                let req_err = state.request_error.take();
+                (
+                    silent,
+                    req_err,
+                    state.failures.clone(),
+                    state.wrong_question,
+                    state.closed,
+                )
+            };
+            if closed {
+                return Err(SendFailure::Transport("connection closed"));
+            }
+            if silent {
+                return std::future::pending().await;
+            }
+            if let Some(err) = req_err {
+                return Err(SendFailure::Request(err));
+            }
+            if let Some(failures) = fail_tx {
+                let (release, pending) = oneshot::channel();
+                failures.send(release).unwrap();
+                let _ = pending.await;
+                return Err(SendFailure::Transport("stale connection"));
+            }
+            let mut reply = query.to_vec();
+            if wrong_question {
+                // Replace "example.com" with "wrong.invalid" of different text.
+                reply[13] ^= 1;
+            }
+            // Model DoQ's zero ID so the manager must restore the client's ID.
+            reply[0] = 0;
+            reply[1] = 0;
+            reply[2] |= 0x80;
+            Ok(reply)
+        }
+    }
+
+    async fn test_manager(state: MockState) -> Manager {
+        let upstream = Upstream {
+            name: "in-memory encrypted transport".into(),
+            proto: Proto::Doh,
+            host: "resolver.test".into(),
+            port: 443,
+            path: "/dns-query".into(),
+            bootstrap_ip: Some("192.0.2.53".parse().unwrap()),
+            timeout_ms: 0,
+            ip_stack: IpStack::V4,
+        };
+        let manager = Manager::new(vec![upstream], &[], Vec::new()).unwrap();
+        let Backend::Encrypted(channel) = &manager.entries[0].backend else {
+            panic!("the test upstream must use an encrypted channel");
+        };
+        let (exchange, alive) = MockClient::pair(state);
+        channel.state.lock().unwrap().store(exchange, alive);
+        manager
+    }
+
+    fn encrypted_test_query(padding: usize) -> Bytes {
+        let mut msg = vec![
+            0x12, 0x34, 0x01, 0x00, 0x00, 0x01, 0, 0, 0, 0, 0, 0, 7, b'e', b'x', b'a', b'm', b'p',
+            b'l', b'e', 3, b'c', b'o', b'm', 0, 0, 1, 0, 1,
+        ];
+        if padding > 0 {
+            msg[11] = 1;
+            let opt_len = (padding + 4) as u16;
+            msg.extend_from_slice(&[0, 0, 41, 0x04, 0xd0, 0, 0, 0, 0]);
+            msg.extend_from_slice(&opt_len.to_be_bytes());
+            msg.extend_from_slice(&12u16.to_be_bytes());
+            msg.extend_from_slice(&(padding as u16).to_be_bytes());
+            msg.resize(msg.len() + padding, 0);
+        }
+        Bytes::from(msg)
+    }
+
+    fn start_query(
+        manager: &Arc<Manager>,
+        deadline: Option<Instant>,
+    ) -> tokio::task::JoinHandle<Result<Vec<u8>, String>> {
+        let manager = manager.clone();
+        tokio::spawn(async move {
+            let Backend::Encrypted(channel) = &manager.entries[0].backend else {
+                unreachable!();
+            };
+            channel
+                .query(&encrypted_test_query(0), deadline, None)
+                .await
+        })
+    }
+
     #[tokio::test(start_paused = true)]
     async fn dot_waits_past_five_seconds_but_obeys_the_channel_deadline() {
-        use hickory_net::runtime::iocompat::AsyncIoTokioAsStd;
-        use hickory_net::tcp::{TcpClientStream, TcpStream};
-
-        // Exercise DoT's real framing and multiplexer over in-memory I/O. TLS
-        // only supplies this byte stream; no certificate fixtures are needed.
         for timeout_ms in [0, 8000, 1000] {
-            let (manager, unused_background) = test_manager(TestTransport::default()).await;
+            let manager = test_manager(MockState::default()).await;
             let (client, mut server) = tokio::io::duplex(4096);
-            let (stream, handle) =
-                TcpStream::from_stream(AsyncIoTokioAsStd(client), "127.0.0.1:853".parse().unwrap());
-            let conn = std::future::ready(Ok(TcpClientStream::from_stream(stream)));
-            let (exchange, alive) = connect_dot(conn, handle, None).await.unwrap();
+            let (dot_client, alive) = dot::spawn_stream(client);
             let Backend::Encrypted(channel) = &manager.entries[0].backend else {
                 unreachable!()
             };
-            channel.state.lock().unwrap().store(exchange, alive);
-            unused_background.await.unwrap();
+            channel
+                .state
+                .lock()
+                .unwrap()
+                .store(Connection::Dot(dot_client), alive);
             let (ready, received) = oneshot::channel();
             let responder = tokio::spawn(async move {
                 let len = server.read_u16().await.unwrap();
@@ -815,11 +998,7 @@ mod tests {
 
     #[tokio::test]
     async fn dot_reuses_a_backpressured_connection_without_reencoding_answers() {
-        use hickory_net::runtime::iocompat::AsyncIoTokioAsStd;
-        use hickory_net::tcp::{TcpClientStream, TcpStream};
-
         // Deliberately leave the answer owner uncompressed and mixed-case.
-        // Re-encoding through Message would change these bytes.
         fn answer(query: &[u8]) -> Vec<u8> {
             const QUESTION_END: usize = 29; // example.com. A IN
             let mut response = query[..QUESTION_END].to_vec();
@@ -834,34 +1013,23 @@ mod tests {
         }
 
         tokio::time::timeout(Duration::from_secs(5), async {
-            let (manager, unused_background) = test_manager(TestTransport::default()).await;
+            let manager = test_manager(MockState::default()).await;
             // Smaller than one padded query: writes must wait for the reader.
             let (client, mut server) = tokio::io::duplex(64);
-            let (stream, handle) =
-                TcpStream::from_stream(AsyncIoTokioAsStd(client), "127.0.0.1:853".parse().unwrap());
-            let (exchange, alive) = connect_dot(
-                std::future::ready(Ok(TcpClientStream::from_stream(stream))),
-                handle,
-                None,
-            )
-            .await
-            .unwrap();
+            let (dot_client, alive) = dot::spawn_stream(client);
             let Backend::Encrypted(channel) = &manager.entries[0].backend else {
                 unreachable!();
             };
-            let generation = channel.state.lock().unwrap().store(exchange, alive);
-            unused_background.await.unwrap();
+            let generation = channel
+                .state
+                .lock()
+                .unwrap()
+                .store(Connection::Dot(dot_client), alive);
             let manager = Arc::new(manager);
-            let mut query = encrypted_test_query(128);
-            query.queries[0].set_name(Name::from_ascii("ExAmPlE.CoM.").unwrap());
-            query.metadata.checking_disabled = true;
-            query.metadata.authentic_data = true;
-            let wire_query = query.to_vec().unwrap();
-            let expected = answer(&wire_query);
-            assert_ne!(
-                Message::from_vec(&expected).unwrap().to_vec().unwrap(),
-                expected
-            );
+            let mut wire_query = encrypted_test_query(128).to_vec();
+            // Mixed case QNAME + AD + CD bits.
+            wire_query[12..25].copy_from_slice(b"\x07ExAmPlE\x03CoM\0");
+            wire_query[3] |= 0x30;
 
             let (allow_reads, mut begin) = mpsc::channel(1);
             let sent = wire_query.clone();
@@ -895,8 +1063,6 @@ mod tests {
                         assert_eq!(manager.forward(&query, false).await.unwrap(), expected);
                     });
                 }
-                // No answers can arrive yet. Fill the existing bounded pipeline
-                // before allowing the peer to consume its first query.
                 while manager.attempts.available_permits() > super::super::MAX_ATTEMPTS - 32 {
                     tokio::task::yield_now().await;
                 }
@@ -935,11 +1101,7 @@ mod tests {
             ip_stack: IpStack::V4,
         };
         let manager = Manager::new(vec![upstream], &[], Vec::new()).unwrap();
-        let message = encrypted_test_query(0);
-        let query = bytes::Bytes::from(message.to_vec().unwrap());
-        let request = crate::upstream::Request::new(&query, true).unwrap();
-        // The task body must be measured too: moving work into a spawned task
-        // must not make this guard pass while the actual attempt grows.
+        let query = encrypted_test_query(0);
         for (name, limit, size) in [
             (
                 "forward",
@@ -949,7 +1111,7 @@ mod tests {
             (
                 "attempt",
                 1280,
-                std::mem::size_of_val(&manager.entries[0].run(&request, false, None)),
+                std::mem::size_of_val(&manager.entries[0].run(&query, false, None)),
             ),
         ] {
             eprintln!("{name} future: {size} bytes");
@@ -958,119 +1120,6 @@ mod tests {
                 "{name} future grew to {size} bytes (limit {limit})"
             );
         }
-    }
-
-    #[derive(Default)]
-    struct TestTransport {
-        closed: bool,
-        failures: Option<mpsc::UnboundedSender<oneshot::Sender<()>>>,
-        /// Accept requests and never answer, like a path dropping UDP/443.
-        silent: bool,
-        silent_first: bool,
-        request_error: Option<NetError>,
-        wrong_question: bool,
-    }
-
-    impl Stream for TestTransport {
-        type Item = Result<(), NetError>;
-
-        fn poll_next(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
-            if self.closed {
-                Poll::Ready(None)
-            } else {
-                Poll::Pending
-            }
-        }
-    }
-
-    impl DnsRequestSender for TestTransport {
-        fn send_message(&mut self, request: DnsRequest) -> DnsResponseStream {
-            if self.silent || std::mem::take(&mut self.silent_first) {
-                return Box::pin(std::future::pending()).into();
-            }
-            if let Some(error) = self.request_error.take() {
-                return error.into();
-            }
-            if let Some(failures) = &self.failures {
-                let (release, pending) = oneshot::channel();
-                failures.send(release).unwrap();
-                return Box::pin(async move {
-                    let _ = pending.await;
-                    Err(NetError::from("stale connection"))
-                })
-                .into();
-            }
-            let (mut message, _) = request.into_parts();
-            if self.wrong_question {
-                message.queries[0].set_name(Name::from_ascii("wrong.invalid.").unwrap());
-            }
-            // Model DoQ's zero ID so the manager must restore the client's ID.
-            message.metadata.message_type = MessageType::Response;
-            message.metadata.id = 0;
-            Box::pin(async move { DnsResponse::from_message(message).map_err(NetError::from) })
-                .into()
-        }
-
-        fn shutdown(&mut self) {
-            self.closed = true;
-        }
-
-        fn is_shutdown(&self) -> bool {
-            self.closed
-        }
-    }
-
-    async fn test_manager(transport: TestTransport) -> (Manager, tokio::task::JoinHandle<()>) {
-        let upstream = Upstream {
-            name: "in-memory encrypted transport".into(),
-            proto: Proto::Doh,
-            host: "resolver.test".into(),
-            port: 443,
-            path: "/dns-query".into(),
-            bootstrap_ip: Some("192.0.2.53".parse().unwrap()),
-            timeout_ms: 0,
-            ip_stack: IpStack::V4,
-        };
-        let manager = Manager::new(vec![upstream], &[], Vec::new()).unwrap();
-        let Backend::Encrypted(channel) = &manager.entries[0].backend else {
-            panic!("the test upstream must use an encrypted channel");
-        };
-        let (exchange, background) = DnsExchange::from_stream(transport);
-        let (alive, handle) = spawn_background_alive(background);
-        channel.state.lock().unwrap().store(exchange, alive);
-        (manager, handle)
-    }
-
-    fn encrypted_test_query(padding: usize) -> Message {
-        let mut message = Message::new(0x1234, MessageType::Query, OpCode::Query);
-        message.metadata.recursion_desired = true;
-        message.add_query(Query::query(
-            Name::from_ascii("example.com.").unwrap(),
-            RecordType::A,
-        ));
-        if padding > 0 {
-            let mut edns = Edns::new();
-            edns.set_max_payload(1232);
-            edns.options_mut()
-                .insert(EdnsOption::Unknown(12, vec![0; padding]));
-            message.set_edns(edns);
-        }
-        message
-    }
-
-    fn start_query(
-        manager: &Arc<Manager>,
-        deadline: Option<Instant>,
-    ) -> tokio::task::JoinHandle<Result<Vec<u8>, String>> {
-        let manager = manager.clone();
-        tokio::spawn(async move {
-            let Backend::Encrypted(channel) = &manager.entries[0].backend else {
-                unreachable!();
-            };
-            channel
-                .query(&encrypted_test_query(0), deadline, None)
-                .await
-        })
     }
 
     #[tokio::test]
@@ -1107,15 +1156,13 @@ mod tests {
         let Backend::Encrypted(channel) = &manager.entries[0].backend else {
             unreachable!();
         };
-        let transport = TestTransport {
+        let (exchange, alive) = MockClient::pair(MockState {
             silent: true,
-            ..TestTransport::default()
-        };
-        let (exchange, background) = DnsExchange::from_stream(transport);
-        let (alive, background) = spawn_background_alive(background);
+            ..MockState::default()
+        });
         channel.state.lock().unwrap().store(exchange, alive);
 
-        let query = encrypted_test_query(0).to_vec().unwrap();
+        let query = encrypted_test_query(0);
         let started = tokio::time::Instant::now();
         let response = manager.forward(&query, false).await.unwrap();
         crate::wire::validate_response(&query, &response).unwrap();
@@ -1126,8 +1173,6 @@ mod tests {
             super::super::MAX_ATTEMPTS - 1
         );
 
-        // The original deadline is 600ms. Restarting the future at the 300ms
-        // hedge would extend it to 900ms; check in between to catch that regression.
         tokio::time::sleep_until(started + Duration::from_millis(750)).await;
         let state = channel.state.lock().unwrap();
         assert!(
@@ -1143,7 +1188,6 @@ mod tests {
             manager.attempts.available_permits(),
             super::super::MAX_ATTEMPTS
         );
-        background.abort();
     }
 
     #[tokio::test]
@@ -1151,9 +1195,9 @@ mod tests {
     async fn benchmark_encrypted_failover() {
         use std::hint::black_box;
         for (padding, cooling) in [(0, false), (1024, false), (0, true)] {
-            let (mut manager, first) = test_manager(TestTransport {
+            let mut manager = test_manager(MockState {
                 wrong_question: true,
-                ..TestTransport::default()
+                ..MockState::default()
             })
             .await;
             if cooling {
@@ -1162,7 +1206,6 @@ mod tests {
                 else {
                     unreachable!()
                 };
-                // Probe loopback only, even if a route check falls inside a sample.
                 channel.up.bootstrap_ip = Some(Ipv4Addr::LOCALHOST.into());
                 let mut state = channel.state.lock().unwrap();
                 state.exchange = None;
@@ -1170,10 +1213,10 @@ mod tests {
                 state.backoff();
                 state.record_path("127.0.0.1:443".parse().unwrap(), channel.up.bootstrap_ip);
             }
-            let (mut backup, second) = test_manager(TestTransport::default()).await;
+            let mut backup = test_manager(MockState::default()).await;
             manager.entries.append(&mut backup.entries);
             tokio::spawn(async move {
-                let query = bytes::Bytes::from(encrypted_test_query(padding).to_vec().unwrap());
+                let query = encrypted_test_query(padding);
                 let mut times = [0.; 7];
                 for time in &mut times {
                     let start = Instant::now();
@@ -1195,13 +1238,9 @@ mod tests {
             })
             .await
             .unwrap();
-            first.await.unwrap();
-            second.await.unwrap();
         }
     }
 
-    /// Measures local parsing/dispatch/transport work, not network or TLS latency.
-    /// Run with `cargo test --release benchmark_encrypted_dispatch -- --ignored --nocapture`.
     #[tokio::test]
     #[ignore = "manual warm encrypted dispatch benchmark"]
     async fn benchmark_encrypted_dispatch() {
@@ -1209,15 +1248,13 @@ mod tests {
 
         for upstreams in [1, 2] {
             for padding in [0, 1024] {
-                let (mut manager, background) = test_manager(TestTransport::default()).await;
+                let mut manager = test_manager(MockState::default()).await;
                 Arc::get_mut(&mut manager.entries[0]).unwrap().timeout_ms = 5000;
                 if upstreams == 2 {
                     manager.entries.push(manager.entries[0].clone());
                 }
-                // Production queries run in spawned tasks, not in block_on's
-                // root future. The latter adds an artificial reactor poll per reply.
                 tokio::spawn(async move {
-                    let query = bytes::Bytes::from(encrypted_test_query(padding).to_vec().unwrap());
+                    let query = encrypted_test_query(padding);
                     for _ in 0..1000 {
                         black_box(manager.forward_answer(&query, false).await.unwrap());
                     }
@@ -1225,7 +1262,12 @@ mod tests {
                     for sample in &mut samples {
                         let started = Instant::now();
                         for _ in 0..20_000 {
-                            black_box(manager.forward_answer(black_box(&query), false).await.unwrap());
+                            black_box(
+                                manager
+                                    .forward_answer(black_box(&query), false)
+                                    .await
+                                    .unwrap(),
+                            );
                         }
                         *sample = started.elapsed().as_nanos() as f64 / 20_000.0;
                     }
@@ -1234,8 +1276,9 @@ mod tests {
                         "upstreams={upstreams} padding={padding} median={:.1} ns/query min={:.1} max={:.1}",
                         samples[3], samples[0], samples[6]
                     );
-                }).await.unwrap();
-                background.await.unwrap();
+                })
+                .await
+                .unwrap();
             }
         }
     }
@@ -1243,36 +1286,29 @@ mod tests {
     #[tokio::test]
     async fn encrypted_mismatched_questions_are_rejected_on_both_dispatch_paths() {
         for upstreams in [1, 2] {
-            let (mut manager, background) = test_manager(TestTransport {
+            let mut manager = test_manager(MockState {
                 wrong_question: true,
-                ..TestTransport::default()
+                ..MockState::default()
             })
             .await;
             if upstreams == 2 {
                 manager.entries.push(manager.entries[0].clone());
             }
-            let query = encrypted_test_query(0).to_vec().unwrap();
+            let query = encrypted_test_query(0);
             assert!(manager.forward(&query, false).await.is_none());
-            drop(manager);
-            background.await.unwrap();
         }
     }
 
     #[tokio::test]
     async fn encrypted_forward_preserves_question_id_and_edns() {
-        let (manager, background) = test_manager(TestTransport::default()).await;
+        let manager = test_manager(MockState::default()).await;
         for padding in [0, 1024] {
-            let query = encrypted_test_query(padding);
-            let wire_query = query.to_vec().unwrap();
+            let wire_query = encrypted_test_query(padding);
             let response = manager.forward(&wire_query, false).await.unwrap();
             crate::wire::validate_response(&wire_query, &response).unwrap();
-            let response = Message::from_vec(&response).unwrap();
-            assert_eq!(response.metadata.id, query.metadata.id);
-            assert_eq!(response.queries, query.queries);
-            assert_eq!(response.edns, query.edns);
+            assert_eq!(&response[..2], &wire_query[..2]);
+            assert_eq!(&response[12..], &wire_query[12..]);
         }
-        drop(manager);
-        background.await.unwrap();
     }
 
     #[tokio::test]
@@ -1298,7 +1334,6 @@ mod tests {
                 .unwrap(),
             );
             let query = start_query(&manager, None);
-            // Leave the TLS handshake pending after TCP connects.
             let (mut socket, _) = listener.accept().await.unwrap();
             query.abort();
             assert!(query.await.unwrap_err().is_cancelled());
@@ -1314,7 +1349,6 @@ mod tests {
                 assert!(state.cooldown_until.is_none());
             }
 
-            // Dropping the boxed dial future must close its TCP connection.
             socket.read_to_end(&mut Vec::new()).await.unwrap();
         })
         .await
@@ -1325,25 +1359,23 @@ mod tests {
     async fn concurrent_stale_failures_share_successor_without_fallback() {
         tokio::time::timeout(Duration::from_secs(5), async {
             let (failure_tx, mut failures) = mpsc::unbounded_channel();
-            let (manager, old_background) = test_manager(TestTransport {
+            let manager = test_manager(MockState {
                 failures: Some(failure_tx),
-                ..TestTransport::default()
+                ..MockState::default()
             })
             .await;
             let manager = Arc::new(manager);
             let mut queries = Vec::new();
-            for record_type in [RecordType::A, RecordType::AAAA, RecordType::HTTPS] {
+            for qtype in [1u16, 28, 65] {
                 let manager = manager.clone();
-                let mut query = encrypted_test_query(0);
-                query.queries[0].set_query_type(record_type);
-                let wire_query = query.to_vec().unwrap();
+                let mut wire_query = encrypted_test_query(0).to_vec();
+                wire_query[25..27].copy_from_slice(&qtype.to_be_bytes());
                 queries.push(tokio::spawn(async move {
                     let response = manager.forward(&wire_query, false).await.unwrap();
                     crate::wire::validate_response(&wire_query, &response).unwrap();
                 }));
             }
 
-            // Every query holds the old lease before any send can fail.
             let mut pending = Vec::new();
             for _ in 0..3 {
                 pending.push(failures.recv().await.unwrap());
@@ -1351,10 +1383,7 @@ mod tests {
             let Backend::Encrypted(channel) = &manager.entries[0].backend else {
                 unreachable!();
             };
-            let (successor, background) = DnsExchange::from_stream(TestTransport::default());
-            let (alive, background) = spawn_background_alive(background);
-            // Model a concurrent query having already reconnected. No real
-            // network or production connector hook is needed for this race.
+            let (successor, alive) = MockClient::pair(MockState::default());
             let generation = channel.state.lock().unwrap().store(successor, alive);
             for release in pending {
                 release.send(()).unwrap();
@@ -1375,9 +1404,6 @@ mod tests {
                         .load(std::sync::atomic::Ordering::Relaxed)
                 );
             }
-            drop(manager);
-            old_background.await.unwrap();
-            background.await.unwrap();
         })
         .await
         .expect("concurrent queries must finish");
@@ -1387,9 +1413,9 @@ mod tests {
     async fn failed_successor_backs_off_once_and_late_stale_failure_respects_cooldown() {
         tokio::time::timeout(Duration::from_secs(5), async {
             let (failure_tx, mut failures) = mpsc::unbounded_channel();
-            let (manager, old_background) = test_manager(TestTransport {
+            let manager = test_manager(MockState {
                 failures: Some(failure_tx),
-                ..TestTransport::default()
+                ..MockState::default()
             })
             .await;
             let manager = Arc::new(manager);
@@ -1402,11 +1428,10 @@ mod tests {
                 unreachable!();
             };
             let (retry_tx, mut retries) = mpsc::unbounded_channel();
-            let (successor, background) = DnsExchange::from_stream(TestTransport {
+            let (successor, alive) = MockClient::pair(MockState {
                 failures: Some(retry_tx),
-                ..TestTransport::default()
+                ..MockState::default()
             });
-            let (alive, background) = spawn_background_alive(background);
             let generation = channel.state.lock().unwrap().store(successor, alive);
             first_failure.send(()).unwrap();
             retries.recv().await.unwrap().send(()).unwrap();
@@ -1422,8 +1447,6 @@ mod tests {
                 cooldown
             };
 
-            // A late failure from the original connection must neither dial
-            // through the successor's cooldown nor increase its backoff.
             late_failure.send(()).unwrap();
             assert!(late.await.unwrap().unwrap_err().contains("in cooldown"));
             {
@@ -1433,9 +1456,6 @@ mod tests {
                 assert_eq!(state.connect_failures, 1);
                 assert_eq!(state.cooldown_until, cooldown);
             }
-            drop(manager);
-            old_background.await.unwrap();
-            background.await.unwrap();
         })
         .await
         .expect("failed retries must finish");
@@ -1445,9 +1465,9 @@ mod tests {
     async fn stale_failure_without_retry_budget_preserves_successor() {
         tokio::time::timeout(Duration::from_secs(5), async {
             let (failure_tx, mut failures) = mpsc::unbounded_channel();
-            let (manager, old_background) = test_manager(TestTransport {
+            let manager = test_manager(MockState {
                 failures: Some(failure_tx),
-                ..TestTransport::default()
+                ..MockState::default()
             })
             .await;
             let manager = Arc::new(manager);
@@ -1456,8 +1476,7 @@ mod tests {
             let Backend::Encrypted(channel) = &manager.entries[0].backend else {
                 unreachable!();
             };
-            let (successor, background) = DnsExchange::from_stream(TestTransport::default());
-            let (alive, background) = spawn_background_alive(background);
+            let (successor, alive) = MockClient::pair(MockState::default());
             let generation = channel.state.lock().unwrap().store(successor, alive);
             failure.send(()).unwrap();
             assert_eq!(query.await.unwrap().unwrap_err(), "stale connection");
@@ -1469,9 +1488,6 @@ mod tests {
                 assert_eq!(state.connect_failures, 0);
                 assert!(state.cooldown_until.is_none());
             }
-            drop(manager);
-            old_background.await.unwrap();
-            background.await.unwrap();
         })
         .await
         .expect("queries without retry budget must finish");
@@ -1479,7 +1495,7 @@ mod tests {
 
     #[tokio::test]
     async fn verify_cooldown_route() {
-        let (mut manager, background) = test_manager(TestTransport::default()).await;
+        let mut manager = test_manager(MockState::default()).await;
         let Backend::Encrypted(channel) =
             &mut Arc::get_mut(&mut manager.entries[0]).unwrap().backend
         else {
@@ -1502,8 +1518,6 @@ mod tests {
                     (path.checked, slot.cooldown_until)
                 };
                 if due && moved {
-                    // Stop before a real dial. A changed route should lift the
-                    // cooldown and allow a dial attempt, even without a lease.
                     let _hold = channel.dial_lock.lock().await;
                     let acquire = channel.acquire(None);
                     let mut acquire = std::pin::pin!(acquire);
@@ -1527,8 +1541,6 @@ mod tests {
                 }
             }
         }
-        drop(manager);
-        background.await.unwrap();
     }
 
     #[test]
@@ -1554,8 +1566,6 @@ mod tests {
 
     #[test]
     fn verify_probe_ownership() {
-        // Two attempts, either claiming generation 0/1 or dropping the guard.
-        // A new claim after drop creates a new guard for that client.
         for trace in 0..6u32.pow(6) {
             let slot = AtomicU64::new(NO_PIONEER);
             let flags = [AtomicBool::new(false), AtomicBool::new(false)];
@@ -1600,8 +1610,6 @@ mod tests {
         }
     }
 
-    // Replay all short sequences against the actual slot. The oracle tracks
-    // a connection identity and a failure count, independently of timestamps.
     #[test]
     fn verify_connection_generations() {
         let mut stale_while_live = 0;
@@ -1738,19 +1746,16 @@ mod tests {
         assert_eq!(slot.route_check_due(later), None);
     }
 
-    /// A deadline on a connection whose route moved is not the upstream's
-    /// fault: no backoff, and the query gets one more try on the successor.
     #[tokio::test]
     async fn deadline_after_a_route_change_retries_without_backoff() {
-        let (manager, old_background) = test_manager(TestTransport {
+        let manager = test_manager(MockState {
             silent: true,
-            ..TestTransport::default()
+            ..MockState::default()
         })
         .await;
         let Backend::Encrypted(channel) = &manager.entries[0].backend else {
             unreachable!();
         };
-        // The route to loopback is loopback, so any other source reads as moved.
         channel.state.lock().unwrap().record_path(
             SocketAddr::from((Ipv4Addr::LOCALHOST, 443)),
             Some(IpAddr::V4(Ipv4Addr::new(192, 0, 2, 1))),
@@ -1765,9 +1770,7 @@ mod tests {
             () = tokio::time::sleep(Duration::from_millis(20)) => {}
         }
 
-        // Model a concurrent query having already reconnected.
-        let (successor, background) = DnsExchange::from_stream(TestTransport::default());
-        let (alive, background) = spawn_background_alive(background);
+        let (successor, alive) = MockClient::pair(MockState::default());
         let generation = channel.state.lock().unwrap().store(successor, alive);
         query.await.expect("the retry must reach the successor");
 
@@ -1776,9 +1779,6 @@ mod tests {
         assert!(state.exchange.is_some());
         assert_eq!(state.connect_failures, 0);
         assert!(state.cooldown_until.is_none());
-        drop(state);
-        old_background.abort();
-        background.abort();
     }
 
     #[test]
@@ -1804,11 +1804,12 @@ mod tests {
             Instant::now() + Duration::from_millis(50)
         )));
     }
+
     #[tokio::test]
     async fn a_slow_query_and_request_errors_preserve_a_responsive_connection() {
-        let (manager, background) = test_manager(TestTransport {
+        let manager = test_manager(MockState {
             silent_first: true,
-            ..TestTransport::default()
+            ..MockState::default()
         })
         .await;
         let manager = Arc::new(manager);
@@ -1822,54 +1823,23 @@ mod tests {
                 .contains("still responsive")
         );
         start_query(&manager, None).await.unwrap().unwrap();
-        background.abort();
-        for error in [
-            NetError::Busy,
-            NetError::Msg("mpsc::SendError send failed because channel is full".into()),
-            NetError::Http {
-                status: http::StatusCode::TOO_EARLY,
-                body: "retry".into(),
-            },
-        ] {
-            let (manager, background) = test_manager(TestTransport {
+        for error in [RequestError::Static("busy"), RequestError::HttpStatus(425)] {
+            let manager = test_manager(MockState {
                 request_error: Some(error),
-                ..TestTransport::default()
+                ..MockState::default()
             })
             .await;
             let manager = Arc::new(manager);
             assert!(start_query(&manager, None).await.unwrap().is_err());
             start_query(&manager, None).await.unwrap().unwrap();
-            background.abort();
         }
     }
 
     #[tokio::test]
-    async fn http_status_is_reported_without_echoing_a_private_response_body() {
-        let (manager, background) = test_manager(TestTransport {
-            request_error: Some(NetError::Http {
-                status: http::StatusCode::UNAUTHORIZED,
-                body: "resolver rejected /private-id?token=secret".into(),
-            }),
-            ..TestTransport::default()
-        })
-        .await;
-        let err = start_query(&Arc::new(manager), None)
-            .await
-            .unwrap()
-            .unwrap_err();
-        assert!(err.contains("401"), "{err}");
-        assert!(
-            !err.contains("private-id") && !err.contains("secret"),
-            "{err}"
-        );
-        background.abort();
-    }
-
-    #[tokio::test]
     async fn waiting_for_a_dial_obeys_the_query_deadline() {
-        let (manager, background) = test_manager(TestTransport::default()).await;
+        let manager = test_manager(MockState::default()).await;
         let Backend::Encrypted(channel) = &manager.entries[0].backend else {
-            unreachable!()
+            unreachable!();
         };
         channel.state.lock().unwrap().exchange = None;
         let held = channel.dial_lock.lock().await;
@@ -1885,7 +1855,6 @@ mod tests {
         .unwrap();
         assert!(result.unwrap_err().contains("deadline"));
         drop(held);
-        background.abort();
     }
 
     #[test]
@@ -1918,22 +1887,15 @@ mod tests {
     #[tokio::test]
     async fn candidate_dial_leaves_time_for_the_next_address() {
         let deadline = Instant::now() + Duration::from_millis(100);
+        let candidate = dial_deadline(Some(deadline), 2);
         assert!(
-            finish::<_, TestTransport>(
-                std::future::pending(),
-                Some(dial_deadline(Some(deadline), 2))
-            )
-            .await
-            .is_err()
+            within(Some(candidate), std::future::pending::<()>())
+                .await
+                .is_err()
         );
-        let (exchange, _alive) = finish(
-            std::future::ready(Ok(TestTransport::default())),
-            Some(dial_deadline(Some(deadline), 1)),
-        )
-        .await
-        .unwrap();
+        let (exchange, _alive) = MockClient::pair(MockState::default());
         assert!(
-            send(&exchange, encrypted_test_query(0), Some(deadline))
+            send(&exchange, &encrypted_test_query(0), Some(deadline))
                 .await
                 .is_ok()
         );
@@ -1941,25 +1903,18 @@ mod tests {
 
     #[tokio::test]
     async fn dot_accepts_more_than_32_inflight_requests() {
-        use hickory_net::runtime::iocompat::AsyncIoTokioAsStd;
-        use hickory_net::tcp::{TcpClientStream, TcpStream};
         tokio::time::timeout(Duration::from_secs(2), async {
             let (client, mut server) = tokio::io::duplex(4096);
-            let (stream, handle) =
-                TcpStream::from_stream(AsyncIoTokioAsStd(client), "127.0.0.1:853".parse().unwrap());
-            let (exchange, _alive) = connect_dot(
-                std::future::ready(Ok(TcpClientStream::from_stream(stream))),
-                handle,
-                None,
-            )
-            .await
-            .unwrap();
+            let (dot_client, _alive) = dot::spawn_stream(client);
+            let exchange = Connection::Dot(dot_client);
             let mut pending = tokio::task::JoinSet::new();
             let mut responses = Vec::new();
             for _ in 0..64 {
                 let exchange = exchange.clone();
                 pending.spawn(async move {
-                    send(&exchange, encrypted_test_query(0), None).await.is_ok()
+                    send(&exchange, &encrypted_test_query(0), None)
+                        .await
+                        .is_ok()
                 });
                 let len = server.read_u16().await.unwrap();
                 let mut query = vec![0; len as usize];
@@ -1981,19 +1936,29 @@ mod tests {
 
     #[tokio::test]
     async fn request_after_background_exit_classifies_as_transport() {
-        let (exchange, background) = DnsExchange::from_stream(TestTransport::default());
-        drop(background);
-        match send(&exchange, encrypted_test_query(0), None).await {
+        let (client, server) = tokio::io::duplex(64);
+        drop(server);
+        let (dot_client, alive) = dot::spawn_stream(client);
+        for _ in 0..50 {
+            if !alive.load(Ordering::Acquire) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        let exchange = Connection::Dot(dot_client);
+        match send(&exchange, &encrypted_test_query(0), None).await {
             Err(SendFailure::Transport(err)) => assert_eq!(err, "connection closed"),
-            _ => panic!("a request after the background exits must classify as Transport"),
+            other => panic!(
+                "a request after the background exits must classify as Transport, got {other:?}"
+            ),
         }
     }
 
     #[tokio::test]
     async fn expired_last_answer_does_not_keep_blackholed_connection_responsive() {
-        let (manager, background) = test_manager(TestTransport {
+        let manager = test_manager(MockState {
             silent: true,
-            ..TestTransport::default()
+            ..MockState::default()
         })
         .await;
         let Backend::Encrypted(channel) = &manager.entries[0].backend else {
@@ -2013,8 +1978,6 @@ mod tests {
         let state = channel.state.lock().unwrap();
         assert!(state.exchange.is_none());
         assert!(state.cooldown_until.is_some());
-        drop(state);
-        background.abort();
     }
 
     #[tokio::test]
@@ -2042,11 +2005,10 @@ mod tests {
                 .bootstrap
                 .has_active_failure("dns.example", IpStack::V4)
         );
-        let (exchange, old_bg) = DnsExchange::from_stream(TestTransport {
+        let (exchange, alive) = MockClient::pair(MockState {
             silent: true,
-            ..TestTransport::default()
+            ..MockState::default()
         });
-        let (alive, old_bg) = spawn_background_alive(old_bg);
         {
             let mut state = channel.state.lock().unwrap();
             state.store(exchange, alive);
@@ -2066,8 +2028,7 @@ mod tests {
             result = &mut query => panic!("silent connection answered: {result:?}"),
             () = tokio::time::sleep(Duration::from_millis(20)) => {}
         }
-        let (successor, succ_bg) = DnsExchange::from_stream(TestTransport::default());
-        let (succ_alive, succ_bg) = spawn_background_alive(succ_bg);
+        let (successor, succ_alive) = MockClient::pair(MockState::default());
         channel.state.lock().unwrap().store(successor, succ_alive);
         query.await.expect("stale retry must reach successor");
         assert!(
@@ -2076,8 +2037,6 @@ mod tests {
                 .has_active_failure("dns.example", IpStack::V4),
             "stale deadline retry must call bootstrap.reset(&self.up.host)"
         );
-        old_bg.abort();
-        succ_bg.abort();
     }
 
     #[tokio::test]
@@ -2205,6 +2164,35 @@ mod tests {
             .unwrap()
             .dangerous()
             .with_custom_certificate_verifier(Arc::new(TestCertVerifier))
+            .with_no_client_auth();
+        let mut server_cfg = rustls::ServerConfig::builder_with_provider(provider)
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .with_no_client_auth()
+            .with_single_cert(
+                vec![CertificateDer::from(TEST_CERT_DER)],
+                PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(TEST_KEY_DER)),
+            )
+            .unwrap();
+        if let Some(proto) = alpn {
+            server_cfg.alpn_protocols = vec![proto.to_vec()];
+        }
+        (Arc::new(client_cfg), Arc::new(server_cfg))
+    }
+
+    /// Build TLS configs using rustls's real WebPKI verifier trusting `TEST_CERT_DER`
+    /// (whose CN/SAN is `resolver.test`), so hostname mismatches produce real
+    /// `rustls::CertificateError::NotValidForNameContext` errors.
+    pub(super) fn test_tls_configs_strict(
+        alpn: Option<&[u8]>,
+    ) -> (Arc<rustls::ClientConfig>, Arc<rustls::ServerConfig>) {
+        let provider = Arc::new(crypto_provider());
+        let mut roots = rustls::RootCertStore::empty();
+        roots.add(CertificateDer::from(TEST_CERT_DER)).unwrap();
+        let client_cfg = rustls::ClientConfig::builder_with_provider(provider.clone())
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .with_root_certificates(roots)
             .with_no_client_auth();
         let mut server_cfg = rustls::ServerConfig::builder_with_provider(provider)
             .with_safe_default_protocol_versions()
@@ -2388,7 +2376,7 @@ mod tests {
 
         let q1 = encrypted_test_query(0);
         let r1 = channel.query(&q1, None, None).await.unwrap();
-        crate::wire::validate_response(&q1.to_vec().unwrap(), &r1).unwrap();
+        crate::wire::validate_response(&q1, &r1).unwrap();
         assert_eq!(channel.state.lock().unwrap().generation, 1);
 
         first_closed_rx.await.unwrap();
@@ -2402,7 +2390,7 @@ mod tests {
 
         let q2 = encrypted_test_query(0);
         let r2 = channel.query(&q2, None, None).await.unwrap();
-        crate::wire::validate_response(&q2.to_vec().unwrap(), &r2).unwrap();
+        crate::wire::validate_response(&q2, &r2).unwrap();
         assert_eq!(channel.state.lock().unwrap().generation, 2);
         assert_eq!(accept_count.load(Ordering::Relaxed), 2);
         assert_eq!(channel.state.lock().unwrap().connect_failures, 0);
@@ -2518,7 +2506,7 @@ mod tests {
 
         let q1 = encrypted_test_query(0);
         let r1 = channel.query(&q1, None, None).await.unwrap();
-        crate::wire::validate_response(&q1.to_vec().unwrap(), &r1).unwrap();
+        crate::wire::validate_response(&q1, &r1).unwrap();
         assert_eq!(channel.state.lock().unwrap().generation, 1);
 
         first_closed_rx.await.unwrap();
@@ -2526,7 +2514,7 @@ mod tests {
 
         let q2 = encrypted_test_query(0);
         let r2 = channel.query(&q2, None, None).await.unwrap();
-        crate::wire::validate_response(&q2.to_vec().unwrap(), &r2).unwrap();
+        crate::wire::validate_response(&q2, &r2).unwrap();
         assert_eq!(channel.state.lock().unwrap().generation, 2);
         assert_eq!(accept_count.load(Ordering::Relaxed), 2);
         assert_eq!(channel.state.lock().unwrap().connect_failures, 0);
@@ -2551,21 +2539,19 @@ mod tests {
         let Backend::Encrypted(u0) = &manager.entries[0].backend else {
             unreachable!();
         };
-        let (ex0, bg0) = DnsExchange::from_stream(TestTransport {
+        let (ex0, alive0) = MockClient::pair(MockState {
             silent: true,
-            ..TestTransport::default()
+            ..MockState::default()
         });
-        let (alive0, bg0) = spawn_background_alive(bg0);
         u0.state.lock().unwrap().store(ex0, alive0);
 
         let Backend::Encrypted(u1) = &manager.entries[1].backend else {
             unreachable!();
         };
-        let (ex1, bg1) = DnsExchange::from_stream(TestTransport::default());
-        let (alive1, bg1) = spawn_background_alive(bg1);
+        let (ex1, alive1) = MockClient::pair(MockState::default());
         u1.state.lock().unwrap().store(ex1, alive1);
 
-        let query = encrypted_test_query(0).to_vec().unwrap();
+        let query = encrypted_test_query(0);
         let mut all = tokio::task::JoinSet::new();
         for wave in 0..4 {
             for _ in 0..130 {
@@ -2589,7 +2575,5 @@ mod tests {
             manager.attempts.available_permits(),
             super::super::MAX_ATTEMPTS
         );
-        bg0.abort();
-        bg1.abort();
     }
 }

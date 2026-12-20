@@ -10,19 +10,9 @@ keywords = ["dns", "doh", "doh3", "dot", "doq"]
 categories = ["network-programming", "command-line-utilities"]
 
 [dependencies]
-# DNS exchanges, DoT/DoQ, bounded HTTP bodies and DNS wire types.
-# Enable only aws-lc-rs-backed transports, not local DNSSEC validation.
-# aws-lc-rs provides the post-quantum X25519MLKEM768 key exchange.
-hickory-net = { version = "0.26.4", default-features = false, features = [
-    "tokio",
-    "https-aws-lc-rs",
-    "h3-aws-lc-rs",
-    "quic-aws-lc-rs",
-    "tls-aws-lc-rs",
-] }
-# Use Hickory's existing HTTP dependencies directly to retain response headers.
+# Direct encrypted transports (DoH/DoH3/DoT/DoQ) on aws-lc-rs (X25519MLKEM768)
+# without full DNS message tree parsing or re-encoding on the forwarding hot path.
 bytes = "1"
-futures-core = { version = "0.3", default-features = false }
 h2 = "0.4"
 h3 = "0.0.8"
 h3-quinn = "0.0.10"
@@ -44,7 +34,6 @@ tokio = { version = "1", default-features = false, features = [
 serde = { version = "1", features = ["derive"] }
 toml = { version = "1", default-features = false, features = ["std", "serde", "parse", "display"] }
 log = { version = "0.4", features = ["std"] }
-lru = "0.19"
 lexopt = "0.3"
 # Already in Tokio's dependency graph. Safe access to Darwin IP[V6]_BOUND_IF.
 socket2 = { version = "0.6", features = ["all"] }
@@ -58,17 +47,14 @@ objc2-system-configuration = { version = "0.3.2", default-features = false, feat
 tokio = { version = "1", default-features = false, features = ["test-util"] }
 
 [profile.release]
-# "z" also enables aws-lc-sys size-optimized mode (OPENSSL_SMALL): about 0.6 MiB
-# smaller on arm64 and 1.2 MiB on x86_64, at a sub-millisecond cost per TLS handshake.
-opt-level = "z"
+# Keep dnsrivet at -O3 while setting dependency crates to "z" under fat LTO:
+# aws-lc-sys builds with OPENSSL_SMALL (-1.05 MiB) and rustc's minsize/optsize
+# attributes on the remaining Rust dependencies survive LTO (-352 KiB more).
+opt-level = 3
 lto = true
 codegen-units = 1
 panic = "abort"
 strip = "symbols"
 
-# Hickory parses every encrypted DNS response before DNSRivet can return its
-# wire buffer. Keep the daemon and TLS stack size optimized, but compile this
-# parser at speed level 3. The release binary grows by about 1.5% while the
-# measured 48 KiB DoH body path is about 28% faster on Apple Silicon.
-[profile.release.package.hickory-proto]
-opt-level = 3
+[profile.release.package."*"]
+opt-level = "z"

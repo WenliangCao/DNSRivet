@@ -12,11 +12,13 @@ use crate::wire;
 use bytes::Bytes;
 use cache::Cache;
 use std::net::{IpAddr, SocketAddr};
+use std::pin::Pin;
 use std::sync::Arc;
 #[cfg(test)]
 use std::sync::atomic::Ordering;
+use std::task::Poll;
 use std::time::{Duration, Instant};
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
 use tokio::net::{TcpListener, TcpStream, UdpSocket};
 use tokio::sync::Semaphore;
 
@@ -24,6 +26,9 @@ use tokio::sync::Semaphore;
 const MAX_INFLIGHT: usize = 512;
 const MAX_TCP_CONNECTIONS: usize = 64;
 const MAX_TCP_INFLIGHT_PER_CONN: usize = 32;
+// Bound synchronous datagram draining per readiness wakeup so TCP and upstream
+// tasks never starve on the single-threaded reactor.
+const UDP_BATCH_LIMIT: usize = 64;
 // One grace period for a duplicate. Uncacheable answers and unbounded
 // upstream timeouts must not serialize the entire queue behind one leader.
 const FILL_WAIT: Duration = Duration::from_millis(50);
@@ -80,11 +85,13 @@ pub async fn serve(config: Config, managed: bool) -> Result<(), String> {
     }
     let mut cache = Cache::new(config.service.cache_enable, config.service.cache_size);
     cache.split_negative_ttl = config.service.split_negative_ttl;
+    let rule_index = wire::SuffixTable::new(&config.split_dns);
     let resolver = Arc::new(Resolver {
         manager: Arc::new(manager),
         cache,
         flush: tokio::sync::Notify::new(),
         rules: config.split_dns,
+        rule_index,
         inflight: Arc::new(Semaphore::new(MAX_INFLIGHT)),
     });
     let tcp_connections = Arc::new(Semaphore::new(MAX_TCP_CONNECTIONS));
@@ -263,6 +270,7 @@ struct Resolver {
     manager: Arc<Manager>,
     cache: Cache,
     rules: Vec<SplitRule>,
+    rule_index: wire::SuffixTable,
     inflight: Arc<Semaphore>,
 }
 
@@ -305,57 +313,80 @@ async fn udp_loop(sock: Arc<UdpSocket>, resolver: Arc<Resolver>) {
     // The extra byte detects datagrams clipped by recv_from. Oversized input
     // must not be forwarded as if it were a complete, valid 4 KiB query.
     let mut buf = vec![0u8; MAX_QUERY_SIZE + 1];
-    let mut response = Vec::new();
+    let mut response = Vec::with_capacity(512);
     let mut last_warning = None;
     loop {
-        let (n, peer) = match sock.recv_from(&mut buf).await {
-            Ok(received) => received,
-            Err(err) => {
-                if warning_due(&mut last_warning) {
-                    log::warn!("udp recv error: {err}");
+        if let Err(err) = sock.readable().await {
+            if warning_due(&mut last_warning) {
+                log::warn!("udp recv error: {err}");
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            continue;
+        }
+        for _ in 0..UDP_BATCH_LIMIT {
+            let (n, peer) = match sock.try_recv_from(&mut buf) {
+                Ok(received) => received,
+                Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => break,
+                Err(err) => {
+                    if warning_due(&mut last_warning) {
+                        log::warn!("udp recv error: {err}");
+                    }
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                    break;
                 }
-                tokio::time::sleep(Duration::from_millis(50)).await;
+            };
+            if !(12..=MAX_QUERY_SIZE).contains(&n) || buf[2] & 0x80 != 0 {
                 continue;
             }
-        };
-        if !(12..=MAX_QUERY_SIZE).contains(&n) || buf[2] & 0x80 != 0 {
-            continue;
-        }
-        let query = &buf[..n];
-        let Resolver { cache, rules, .. } = &*resolver;
-        let miss = lookup(&resolver.manager, cache, rules, query, false, &mut response);
-        // Inline replies need no task or forwarding slot. A blocked send
-        // must take the same bounded path as a miss before we spawn it.
-        if miss.is_none() {
-            match sock.try_send_to(&response, peer) {
-                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {}
-                _ => continue,
+            let query = &buf[..n];
+            let Resolver {
+                cache,
+                rules,
+                rule_index,
+                ..
+            } = &*resolver;
+            let miss = lookup_indexed(
+                &resolver.manager,
+                cache,
+                rules,
+                Some(rule_index),
+                query,
+                false,
+                &mut response,
+            );
+            // Inline replies need no task or forwarding slot. A blocked send
+            // must take the same bounded path as a miss before we spawn it.
+            if miss.is_none() {
+                match sock.try_send_to(&response, peer) {
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {}
+                    _ => continue,
+                }
             }
-        }
-        let Ok(permit) = resolver.inflight.clone().try_acquire_owned() else {
-            if warning_due(&mut last_warning) {
-                log::warn!("dropping query: {MAX_INFLIGHT} already in flight");
-            }
-            continue;
-        };
-        let sock = sock.clone();
-        let Some(miss) = miss else {
-            let reply = std::mem::take(&mut response);
+            let Ok(permit) = resolver.inflight.clone().try_acquire_owned() else {
+                if warning_due(&mut last_warning) {
+                    log::warn!("dropping query: {MAX_INFLIGHT} already in flight");
+                }
+                continue;
+            };
+            let sock = sock.clone();
+            let Some(miss) = miss else {
+                let reply = std::mem::take(&mut response);
+                tokio::spawn(async move {
+                    let _ = sock.send_to(&reply, peer).await;
+                    drop(permit);
+                });
+                continue;
+            };
+            let query = Bytes::copy_from_slice(query);
+            let resolver = resolver.clone();
             tokio::spawn(async move {
-                let _ = sock.send_to(&reply, peer).await;
+                let response = miss
+                    .forward(&resolver.manager, &resolver.cache, &query, false)
+                    .await;
+                let _ = sock.send_to(&response, peer).await;
                 drop(permit);
             });
-            continue;
-        };
-        let query = Bytes::copy_from_slice(query);
-        let resolver = resolver.clone();
-        tokio::spawn(async move {
-            let response = miss
-                .forward(&resolver.manager, &resolver.cache, &query, false)
-                .await;
-            let _ = sock.send_to(&response, peer).await;
-            drop(permit);
-        });
+        }
     }
 }
 
@@ -395,116 +426,228 @@ fn warning_due(last: &mut Option<Instant>) -> bool {
     true
 }
 
-/// Read a frame and reserve the global budget. The connection task owns
-/// its local budget via pending.len() and the batch permit count. Keep this
-/// future pinned across writes, even between the two length octets.
-async fn read_query(
-    reader: &mut (impl tokio::io::AsyncRead + Unpin),
-    query: &mut Vec<u8>,
-    inflight: &Arc<Semaphore>,
-) -> std::io::Result<Option<tokio::sync::OwnedSemaphorePermit>> {
-    loop {
-        let Ok(Ok(size)) = tokio::time::timeout(TCP_IDLE_TIMEOUT, reader.read_u16()).await else {
-            return Ok(None); // Half-close or idle. Drain outstanding replies.
-        };
-        let n = usize::from(size);
-        if !(12..=MAX_QUERY_SIZE).contains(&n) {
-            return Err(std::io::ErrorKind::InvalidData.into());
+/// Write all bytes, touching Tokio's timer wheel only when the socket blocks.
+/// Never resume a connection after a partial write times out or fails.
+async fn write_all_timed(
+    writer: &mut (impl AsyncWrite + Unpin),
+    mut data: &[u8],
+) -> std::io::Result<()> {
+    let remaining = std::future::poll_fn(|cx| {
+        while !data.is_empty() {
+            match Pin::new(&mut *writer).poll_write(cx, data) {
+                Poll::Ready(Ok(0)) => {
+                    return Poll::Ready(Err(std::io::ErrorKind::WriteZero.into()));
+                }
+                Poll::Ready(Ok(n)) => data = &data[n..],
+                Poll::Ready(Err(err)) => return Poll::Ready(Err(err)),
+                Poll::Pending => return Poll::Ready(Ok(data)),
+            }
         }
-        query.resize(n, 0);
-        tokio::time::timeout(TCP_IDLE_TIMEOUT, reader.read_exact(query)).await??;
-        if query[2] & 0x80 == 0 {
-            return Ok(
-                tokio::time::timeout(TCP_IDLE_TIMEOUT, inflight.clone().acquire_owned())
-                    .await
-                    .ok()
-                    .and_then(Result::ok),
-            );
-        }
+        Poll::Ready(Ok(&[][..]))
+    })
+    .await?;
+    if !remaining.is_empty() {
+        tokio::time::timeout(TCP_IDLE_TIMEOUT, writer.write_all(remaining)).await??;
     }
+    Ok(())
+}
+
+/// Cancellation-safe read into `read_buf[read_end..]`. Avoids registering an
+/// idle timer when bytes are already queued in the kernel socket buffer.
+async fn read_more(
+    reader: &mut (impl AsyncRead + Unpin),
+    read_buf: &mut [u8],
+    read_pos: &mut usize,
+    read_end: &mut usize,
+) -> std::io::Result<bool> {
+    if *read_pos > 0 {
+        let rem = *read_end - *read_pos;
+        if rem > 0 {
+            read_buf.copy_within(*read_pos..*read_end, 0);
+        }
+        *read_pos = 0;
+        *read_end = rem;
+    }
+    let dst = &mut read_buf[*read_end..];
+    let probe = std::future::poll_fn(|cx| {
+        let mut rbuf = ReadBuf::new(dst);
+        match Pin::new(&mut *reader).poll_read(cx, &mut rbuf) {
+            Poll::Ready(Ok(())) => Poll::Ready(Some(Ok(rbuf.filled().len()))),
+            Poll::Ready(Err(err)) => Poll::Ready(Some(Err(err))),
+            Poll::Pending => Poll::Ready(None),
+        }
+    })
+    .await;
+    if let Some(result) = probe {
+        let n = result?;
+        *read_end += n;
+        return Ok(n > 0);
+    }
+    match tokio::time::timeout(TCP_IDLE_TIMEOUT, reader.read(dst)).await {
+        Ok(Ok(n)) => {
+            *read_end += n;
+            Ok(n > 0)
+        }
+        Ok(Err(err)) => Err(err),
+        Err(_) => Ok(false),
+    }
+}
+
+async fn write_completed_misses(
+    writer: &mut (impl AsyncWrite + Unpin),
+    first: Result<(Vec<u8>, tokio::sync::OwnedSemaphorePermit), tokio::task::JoinError>,
+    pending: &mut tokio::task::JoinSet<(Vec<u8>, tokio::sync::OwnedSemaphorePermit)>,
+    frame: &mut Vec<u8>,
+    permits: &mut Vec<tokio::sync::OwnedSemaphorePermit>,
+) -> std::io::Result<()> {
+    let (reply, permit) = first.map_err(std::io::Error::other)?;
+    frame.extend_from_slice(&reply);
+    permits.push(permit);
+    while let Some(result) = pending.try_join_next() {
+        let (reply, permit) = result.map_err(std::io::Error::other)?;
+        frame.extend_from_slice(&reply);
+        permits.push(permit);
+    }
+    let res = write_all_timed(writer, frame).await;
+    frame.clear();
+    permits.clear();
+    res
 }
 
 /// RFC 7766. Only this task can write. Never resume a connection after a
 /// partial write fails. Each queued answer owns its permit until written.
 async fn tcp_conn(mut stream: TcpStream, resolver: Arc<Resolver>) -> std::io::Result<()> {
+    let _ = stream.set_nodelay(true);
     let (reader, writer) = stream.split();
     serve_tcp(reader, writer, resolver).await
 }
 
 async fn serve_tcp(
-    reader: impl tokio::io::AsyncRead + Unpin,
-    mut writer: impl tokio::io::AsyncWrite + Unpin,
+    mut reader: impl AsyncRead + Unpin,
+    mut writer: impl AsyncWrite + Unpin,
     resolver: Arc<Resolver>,
 ) -> std::io::Result<()> {
-    let mut reader = tokio::io::BufReader::with_capacity(MAX_QUERY_SIZE + 2, reader);
+    let mut read_buf = vec![0u8; MAX_QUERY_SIZE + 2];
+    let mut read_pos = 0usize;
+    let mut read_end = 0usize;
     let mut pending = tokio::task::JoinSet::<(Vec<u8>, tokio::sync::OwnedSemaphorePermit)>::new();
-    let mut query = Vec::new();
     let mut response = Vec::new();
     let mut frame = Vec::new();
+    let mut write_permits = Vec::new();
     let lookup_tcp = |query: &[u8], response: &mut Vec<u8>| {
-        lookup(
+        lookup_indexed(
             &resolver.manager,
             &resolver.cache,
             &resolver.rules,
+            Some(&resolver.rule_index),
             query,
             true,
             response,
         )
     };
     let mut reading = true;
+    let mut reserved_permit: Option<tokio::sync::OwnedSemaphorePermit> = None;
     while reading || !pending.is_empty() {
-        // read_exact and read_u16 aren't cancellation safe. Keep the *same*
-        // read/permit future pinned while completed requests release slots.
-        let next = {
-            let read = read_query(&mut reader, &mut query, &resolver.inflight);
-            tokio::pin!(read);
+        // Process every complete frame already buffered in memory without
+        // arming timers, copying hits, or contending on the global semaphore.
+        let mut need_permit_for_miss = false;
+        if reading {
             loop {
-                if pending.is_empty() {
-                    break if reading { read.await? } else { None };
+                let avail = &read_buf[read_pos..read_end];
+                let Some((len, rest)) = avail.split_first_chunk::<2>() else {
+                    break;
+                };
+                let size = usize::from(u16::from_be_bytes(*len));
+                if !(12..=MAX_QUERY_SIZE).contains(&size) {
+                    return Err(std::io::ErrorKind::InvalidData.into());
                 }
-                tokio::select! {
-                    biased;
-                    Some(result) = pending.join_next() => {
-                        let (reply, _permit) = result.map_err(std::io::Error::other)?;
-                        tokio::time::timeout(TCP_IDLE_TIMEOUT, writer.write_all(&reply)).await??;
-                    }
-                    next = &mut read, if reading && pending.len() < MAX_TCP_INFLIGHT_PER_CONN => break next?,
-                }
-            }
-        };
-        let Some(mut permit) = next else {
-            reading = false;
-            continue;
-        };
-        if let Some(miss) = lookup_tcp(&query, &mut response) {
-            let resolver = resolver.clone();
-            let query = Bytes::from(std::mem::take(&mut query));
-            pending.spawn(async move {
-                let reply = miss
-                    .forward(&resolver.manager, &resolver.cache, &query, true)
-                    .await;
-                (tcp_frame(&query, reply), permit)
-            });
-        } else {
-            frame.clear();
-            append_frame(&mut frame, &response);
-            // Each spawned miss owns one slot, as does every inline frame.
-            // Batch complete, already-buffered hits only. Never delay a write
-            // for another byte, a permit, or an upstream response.
-            while pending.len() + permit.num_permits() < MAX_TCP_INFLIGHT_PER_CONN
-                && frame.len() < 2 * MAX_QUERY_SIZE
-                && let Some(next) = buffered_query(reader.buffer())
-                && let Ok(extra) = resolver.inflight.clone().try_acquire_owned()
-            {
-                if lookup_tcp(next, &mut response).is_some() {
+                if rest.len() < size {
                     break;
                 }
-                permit.merge(extra);
-                append_frame(&mut frame, &response);
-                let n = 2 + next.len();
-                tokio::io::AsyncBufReadExt::consume(&mut reader, n);
+                let Some(payload) = buffered_query(avail) else {
+                    // QR=1 packet on client stream: skip without answering.
+                    read_pos += 2 + size;
+                    continue;
+                };
+                if let Some(miss) = lookup_tcp(payload, &mut response) {
+                    if pending.len() >= MAX_TCP_INFLIGHT_PER_CONN {
+                        break;
+                    }
+                    let permit = match reserved_permit.take() {
+                        Some(permit) => permit,
+                        None => match resolver.inflight.clone().try_acquire_owned() {
+                            Ok(permit) => permit,
+                            Err(_) => {
+                                need_permit_for_miss = true;
+                                break;
+                            }
+                        },
+                    };
+                    let query = Bytes::copy_from_slice(payload);
+                    read_pos += 2 + size;
+                    let resolver = resolver.clone();
+                    pending.spawn(async move {
+                        let reply = miss
+                            .forward(&resolver.manager, &resolver.cache, &query, true)
+                            .await;
+                        (tcp_frame(&query, reply), permit)
+                    });
+                } else {
+                    append_frame(&mut frame, &response);
+                    read_pos += 2 + size;
+                    if frame.len() >= 16 * 1024 {
+                        write_all_timed(&mut writer, &frame).await?;
+                        frame.clear();
+                    }
+                }
             }
-            tokio::time::timeout(TCP_IDLE_TIMEOUT, writer.write_all(&frame)).await??;
+        }
+        // Never hold a reserved forwarding permit while idle or writing.
+        reserved_permit = None;
+        if !frame.is_empty() {
+            write_all_timed(&mut writer, &frame).await?;
+            frame.clear();
+        }
+        if !reading || pending.len() >= MAX_TCP_INFLIGHT_PER_CONN {
+            if let Some(result) = pending.join_next().await {
+                write_completed_misses(
+                    &mut writer,
+                    result,
+                    &mut pending,
+                    &mut frame,
+                    &mut write_permits,
+                )
+                .await?;
+            }
+            continue;
+        }
+        if need_permit_for_miss {
+            let acquire =
+                tokio::time::timeout(TCP_IDLE_TIMEOUT, resolver.inflight.clone().acquire_owned());
+            tokio::select! {
+                biased;
+                Some(result) = pending.join_next(), if !pending.is_empty() => {
+                    write_completed_misses(&mut writer, result, &mut pending, &mut frame, &mut write_permits).await?;
+                }
+                acquired = acquire => {
+                    match acquired {
+                        Ok(Ok(permit)) => reserved_permit = Some(permit),
+                        _ => reading = false,
+                    }
+                }
+            }
+            continue;
+        }
+        tokio::select! {
+            biased;
+            Some(result) = pending.join_next(), if !pending.is_empty() => {
+                write_completed_misses(&mut writer, result, &mut pending, &mut frame, &mut write_permits).await?;
+            }
+            more = read_more(&mut reader, &mut read_buf, &mut read_pos, &mut read_end) => {
+                if !more? {
+                    reading = false;
+                }
+            }
         }
     }
     Ok(())
@@ -546,7 +689,7 @@ enum Destination {
 struct Miss {
     generation: u64,
     target: Destination,
-    meta: Option<wire::QueryMeta>,
+    meta: Option<wire::OwnedQueryMeta>,
 }
 
 fn scoped_route<'a>(
@@ -563,7 +706,23 @@ fn scoped_route<'a>(
     Ok(Some(route))
 }
 
+fn scoped_route_for_qname<'a>(
+    query: &[u8],
+    qname: &[u8],
+    routes: &'a [ScopedRoute],
+) -> Result<Option<&'a ScopedRoute>, u8> {
+    let Some(index) = wire::match_qname_suffix(qname, routes) else {
+        return Ok(None);
+    };
+    let route = &routes[index];
+    if route.suffix == crate::osdns::NAT64_NAME && !wire::nat64_discovery(query)? {
+        return Ok(None);
+    }
+    Ok(Some(route))
+}
+
 /// None means the reply is ready in `response`; misses leave it untouched.
+#[cfg(test)]
 fn lookup(
     manager: &Manager,
     cache: &Cache,
@@ -572,11 +731,61 @@ fn lookup(
     client_tcp: bool,
     response: &mut Vec<u8>,
 ) -> Option<Miss> {
+    lookup_indexed(manager, cache, rules, None, query, client_tcp, response)
+}
+
+fn lookup_indexed(
+    manager: &Manager,
+    cache: &Cache,
+    rules: &[SplitRule],
+    rule_index: Option<&wire::SuffixTable>,
+    query: &[u8],
+    client_tcp: bool,
+    response: &mut Vec<u8>,
+) -> Option<Miss> {
     if wire::is_multi_question_query(query) {
         *response = formerr(query);
         return None;
     }
-    let target = if let Some(i) = wire::match_domain_suffix(query, rules) {
+    if rules.is_empty() && manager.scoped.is_none() {
+        let meta = cache.query_meta(query);
+        if let Some(parsed) = &meta
+            && cached_reply(cache, parsed, query, client_tcp, response)
+        {
+            return None;
+        }
+        return Some(Miss {
+            generation: cache.generation(),
+            target: Destination::Default,
+            meta: meta.map(wire::QueryMeta::into_owned),
+        });
+    }
+    // Parse standard cacheable queries once so split-DNS, scoped routes, and
+    // cache lookup share the same canonical lowercase wire QNAME.
+    let parsed_meta = cache.query_meta(query);
+    let target = if let Some(parsed) = &parsed_meta {
+        let qname = parsed.qname();
+        if let Some(i) = rule_index.map_or_else(
+            || wire::match_qname_suffix(qname, rules),
+            |table| table.match_qname(qname),
+        ) {
+            Destination::Manual(rules[i].target)
+        } else if let Some(active) = &manager.scoped {
+            match scoped_route_for_qname(query, qname, &active.borrow()) {
+                Ok(Some(route)) => Destination::Scoped(Box::new(route.clone())),
+                Ok(None) => Destination::Default,
+                Err(rcode) => {
+                    *response = wire::error_response(query, rcode);
+                    return None;
+                }
+            }
+        } else {
+            Destination::Default
+        }
+    } else if let Some(i) = rule_index.map_or_else(
+        || wire::match_domain_suffix(query, rules),
+        |table| table.match_query(query),
+    ) {
         Destination::Manual(rules[i].target)
     } else if let Some(active) = &manager.scoped {
         match scoped_route(query, &active.borrow()) {
@@ -591,9 +800,7 @@ fn lookup(
         Destination::Default
     };
     let meta = match target {
-        Destination::Default | Destination::Manual(SplitTarget::Upstream(_)) => {
-            cache.query_meta(query)
-        }
+        Destination::Default | Destination::Manual(SplitTarget::Upstream(_)) => parsed_meta,
         _ => None,
     };
     if let Some(parsed) = &meta
@@ -604,17 +811,18 @@ fn lookup(
     Some(Miss {
         generation: cache.generation(),
         target,
-        meta,
+        meta: meta.map(wire::QueryMeta::into_owned),
     })
 }
 
-fn cached_reply(
+fn cached_reply<'a>(
     cache: &Cache,
-    meta: &wire::QueryMeta,
+    meta: impl Into<wire::QueryKey<'a>>,
     query: &[u8],
     tcp: bool,
     response: &mut Vec<u8>,
 ) -> bool {
+    let meta = meta.into();
     if !cache.get_into(meta, [query[0], query[1]], tcp, response) {
         return false;
     }
@@ -663,24 +871,9 @@ impl Miss {
         client_tcp: bool,
     ) -> Vec<u8> {
         let _fill = match self.meta.as_ref().map(|meta| cache.begin_fill(meta)) {
-            Some(Err(mut wait)) => {
-                let _ = tokio::time::timeout(FILL_WAIT, wait.changed()).await;
-                // A route may have changed while this query was asleep. Only
-                // use an ordinary cache hit after rechecking the destination.
-                let current = match &self.target {
-                    Destination::Manual(_) => self.generation == cache.generation(),
-                    Destination::Default => manager
-                        .scoped
-                        .as_ref()
-                        .is_none_or(|routes| scoped_route(query, &routes.borrow()) == Ok(None)),
-                    Destination::Scoped(_) => false,
-                };
-                if !current {
-                    return wire::servfail_response(query);
-                }
-                let mut reply = Vec::new();
-                if let Some(meta) = &self.meta
-                    && cached_reply(cache, meta, query, client_tcp, &mut reply)
+            Some(Err(wait)) => {
+                if let Some(reply) =
+                    Box::pin(self.wait_for_fill(manager, cache, query, client_tcp, wait)).await
                 {
                     return reply;
                 }
@@ -689,13 +882,78 @@ impl Miss {
             other => other.and_then(Result::ok),
         };
         let answer = match &self.target {
+            Destination::Default if manager.scoped.is_none() => {
+                manager.forward_answer(query, client_tcp).await
+            }
+            _ => Box::pin(self.forward_non_default(manager, cache, query, client_tcp)).await,
+        };
+        let Some(mut answer) = answer else {
+            return wire::servfail_response(query);
+        };
+        if self.target != Destination::Default
+            && let Some(cap) = cache.split_negative_ttl
+        {
+            wire::cap_negative_ttl(&mut answer.bytes, cap);
+        }
+        if answer.cacheable
+            && let Some(meta) = &self.meta
+            && (answer.bytes[3] & 15 != 2 || self.generation == cache.generation())
+        {
+            cache.store(meta, &answer.bytes, self.target != Destination::Default);
+        }
+        if client_tcp {
+            answer.bytes
+        } else {
+            udp_response(query, self.meta.as_ref(), answer.bytes)
+        }
+    }
+
+    async fn wait_for_fill(
+        &self,
+        manager: &Manager,
+        cache: &Cache,
+        query: &Bytes,
+        client_tcp: bool,
+        mut wait: tokio::sync::watch::Receiver<()>,
+    ) -> Option<Vec<u8>> {
+        let _ = tokio::time::timeout(FILL_WAIT, wait.changed()).await;
+        // A route may have changed while this query was asleep. Only
+        // use an ordinary cache hit after rechecking the destination.
+        let current = match &self.target {
+            Destination::Manual(_) => self.generation == cache.generation(),
+            Destination::Default => manager
+                .scoped
+                .as_ref()
+                .is_none_or(|routes| scoped_route(query, &routes.borrow()) == Ok(None)),
+            Destination::Scoped(_) => false,
+        };
+        if !current {
+            return Some(wire::servfail_response(query));
+        }
+        let mut reply = Vec::new();
+        if let Some(meta) = &self.meta
+            && cached_reply(cache, meta, query, client_tcp, &mut reply)
+        {
+            return Some(reply);
+        }
+        None
+    }
+
+    async fn forward_non_default(
+        &self,
+        manager: &Manager,
+        cache: &Cache,
+        query: &Bytes,
+        client_tcp: bool,
+    ) -> Option<crate::upstream::Answer> {
+        match &self.target {
             Destination::Manual(target) => {
                 if self.generation != cache.generation() {
-                    return wire::servfail_response(query);
+                    return None;
                 }
                 let result = manager.forward_split(query, client_tcp, *target).await;
                 if self.generation != cache.generation() {
-                    return wire::servfail_response(query);
+                    return None;
                 }
                 result
             }
@@ -723,33 +981,21 @@ impl Miss {
                     request.await
                 }
             }
-        };
-        let Some(mut answer) = answer else {
-            return wire::servfail_response(query);
-        };
-        if self.target != Destination::Default
-            && let Some(cap) = cache.split_negative_ttl
-        {
-            wire::cap_negative_ttl(&mut answer.bytes, cap);
-        }
-        if answer.cacheable
-            && let Some(meta) = &self.meta
-            && (answer.bytes[3] & 15 != 2 || self.generation == cache.generation())
-        {
-            cache.store(meta, &answer.bytes, self.target != Destination::Default);
-        }
-        if client_tcp {
-            answer.bytes
-        } else {
-            udp_response(query, self.meta.as_ref(), answer.bytes)
         }
     }
 }
 
-fn udp_response(query: &[u8], meta: Option<&wire::QueryMeta>, mut response: Vec<u8>) -> Vec<u8> {
+fn udp_response(
+    query: &[u8],
+    meta: Option<&wire::OwnedQueryMeta>,
+    mut response: Vec<u8>,
+) -> Vec<u8> {
     // All clients may receive at least 512 bytes, even without EDNS.
     if response.len() > 512 {
-        let max_payload = meta.map_or_else(|| wire::udp_payload_size(query), |meta| meta.udp_size);
+        let max_payload = meta.map_or_else(
+            || wire::udp_payload_size(query),
+            |meta| usize::from(meta.udp_size),
+        );
         wire::truncate_to(&mut response, max_payload, query);
     }
     response
@@ -797,6 +1043,7 @@ mod tests {
             manager,
             cache,
             rules: vec![],
+            rule_index: wire::SuffixTable::new(&[] as &[&str]),
             inflight,
         })
     }
@@ -1282,6 +1529,68 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn verify_tcp_miss_batching_and_permits() {
+        // 1) Coalesced misses in `write_completed_misses` must retain their
+        //    permits until `write_all_timed` finishes writing to the peer.
+        let manager = Arc::new(Manager::new(vec![], &[], vec![]).unwrap());
+        let q1 = named_a_query(0x1001, &[b"a"]);
+        let q2 = named_a_query(0x1002, &[b"b"]);
+        let mut two_frames = Vec::new();
+        append_frame(&mut two_frames, &q1);
+        append_frame(&mut two_frames, &q2);
+
+        let permits = Arc::new(Semaphore::new(2));
+        let resolver = test_resolver(manager.clone(), Cache::new(false, 0), permits.clone());
+        let expected_len = tcp_frame(&q1, wire::servfail_response(&q1)).len()
+            + tcp_frame(&q2, wire::servfail_response(&q2)).len();
+        // Hold less than one frame so `write_all_timed` blocks while holding permits.
+        let (writer, mut sink) = tokio::io::duplex(8);
+        let serving = tokio::spawn(serve_tcp(
+            std::io::Cursor::new(two_frames.clone()),
+            writer,
+            resolver,
+        ));
+        for _ in 0..8 {
+            tokio::task::yield_now().await;
+        }
+        assert_eq!(
+            permits.available_permits(),
+            0,
+            "permits must stay held until write_all_timed completes"
+        );
+        let mut received = Vec::new();
+        sink.read_to_end(&mut received).await.unwrap();
+        serving.await.unwrap().unwrap();
+        assert_eq!(received.len(), expected_len);
+        assert_eq!(permits.available_permits(), 2);
+
+        // 2) Global permit exhaustion (`need_permit_for_miss` + `reserved_permit`)
+        //    must deliver every pipelined miss without dropping buffered bytes.
+        let q3 = named_a_query(0x1003, &[b"c"]);
+        let mut three_frames = two_frames.clone();
+        append_frame(&mut three_frames, &q3);
+        let one_permit = Arc::new(Semaphore::new(1));
+        let resolver = test_resolver(manager, Cache::new(false, 0), one_permit.clone());
+        let (writer, mut sink) = tokio::io::duplex(4096);
+        let serving = tokio::spawn(serve_tcp(
+            std::io::Cursor::new(three_frames),
+            writer,
+            resolver,
+        ));
+        let mut ids = Vec::new();
+        for _ in 0..3 {
+            let len = usize::from(sink.read_u16().await.unwrap());
+            let mut reply = vec![0u8; len];
+            sink.read_exact(&mut reply).await.unwrap();
+            ids.push(u16::from_be_bytes([reply[0], reply[1]]));
+        }
+        serving.await.unwrap().unwrap();
+        ids.sort_unstable();
+        assert_eq!(ids, vec![0x1001, 0x1002, 0x1003]);
+        assert_eq!(one_permit.available_permits(), 1);
+    }
+
+    #[tokio::test]
     async fn tcp_per_conn_cap_prevents_exhausting_global_inflight() {
         let upstream = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
         let addr = upstream.local_addr().unwrap();
@@ -1554,7 +1863,7 @@ mod tests {
         // Poll the follower until it subscribes, then change the routing
         // table before it can see a cache hit. No wall-clock races.
         let query = named_a_query(1, &[b"Host", b"corp"]);
-        let meta = wire::parse_query_meta(&query).unwrap();
+        let owned_meta = wire::parse_query_meta(&query).unwrap().into_owned();
         for manual in [false, true] {
             for changed in [false, true] {
                 for cancel in [false, true] {
@@ -1569,7 +1878,7 @@ mod tests {
                         vec![]
                     };
                     let cache = Cache::new(true, 2);
-                    let leader = cache.begin_fill(&meta).unwrap();
+                    let leader = cache.begin_fill(&owned_meta).unwrap();
                     let mut wait =
                         std::pin::pin!(resolve_query(&manager, &cache, &rules, &query, false));
                     assert!(
@@ -1597,7 +1906,7 @@ mod tests {
                     answer[7] = 1;
                     answer
                         .extend_from_slice(&[192, 12, 0, 1, 0, 1, 0, 0, 0, 60, 0, 4, 192, 0, 2, 1]);
-                    cache.insert(&meta, &answer);
+                    cache.insert(&wire::parse_query_meta(&query).unwrap(), &answer);
                     let start = tokio::time::Instant::now();
                     if cancel {
                         drop(leader);
@@ -1941,11 +2250,13 @@ mod tests {
         ))
         .unwrap()
         .config;
+        let rule_index = wire::SuffixTable::new(&config.split_dns);
         let mut resolver = Resolver {
             flush: tokio::sync::Notify::new(),
             manager: Arc::new(Manager::new(config.upstreams, &[], vec![]).unwrap()),
             cache: Cache::new(true, 4),
             rules: config.split_dns,
+            rule_index,
             inflight: Arc::new(Semaphore::new(1)),
         };
         let hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));

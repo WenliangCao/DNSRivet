@@ -755,21 +755,14 @@ mod tests {
     }
 
     fn probe_answer(query: &[u8], count: u8, truncated: bool) -> Vec<u8> {
-        use hickory_net::proto::op::{Message, MessageType};
-        use hickory_net::proto::rr::{RData, Record, rdata::A};
-
-        let mut reply = Message::from_vec(query).unwrap();
-        reply.metadata.message_type = MessageType::Response;
-        reply.metadata.truncation = truncated;
-        let name = reply.queries[0].name().clone();
+        let mut reply = query.to_vec();
+        reply[2] |= 0x80 | if truncated { 0x02 } else { 0 };
+        reply[6..8].copy_from_slice(&u16::from(count).to_be_bytes());
         for suffix in 1..=count {
-            reply.add_answer(Record::from_rdata(
-                name.clone(),
-                30,
-                RData::A(A(std::net::Ipv4Addr::new(192, 0, 2, suffix))),
-            ));
+            reply
+                .extend_from_slice(&[0xc0, 0x0c, 0, 1, 0, 1, 0, 0, 0, 30, 0, 4, 192, 0, 2, suffix]);
         }
-        reply.to_vec().unwrap()
+        reply
     }
 
     fn send_truncated_probe(udp: &UdpSocket) {

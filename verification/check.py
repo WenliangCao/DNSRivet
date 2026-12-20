@@ -12,29 +12,46 @@ CONTROLS = {
     'proxy/cache': {
         'fill_lifetimes': ('self.pending.lock().unwrap().remove(self.key);', 'let _ = self.key;'),
         'cache_age': ('elapsed >= u64::from(entry.ttl)', 'elapsed > u64::from(entry.ttl)'),
-        'cached_udp_truncation': ('entry.response.len() > meta.udp_size',
-                                  'entry.response.len() >= meta.udp_size'),
+        'cached_udp_truncation': ('wire.len() > meta.udp_size',
+                                  'wire.len() >= meta.udp_size'),
         'route_cache': ('let route_dependent = split || failure;', 'let route_dependent = split;'),
+        'arena_lru': (
+            'if (hole.wrapping_sub(ideal) & mask) < (cur.wrapping_sub(ideal) & mask) {',
+            'if false {',
+        ),
     },
     'proxy/mod': {
         'duplicate_reuse_requires_a_cacheable_reply': (
             '&& cached_reply(cache, meta, query, client_tcp, &mut reply)', '&& false'),
         'waiter_rechecks_route_after_fill_or_timeout': ('if !current {', 'if false {'),
         'buffered_query_boundaries': ('&& payload[2] & 0x80 == 0', ''),
-        'interleaved_tcp_reads': ('reader.read_exact(query)', 'reader.read_exact(&mut query[1..])'),
-        'tcp_write_timeout': ('writer.write_all(&frame)', 'writer.write(&frame)'),
+        'interleaved_tcp_reads': ('read_buf.copy_within(*read_pos..*read_end, 0);', ''),
+        'tcp_write_timeout': ('tokio::time::timeout(TCP_IDLE_TIMEOUT, writer.write_all(remaining)).await??;',
+                              'let _ = writer.write(remaining).await?;'),
+        'tcp_miss_batching_and_permits': (
+            'let res = write_all_timed(writer, frame).await;\n    frame.clear();\n    permits.clear();',
+            'permits.clear();\n    let res = write_all_timed(writer, frame).await;\n    frame.clear();',
+        ),
     },
     'wire': {
         'key_fields': ('bytes[..n].make_ascii_lowercase();', 'bytes[..n + 4].make_ascii_lowercase();'),
         'question_comparison': ('&& sent_fields == echoed_fields', ''),
         'suffix_boundaries': ('p.is_empty() || p.ends_with(b".")', 'p.is_empty()'),
+        'suffix_table': (
+            'len_mask[wire_len >> 6] |= 1u64 << (wire_len & 63);',
+            'len_mask[wire_len >> 6] |= 1u64 << ((wire_len + 1) & 63);',
+        ),
+        'ttl_offset_aging': (
+            'wire[off..off + 4].copy_from_slice(&ttl.saturating_sub(elapsed).to_be_bytes());',
+            'wire[off..off + 4].copy_from_slice(&ttl.to_be_bytes());',
+        ),
+        'encrypted_query_validation': ('&& valid_edns_options(message, rr.rdata_offset, rr.end)', ''),
     },
     'probe': {
         'alias_conflicts': ('&& previous != answer', '&& false'),
     },
     'upstream/mod': {
-        'request_storage': ('Cow::Owned(self.bytes.into_owned())',
-                            'Cow::Owned(Bytes::copy_from_slice(&self.bytes))'),
+        'request_storage': ('query.clone()', 'Bytes::copy_from_slice(query)'),
         'saturated_dispatch': ('has_encrypted: needs_tls,', 'has_encrypted: false,'),
     },
     'upstream/legacy': {
@@ -55,6 +72,16 @@ CONTROLS = {
     },
     'upstream/encrypted/doh': {
         'http_age': ('wire::cap_negative_ttl(&mut bytes, u32::MAX);', ''),
+    },
+    'upstream/encrypted/dot': {
+        'dot_mux': ('if let std::collections::hash_map::Entry::Vacant(slot) = self.pending.entry(id) {\n                slot.insert(tx);',
+                    'if true {\n                self.pending.insert(id, tx);'),
+    },
+    'upstream/encrypted/doq': {
+        'doq_short_response_stop': (
+            'if resp_len < 12 {\n            let _ = recv.stop(DOQ_PROTOCOL_ERROR.into());',
+            'if resp_len < 12 {\n            let _ = recv.stop(3u32.into());',
+        ),
     },
     'osdns/macos': {
         'restore_inventories': ('if backup.location_id.is_some() && list(&backup)? != services {',
