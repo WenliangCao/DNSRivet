@@ -246,3 +246,41 @@ async fn concurrent_doh_replies_keep_their_own_age_after_an_http_error() {
         task.abort();
     }
 }
+
+#[tokio::test]
+#[ignore = "manual warm HTTP/2 and HTTP/3 encrypted round-trip benchmark"]
+async fn benchmark_doh_loopback() {
+    use std::time::Instant;
+
+    for proto in [Proto::Doh, Proto::Doh3] {
+        let hits = Arc::new(AtomicUsize::new(0));
+        let (manager, task) = loopback(proto, hits.clone()).await;
+        for (tags, pairs) in [(*b"01", 512), (*b"67", 64)] {
+            let [a, b] = tags.map(query);
+            let mut times = [0.; 7];
+            let mut size = 0;
+            for time in &mut times {
+                let start = Instant::now();
+                for _ in 0..pairs {
+                    let (x, y) = tokio::join!(manager.forward(&a, true), manager.forward(&b, true));
+                    let (x, y) = (x.unwrap(), y.unwrap());
+                    assert_eq!(x[..2], a[..2]);
+                    assert_eq!(y[..2], b[..2]);
+                    assert_eq!(ttl(&x), if tags[0] == b'0' { 600 } else { 350 });
+                    assert_eq!(ttl(&y), 350);
+                    assert_eq!(x.len(), y.len());
+                    size = x.len();
+                }
+                *time = start.elapsed().as_secs_f64() * 1e6 / (2 * pairs) as f64;
+            }
+            assert_eq!(hits.swap(0, Ordering::Relaxed), 14 * pairs);
+            times.sort_by(f64::total_cmp);
+            println!(
+                "{proto:?} loopback bytes={size} us/query median={:.2} samples={times:.2?}",
+                times[3]
+            );
+        }
+        task.abort();
+        let _ = task.await;
+    }
+}
