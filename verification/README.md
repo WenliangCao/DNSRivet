@@ -23,7 +23,7 @@ output. No privileged networking or system DNS changes are required.
 | [DNS](../.agents/skills/verify-dnsrivet-wire/SKILL.md) | wire | 75,776 question comparisons, 4,665 route cases |
 | [Probe](../.agents/skills/verify-dnsrivet-probe/SKILL.md) | probe | 41,371 ordered A/CNAME replies |
 | [Admission](../.agents/skills/verify-dnsrivet-upstream/SKILL.md) | upstream/mod | 768 saturated dispatches |
-| [UDP](../.agents/skills/verify-dnsrivet-upstream/SKILL.md) | upstream/legacy | Two questions, two address families and two binding modes |
+| [UDP](../.agents/skills/verify-dnsrivet-upstream/SKILL.md) | upstream/legacy | Two questions, two address families, two binding modes and vectored payload bytes |
 | [Bootstrap](../.agents/skills/verify-dnsrivet-upstream/SKILL.md) | upstream/bootstrap | 21,845 candidate lists and four reset schedules |
 | [Connections](../.agents/skills/verify-dnsrivet-upstream/SKILL.md) | upstream/encrypted | 46,656 slot traces and 46,656 probe traces |
 | [Restore](../.agents/skills/verify-dnsrivet-restore/SKILL.md) | osdns/macos | 500 inventory and fault combinations |

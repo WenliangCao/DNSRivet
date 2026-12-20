@@ -23,7 +23,7 @@ From the repo root run the affected commands below.
 * In src/upstream/legacy.rs, `verify_udp_transactions` runs exchange_udp
   with two outstanding questions on IPv4 and IPv6, with and without lo0
   binding, in both reply orders. Source ports must differ and IDs must return
-  to their clients. A missing ID rewrite breaks transaction association.
+  to their clients. A missing ID rewrite breaks transaction association. The verify_udp_payload property sends an EDNS query through the two-slice vectored path and checks every byte after the randomized ID, so dropping the payload slice fails.
 * In src/upstream/bootstrap.rs, `verify_candidate_order` checks 21,845
   lists of up to seven addresses over four choices. Preserve order within
   each family and remove interleaved repeats so dial budgets stay available.

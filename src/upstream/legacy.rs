@@ -5,11 +5,12 @@
 
 use aws_lc_rs::rand::{SecureRandom, SystemRandom};
 use socket2::SockRef;
+use std::io::{ErrorKind, IoSlice};
 use std::net::SocketAddr;
 use std::num::NonZeroU32;
 use std::os::fd::AsFd;
 use std::time::Duration;
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::io::{AsyncReadExt, AsyncWriteExt, Interest};
 use tokio::net::{TcpSocket, TcpStream, UdpSocket};
 
 pub async fn query(addr: SocketAddr, query: &[u8], tcp_retry: bool) -> Result<Vec<u8>, String> {
@@ -62,13 +63,15 @@ pub fn is_truncated(response: &[u8]) -> bool {
     response.len() >= 12 && response[2] & 0x02 != 0
 }
 
-fn randomize_id(query: &mut [u8]) -> Result<(), String> {
+fn random_id(query: &[u8]) -> Result<[u8; 2], String> {
     if query.len() < 12 {
         return Err("query shorter than DNS header".into());
     }
+    let mut id = [0; 2];
     SystemRandom::new()
-        .fill(&mut query[..2])
-        .map_err(|_| "DNS ID randomization failed".into())
+        .fill(&mut id)
+        .map_err(|_| "DNS ID randomization failed")?;
+    Ok(id)
 }
 
 pub async fn query_udp(addr: SocketAddr, query: &[u8]) -> Result<Vec<u8>, String> {
@@ -103,15 +106,18 @@ async fn exchange_udp(
     interface: Option<NonZeroU32>,
 ) -> Result<Vec<u8>, String> {
     let sock = connected_udp(addr, interface).map_err(|e| e.to_string())?;
-    let mut outbound = query.to_vec();
-    randomize_id(&mut outbound)?;
-    // Newly created sockets normally accept a datagram immediately. Keep
-    // the asynchronous path for backpressure, including all retries.
-    if let Err(err) = SockRef::from(&sock).send(&outbound) {
-        if err.kind() != std::io::ErrorKind::WouldBlock {
+    let id = random_id(query)?;
+    // A single datagram, with the same transaction ID and payload on retry.
+    // Keep just the two ID bytes while waiting for a reply.
+    let send =
+        || SockRef::from(&sock).send_vectored(&[IoSlice::new(&id), IoSlice::new(&query[2..])]);
+    if let Err(err) = send() {
+        if err.kind() != ErrorKind::WouldBlock {
             return Err(err.to_string());
         }
-        sock.send(&outbound).await.map_err(|e| e.to_string())?;
+        sock.async_io(Interest::WRITABLE, send)
+            .await
+            .map_err(|e| e.to_string())?;
     }
     let retry = tokio::time::sleep(Duration::from_secs(1));
     tokio::pin!(retry);
@@ -124,7 +130,7 @@ async fn exchange_udp(
             biased;
             ready = sock.readable() => ready.map_err(|e| e.to_string())?,
             () = &mut retry, if !resent => {
-                sock.send(&outbound).await.map_err(|e| e.to_string())?;
+                sock.async_io(Interest::WRITABLE, send).await.map_err(|e| e.to_string())?;
                 resent = true;
                 continue;
             }
@@ -139,10 +145,7 @@ async fn exchange_udp(
         };
         // Accept only a datagram matching our ID and our question (RFC 5452);
         // keep waiting on anything else so the genuine reply can still arrive.
-        if n >= 12
-            && buf[..2] == outbound[..2]
-            && crate::wire::validate_response(query, &buf[..n]).is_ok()
-        {
+        if n >= 12 && buf[..2] == id && crate::wire::validate_response(query, &buf[..n]).is_ok() {
             let mut buf = buf[..n].to_vec();
             if n > MAX_UDP_RESPONSE {
                 crate::wire::truncate_to(&mut buf, MAX_UDP_RESPONSE, query);
@@ -166,8 +169,8 @@ async fn exchange_tcp(mut stream: TcpStream, query: &[u8]) -> Result<Vec<u8>, St
     let len = u16::try_from(query.len()).map_err(|_| "query too large".to_string())?;
     let mut framed = Vec::with_capacity(2 + query.len());
     framed.extend_from_slice(&len.to_be_bytes());
-    framed.extend_from_slice(query);
-    randomize_id(&mut framed[2..])?;
+    framed.extend_from_slice(&random_id(query)?);
+    framed.extend_from_slice(&query[2..]);
     stream.write_all(&framed).await.map_err(|e| e.to_string())?;
 
     let size = stream.read_u16().await.map_err(|e| e.to_string())?;
@@ -299,33 +302,39 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn udp_preserves_query_and_truncated_response_bytes() {
+    async fn verify_udp_payload() {
         let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
         let addr = socket.local_addr().unwrap();
-        let request = query_with_edns();
-        let mut response = request.clone();
-        response[2] |= 0x82; // QR and TC: UDP clients receive this unchanged.
-        response[3] |= 0x80;
-        let expected_request = request.clone();
-        let sent_response = response.clone();
-        let responder = tokio::spawn(async move {
-            let mut received = [0u8; 512];
-            let (n, peer) = socket.recv_from(&mut received).await.unwrap();
-            assert_eq!(&received[2..n], &expected_request[2..]);
-            let mut sent_response = sent_response;
-            sent_response[..2].copy_from_slice(&received[..2]);
-            socket.send_to(&sent_response, peer).await.unwrap();
-        });
-
-        let received = tokio::time::timeout(
-            std::time::Duration::from_secs(2),
-            query(addr, &request, false),
-        )
-        .await
-        .unwrap()
-        .unwrap();
-        assert_eq!(received, response);
-        responder.await.unwrap();
+        let mut buf = [0; 4097];
+        for len in 0..12 {
+            assert!(random_id(&buf[..len]).is_err());
+        }
+        // Every EDNS padding length up to the listener limit. Keep the TC
+        // bit set so a UDP client must receive the exact upstream bytes.
+        let mut request = query_with_edns();
+        request.truncate(request.len() - 2);
+        let header = request.len();
+        for len in header..=4096 {
+            let padding = (len - header) as u16;
+            request[header - 6..header - 4].copy_from_slice(&(4 + padding).to_be_bytes());
+            request[header - 2..header].copy_from_slice(&padding.to_be_bytes());
+            request.resize(len, 0);
+            let respond = async {
+                let (n, peer) = socket.recv_from(&mut buf).await.unwrap();
+                assert_eq!(n, len);
+                assert_eq!(&buf[2..n], &request[2..]);
+                buf[2] |= 0x82;
+                buf[3] |= 0x80;
+                socket.send_to(&buf[..n], peer).await.unwrap();
+            };
+            let (received, ()) = tokio::time::timeout(Duration::from_secs(2), async {
+                tokio::join!(query(addr, &request, false), respond)
+            })
+            .await
+            .unwrap();
+            buf[..2].copy_from_slice(&request[..2]);
+            assert_eq!(received.unwrap(), &buf[..len]);
+        }
     }
 
     #[tokio::test]

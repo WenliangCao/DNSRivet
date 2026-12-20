@@ -90,7 +90,7 @@ The complete Rust run currently passes 289 ordinary main tests, 13 ignored
 benchmarks, 7 packaging tests and 9 private integration tests. The verification
 runner passes 21 production properties. Every property has an independent
 negative control. The full negative run changes one production operation at a
-time in an isolated source copy and all 21 mutations fail. Three Z3 arithmetic
+time in an isolated source copy and all 22 mutations fail. Three Z3 arithmetic
 properties also pass with satisfiable negative controls.
 
 Run the checks from the repository root.

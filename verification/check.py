@@ -35,6 +35,7 @@ CONTROLS = {
     },
     'upstream/legacy': {
         'udp_transactions': ('buf[..2].copy_from_slice(&query[..2]);', 'buf[..2].fill(0);'),
+        'udp_payload': ('IoSlice::new(&query[2..])', 'IoSlice::new(&query[3..])'),
     },
     'upstream/bootstrap': {
         'candidate_order': ('ips.truncate(unique);', ''),
