@@ -479,11 +479,7 @@ struct ResponseTtls {
 }
 
 /// Validate the complete message before exposing offsets for in-place edits.
-fn response_ttls(
-    message: &[u8],
-    query_type: u16,
-    collect_ttls: bool,
-) -> Option<ResponseTtls> {
+fn response_ttls(message: &[u8], query_type: u16, collect_ttls: bool) -> Option<ResponseTtls> {
     if message.len() < HEADER_LEN || message[2] & 0x80 == 0 || message[2] & 0x02 != 0 {
         return None;
     }
@@ -2357,10 +2353,7 @@ mod tests {
                     let meta = parse_query_meta(&query).unwrap();
                     assert_eq!(match_key_suffix(meta.key(), &rules), expected, "{labels:?}");
                     assert_eq!(match_domain_suffix(&query, &rules), expected);
-                    if labels
-                        .iter()
-                        .all(|l| !l.contains(&b'.') && l.is_ascii())
-                    {
+                    if labels.iter().all(|l| !l.contains(&b'.') && l.is_ascii()) {
                         let dotted_name: Vec<u8> = labels
                             .iter()
                             .enumerate()
@@ -2475,7 +2468,8 @@ mod tests {
                 for elapsed in elapsed_values {
                     let mut expected = msg.clone();
                     assert!(adjust_ttls(&mut expected, elapsed));
-                    let mut slab = Vec::with_capacity(msg.len() + policy.ttl_offsets.as_slice().len() * 2);
+                    let mut slab =
+                        Vec::with_capacity(msg.len() + policy.ttl_offsets.as_slice().len() * 2);
                     slab.extend_from_slice(&msg);
                     for &off in policy.ttl_offsets.as_slice() {
                         slab.extend_from_slice(&off.to_ne_bytes());
@@ -2498,7 +2492,8 @@ mod tests {
             for elapsed in elapsed_values {
                 let mut expected = msg.clone();
                 assert!(adjust_ttls(&mut expected, elapsed));
-                let mut slab = Vec::with_capacity(msg.len() + policy.ttl_offsets.as_slice().len() * 2);
+                let mut slab =
+                    Vec::with_capacity(msg.len() + policy.ttl_offsets.as_slice().len() * 2);
                 slab.extend_from_slice(&msg);
                 for &off in policy.ttl_offsets.as_slice() {
                     slab.extend_from_slice(&off.to_ne_bytes());

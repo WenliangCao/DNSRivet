@@ -992,8 +992,10 @@ fn udp_response(
 ) -> Vec<u8> {
     // All clients may receive at least 512 bytes, even without EDNS.
     if response.len() > 512 {
-        let max_payload =
-            meta.map_or_else(|| wire::udp_payload_size(query), |meta| usize::from(meta.udp_size));
+        let max_payload = meta.map_or_else(
+            || wire::udp_payload_size(query),
+            |meta| usize::from(meta.udp_size),
+        );
         wire::truncate_to(&mut response, max_payload, query);
     }
     response

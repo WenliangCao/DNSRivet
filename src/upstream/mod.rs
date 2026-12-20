@@ -221,12 +221,14 @@ impl Manager {
             }),
             // Overload on configured upstreams must fail closed, never via plaintext DNS.
             ConfiguredOutcome::BudgetExhausted => None,
-            ConfiguredOutcome::AllFailed => Box::pin(self.query_system_servers(query, client_tcp, true))
-                .await
-                .map(|bytes| Answer {
-                    bytes,
-                    cacheable: false,
-                }),
+            ConfiguredOutcome::AllFailed => {
+                Box::pin(self.query_system_servers(query, client_tcp, true))
+                    .await
+                    .map(|bytes| Answer {
+                        bytes,
+                        cacheable: false,
+                    })
+            }
         }
     }
 

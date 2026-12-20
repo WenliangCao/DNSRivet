@@ -843,7 +843,9 @@ mod tests {
             let Backend::Encrypted(channel) = &manager.entries[0].backend else {
                 unreachable!();
             };
-            channel.query(&encrypted_test_query(0), deadline, None).await
+            channel
+                .query(&encrypted_test_query(0), deadline, None)
+                .await
         })
     }
 

@@ -759,9 +759,8 @@ mod tests {
         reply[2] |= 0x80 | if truncated { 0x02 } else { 0 };
         reply[6..8].copy_from_slice(&u16::from(count).to_be_bytes());
         for suffix in 1..=count {
-            reply.extend_from_slice(&[
-                0xc0, 0x0c, 0, 1, 0, 1, 0, 0, 0, 30, 0, 4, 192, 0, 2, suffix,
-            ]);
+            reply
+                .extend_from_slice(&[0xc0, 0x0c, 0, 1, 0, 1, 0, 0, 0, 30, 0, 4, 192, 0, 2, suffix]);
         }
         reply
     }

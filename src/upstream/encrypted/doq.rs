@@ -109,7 +109,9 @@ impl DoqClient {
         let resp_len = usize::from(u16::from_be_bytes(len_buf));
         if resp_len < 12 {
             let _ = send.reset(DOQ_PROTOCOL_ERROR.into());
-            return Err(SendFailure::Request("DoQ response shorter than header".into()));
+            return Err(SendFailure::Request(
+                "DoQ response shorter than header".into(),
+            ));
         }
         let mut response = vec![0u8; resp_len];
         recv.read_exact(&mut response)
@@ -138,9 +140,7 @@ impl DoqClient {
             {
                 SendFailure::Request("DoQ stream reset".into())
             }
-            quinn::ReadExactError::FinishedEarly(_)
-                if self.inner.conn.close_reason().is_none() =>
-            {
+            quinn::ReadExactError::FinishedEarly(_) if self.inner.conn.close_reason().is_none() => {
                 SendFailure::Request("truncated DoQ response".into())
             }
             _ => SendFailure::Transport("connection closed".into()),

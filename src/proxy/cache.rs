@@ -1610,7 +1610,8 @@ mod tests {
             for a in ops {
                 for b in ops {
                     for c in ops {
-                        let mut lru = ArenaLru::with_keys(cap, 0x1111_2222_3333_4445, 0x9999_aaaa_bbbb_cccd);
+                        let mut lru =
+                            ArenaLru::with_keys(cap, 0x1111_2222_3333_4445, 0x9999_aaaa_bbbb_cccd);
                         let mut model: Vec<(Vec<u8>, u32)> = Vec::new();
                         for (step, op) in [a, b, c].into_iter().enumerate() {
                             let val = (step as u32) + 1;

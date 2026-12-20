@@ -303,7 +303,9 @@ fn finalize_body(
         ));
     }
     if bytes.len() < 12 {
-        return Err(SendFailure::Request("DNS response shorter than header".into()));
+        return Err(SendFailure::Request(
+            "DNS response shorter than header".into(),
+        ));
     }
     if age != 0 {
         // Normalize negative SOA TTLs against MINIMUM before subtracting Age.
@@ -500,7 +502,10 @@ mod tests {
 
         let (parts, _) = http::Response::new(()).into_parts();
         let exact = vec![0u8; MAX_DNS_MESSAGE];
-        assert_eq!(collect_response(&parts, &[&exact]).unwrap().len(), MAX_DNS_MESSAGE);
+        assert_eq!(
+            collect_response(&parts, &[&exact]).unwrap().len(),
+            MAX_DNS_MESSAGE
+        );
         assert!(collect_response(&parts, &[&exact, &[0]]).is_err());
         assert!(collect_response(&parts, &[&[0; 11]]).is_err());
 

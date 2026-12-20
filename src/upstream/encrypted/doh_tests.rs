@@ -83,10 +83,7 @@ fn reply(req: Request<()>, dns: Vec<u8>, port: u16) -> (Response<()>, Bytes) {
     (head, dns.into())
 }
 
-fn quic_server_endpoint(
-    socket: UdpSocket,
-    server: Arc<rustls::ServerConfig>,
-) -> quinn::Endpoint {
+fn quic_server_endpoint(socket: UdpSocket, server: Arc<rustls::ServerConfig>) -> quinn::Endpoint {
     let crypto = quinn::crypto::rustls::QuicServerConfig::try_from(server).unwrap();
     let server_config = quinn::ServerConfig::with_crypto(Arc::new(crypto));
     quinn::Endpoint::new(
@@ -128,8 +125,7 @@ async fn loopback(proto: Proto, hits: Arc<AtomicUsize>) -> (Manager, JoinHandle<
                     while let Some(chunk) = body.data().await {
                         data.extend_from_slice(&chunk.unwrap());
                     }
-                    let (head, mut body) =
-                        reply(Request::from_parts(parts, ()), data, addr.port());
+                    let (head, mut body) = reply(Request::from_parts(parts, ()), data, addr.port());
                     hits.fetch_add(1, Ordering::Relaxed);
                     let mut stream = send.send_response(head, false).unwrap();
                     if body.len() > 32_000 {
