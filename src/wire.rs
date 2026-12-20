@@ -5,72 +5,82 @@
 //! aging, and UDP response truncation.
 
 const HEADER_LEN: usize = 12;
-const TYPE_CNAME: u16 = 5;
 const TYPE_SOA: u16 = 6;
 const TYPE_OPT: u16 = 41;
 // Bound negative caching to ten minutes, even for long-lived zone SOAs.
 pub const MAX_NEGATIVE_TTL: u32 = 600;
 
-#[derive(Clone, Debug, Eq, Hash, PartialEq)]
-pub struct QueryKey {
-    pub qname: Vec<u8>,
-    pub qtype: u16,
-    pub qclass: u16,
-    pub do_bit: bool,
-    /// OPT negotiation is per client; non-EDNS clients must not receive OPT.
-    pub edns: bool,
-    /// AD/CD request bits. They can change DNSSEC-aware upstream responses.
-    pub dnssec_header_bits: u8,
-}
-
-#[derive(Clone, Debug, Eq, Hash, PartialEq)]
+/// A canonical, length-delimited wire name, QTYPE, QCLASS and flags. Keep
+/// lookup storage on the stack. The LRU owns only the used bytes on insert.
+#[derive(Debug)]
 pub struct QueryMeta {
-    pub key: QueryKey,
-    /// Transport limit; it does not affect which cached answer is selected.
+    bytes: [u8; 255 + 4 + 1],
+    name_len: u8,
     pub udp_size: usize,
 }
 
-/// Return cache metadata for a conventional recursive, single-question query.
-/// Queries with EDNS options, TSIG, unsupported EDNS versions, or unusual
-/// header semantics bypass the cache rather than risk reusing the wrong reply.
+impl QueryMeta {
+    pub fn key(&self) -> &[u8] {
+        &self.bytes[..self.name_len as usize + 5]
+    }
+
+    pub fn qname(&self) -> &[u8] {
+        &self.bytes[..self.name_len as usize]
+    }
+
+    pub fn qtype(&self) -> u16 {
+        let n = self.name_len as usize;
+        u16::from_be_bytes([self.bytes[n], self.bytes[n + 1]])
+    }
+
+    pub fn edns(&self) -> bool {
+        self.bytes[self.name_len as usize + 4] & 0x40 != 0
+    }
+
+    pub fn do_bit(&self) -> bool {
+        self.bytes[self.name_len as usize + 4] & 0x80 != 0
+    }
+}
+
+/// Return the uncompressed QNAME, including the root. Length octets are
+/// bounded independently of the enclosing packet, even for long TCP replies.
+fn plain_name(message: &[u8]) -> Option<&[u8]> {
+    let name = message.get(HEADER_LEN..)?;
+    let mut i = 0;
+    while i < 255 {
+        match *name.get(i)? {
+            0 => return Some(&name[..=i]),
+            n @ 1..=63 => i += 1 + usize::from(n),
+            _ => return None,
+        }
+    }
+    None
+}
+
+/// Only conventional recursive queries can share replies. Never follow
+/// compression pointers here, since the question is echoed in place on hits.
 pub fn parse_query_meta(message: &[u8]) -> Option<QueryMeta> {
-    if message.len() < HEADER_LEN {
+    if message.get(4..10)? != [0, 1, 0, 0, 0, 0] || message[2] & 0xf9 != 1 {
         return None;
     }
-    let flags = read_u16(message, 2)?;
-    if flags & 0x8000 != 0 // response
-        || flags & 0x7800 != 0 // non-QUERY opcode
-        || flags & 0x0100 == 0 // recursion not desired
-        || read_u16(message, 4)? != 1
-        || read_u16(message, 6)? != 0
-        || read_u16(message, 8)? != 0
-    {
-        return None;
-    }
-
-    let (qname, mut offset) = read_name(message, HEADER_LEN)?;
-    // A cached reply can echo casing in place only for an uncompressed question.
-    if !message[HEADER_LEN..offset].eq_ignore_ascii_case(&qname) {
-        return None;
-    }
-    let qtype = read_u16(message, offset)?;
-    let qclass = read_u16(message, offset + 2)?;
-    offset += 4;
-
-    let edns = parse_edns(message, offset)?;
+    let name = plain_name(message)?;
+    let n = name.len();
+    let end = HEADER_LEN + n + 4;
+    let question = message.get(HEADER_LEN..end)?;
+    let edns = parse_edns(message, end)?;
     if !edns.cacheable {
         return None;
     }
-
+    let mut bytes = [0; 260];
+    bytes[..n + 4].copy_from_slice(question);
+    bytes[..n].make_ascii_lowercase();
+    // Only ASCII letters fold. Label lengths are <= 63. QTYPE/QCLASS must
+    // stay binary even when one of their octets looks like an ASCII letter.
+    bytes[n + 4] =
+        (message[3] & 0x30) | (u8::from(edns.present) << 6) | ((edns.control >> 8) as u8 & 0x80);
     Some(QueryMeta {
-        key: QueryKey {
-            qname,
-            qtype,
-            qclass,
-            do_bit: edns.control & 0x8000 != 0,
-            edns: edns.present,
-            dnssec_header_bits: message[3] & 0x30,
-        },
+        bytes,
+        name_len: n as u8,
         udp_size: edns.udp_size,
     })
 }
@@ -90,6 +100,7 @@ fn parse_edns(message: &[u8], mut offset: usize) -> Option<EdnsMeta> {
         cacheable: true,
     };
     for _ in 0..read_u16(message, 10)? {
+        let owner = offset;
         let rr = parse_rr(message, offset)?;
         offset = rr.end;
         if rr.kind != TYPE_OPT {
@@ -102,7 +113,7 @@ fn parse_edns(message: &[u8], mut offset: usize) -> Option<EdnsMeta> {
         meta.present = true;
         meta.udp_size = usize::from(rr.class).clamp(512, 4096);
         meta.control = read_u32(message, rr.ttl_offset)?;
-        meta.cacheable &= rr.rdlen == 0 && message.get(rr.ttl_offset + 1).copied()? == 0;
+        meta.cacheable &= message[owner] == 0 && rr.rdlen == 0 && meta.control >> 16 == 0;
     }
     (offset == message.len()).then_some(meta)
 }
@@ -182,6 +193,8 @@ pub struct CachePolicy {
     // Keep offsets for cache normalization and the optional split TTL cap.
     // Normal positive responses need no heap allocation here.
     pub negative_soa_ttls: Vec<usize>,
+    /// Only a single empty, root-owned EDNS(0) OPT can be rebuilt in place.
+    pub opt_offset: Option<usize>,
 }
 
 #[cfg(test)]
@@ -189,31 +202,51 @@ pub fn cache_ttl(message: &[u8], query_type: u16) -> Option<u32> {
     cache_policy(message, query_type).map(|policy| policy.ttl)
 }
 
-/// Determine how long a successful response is safe to cache.
+/// Reuse only a complete SERVFAIL with a question and at most an empty OPT.
+/// Never replay diagnostic options, signed messages or partial answers.
+pub fn servfail_policy(message: &[u8]) -> Option<CachePolicy> {
+    if message.len() < HEADER_LEN
+        || message[2] & 0xfa != 0x80 // QR, standard QUERY, no TC
+        || message[3] & 0x0f != 2
+        || message[4..10] != [0, 1, 0, 0, 0, 0]
+    {
+        return None;
+    }
+    let offset = questions_end(message)?;
+    let edns = parse_edns(message, offset)?;
+    edns.cacheable.then_some(CachePolicy {
+        ttl: 1, // RFC 9520 §3.2 minimum, independent of negative SOA TTLs.
+        negative_soa_ttls: Vec::new(),
+        opt_offset: edns.present.then_some(offset),
+    })
+}
+
+/// Determine how long a final configured-upstream response is safe to cache.
 ///
-/// Positive answers use the minimum answer TTL, capped at one day.
-/// NXDOMAIN/NODATA uses RFC 2308's min(SOA TTL, SOA.MINIMUM), capped at
-/// 600 seconds. A zero TTL is never cached, and short TTLs are not extended.
+/// The whole packet expires with its first ordinary record. Negative answers
+/// also obey RFC 2308, including SOA.MINIMUM, and the local ten-minute limit.
 pub fn cache_policy(message: &[u8], query_type: u16) -> Option<CachePolicy> {
+    if message.get(3)? & 0x0f == 2 {
+        return servfail_policy(message);
+    }
     let records = response_ttls(message, query_type)?;
-    let ttl = match records.negative {
-        Some(soa) => soa
-            .min(records.answer.unwrap_or(u32::MAX))
-            .min(MAX_NEGATIVE_TTL),
-        None => records.answer?.min(86_400),
-    };
+    let limit = records
+        .negative
+        .map_or(86_400, |soa| soa.min(MAX_NEGATIVE_TTL));
+    let ttl = records.packet_ttl.min(limit);
     (ttl > 0).then_some(CachePolicy {
         ttl,
         negative_soa_ttls: records.soa_offsets,
+        opt_offset: records.opt_offset,
     })
 }
 
 struct ResponseTtls {
-    // For a negative response the alias chain can shorten cache lifetime
-    // without changing the authority SOA's own TTL on the first reply.
-    answer: Option<u32>,
+    // Packet expiry is independent of the first split reply's SOA cap.
+    packet_ttl: u32,
     negative: Option<u32>,
     soa_offsets: Vec<usize>,
+    opt_offset: Option<usize>,
 }
 
 /// Validate the complete message before exposing offsets for in-place edits.
@@ -230,16 +263,30 @@ fn response_ttls(message: &[u8], query_type: u16) -> Option<ResponseTtls> {
     let authorities = read_u16(message, 8)? as usize;
     let additionals = read_u16(message, 10)? as usize;
     let mut offset = questions_end(message)?;
-    let mut positive_min: Option<u32> = None;
+    let mut packet_ttl = u32::MAX;
+    let mut opt_offset = None;
     let mut soa_min: Option<u32> = None;
     let mut soa_offsets = Vec::new();
     let mut has_requested_answer = false;
-    let mut has_cname = false;
 
     for index in 0..answers + authorities + additionals {
         let rr = parse_rr(message, offset)?;
-        if rr.kind == TYPE_OPT && message.get(rr.ttl_offset).copied().unwrap_or(0) != 0 {
-            return None;
+        if rr.kind == TYPE_OPT {
+            if index < answers + authorities
+                || opt_offset.is_some()
+                || message[offset] != 0
+                || read_u16(message, rr.ttl_offset)? != 0
+            {
+                return None;
+            }
+            opt_offset = Some(offset);
+            // Options belong to this transaction. Still finish validation so
+            // the first split reply can have its negative SOA TTL capped.
+            if rr.rdlen != 0 {
+                packet_ttl = 0;
+            }
+        } else {
+            packet_ttl = packet_ttl.min(rr.ttl);
         }
         // Additional SIG(0) or TSIG authenticates the message, including TTLs.
         if index >= answers + authorities && matches!(rr.kind, 24 | 250) {
@@ -248,10 +295,8 @@ fn response_ttls(message: &[u8], query_type: u16) -> Option<ResponseTtls> {
         let in_answer = index < answers;
         let in_authority = index >= answers && index < answers + authorities;
 
-        if in_answer && rr.kind != TYPE_OPT {
-            positive_min = Some(positive_min.map_or(rr.ttl, |ttl| ttl.min(rr.ttl)));
+        if in_answer {
             has_requested_answer |= rr.kind == query_type;
-            has_cname |= rr.kind == TYPE_CNAME;
         }
         if in_authority && rr.kind == TYPE_SOA {
             let minimum = soa_minimum(message, &rr)?;
@@ -265,20 +310,21 @@ fn response_ttls(message: &[u8], query_type: u16) -> Option<ResponseTtls> {
         return None;
     }
 
-    let negative = rcode == 3 || (rcode == 0 && soa_min.is_some() && !has_requested_answer);
-    if negative {
-        Some(ResponseTtls {
-            answer: if has_cname { positive_min } else { None },
-            negative: Some(soa_min?),
-            soa_offsets,
-        })
+    let negative = if rcode == 3 || (soa_min.is_some() && !has_requested_answer) {
+        Some(soa_min?)
     } else {
-        Some(ResponseTtls {
-            answer: positive_min,
-            negative: None,
-            soa_offsets: Vec::new(),
-        })
-    }
+        if answers == 0 {
+            return None; // Empty responses and referrals have no answer to cache.
+        }
+        soa_offsets.clear();
+        None
+    };
+    Some(ResponseTtls {
+        packet_ttl,
+        negative,
+        soa_offsets,
+        opt_offset,
+    })
 }
 
 /// Cap the first split reply as well as future cache hits, preserving SOA.MINIMUM.
@@ -297,6 +343,13 @@ pub fn cap_negative_ttl(message: &mut [u8], cap: u32) {
             message[offset..offset + 4].copy_from_slice(&ttl);
         }
     }
+}
+
+/// Root owner, local 4096-byte receive capacity and no EDNS options.
+pub fn minimal_opt(control: u32) -> [u8; 11] {
+    let mut opt = [0, 0, TYPE_OPT as u8, 0x10, 0, 0, 0, 0, 0, 0, 0];
+    opt[5..9].copy_from_slice(&control.to_be_bytes());
+    opt
 }
 
 /// Set TC and retain the question and a minimal negotiated OPT (RFC 6891 §7).
@@ -330,11 +383,7 @@ pub fn truncate_to(message: &mut Vec<u8>, limit: usize, query: &[u8]) {
         && reserve != 0
     {
         message[11] = 1;
-        // Root owner, OPT type, local 4096-byte receive capacity, extended
-        // response code/version and flags, empty options.
-        message.extend_from_slice(&[0, 0, TYPE_OPT as u8, 0x10, 0]);
-        message.extend_from_slice(&control.to_be_bytes());
-        message.extend_from_slice(&[0, 0]);
+        message.extend_from_slice(&minimal_opt(control));
     }
 }
 
@@ -392,26 +441,34 @@ pub fn validate_response(query: &[u8], response: &[u8]) -> Result<(), Validation
 
 /// Compare expanded QNAME/QTYPE/QCLASS without allocating canonical names.
 fn questions_match(query: &[u8], response: &[u8]) -> Option<bool> {
-    // walk_name bounds the expanded wire name, including the root, to 255 bytes.
-    // Keep the query on the stack and compare response labels as they are walked.
-    let mut name = [0u8; 255];
-    let mut name_len = 0;
-    let query_end = walk_name(query, HEADER_LEN, |label| {
-        name[name_len..name_len + label.len()].copy_from_slice(label);
-        name_len += label.len();
-    })?;
+    // A plain question can be compared in place. Identical wire bytes also
+    // certify the echoed label boundaries and the full four binary fields.
+    let mut expanded = [0u8; 255];
+    let (name, query_end) = if let Some(name) = plain_name(query) {
+        let end = HEADER_LEN + name.len() + 4;
+        if response.get(HEADER_LEN..end) == Some(query.get(HEADER_LEN..end)?) {
+            return Some(true);
+        }
+        (name, end - 4)
+    } else {
+        let mut n = 0;
+        let end = walk_name(query, HEADER_LEN, |label| {
+            expanded[n..n + label.len()].copy_from_slice(label);
+            n += label.len();
+        })?;
+        (&expanded[..n], end)
+    };
     let sent_fields = query.get(query_end..query_end + 4)?;
-
     let mut echoed_len = 0;
     let mut matches = true;
     let response_end = walk_name(response, HEADER_LEN, |label| {
-        matches &= name[..name_len]
+        matches &= name
             .get(echoed_len..echoed_len + label.len())
-            .is_some_and(|sent| sent.eq_ignore_ascii_case(label));
+            .is_some_and(|sent| sent == label || sent.eq_ignore_ascii_case(label));
         echoed_len += label.len();
     })?;
     let echoed_fields = response.get(response_end..response_end + 4)?;
-    Some(matches && name_len == echoed_len && sent_fields == echoed_fields)
+    Some(matches && name.len() == echoed_len && sent_fields == echoed_fields)
 }
 
 /// Classify RFC 7050 independently of cache eligibility. An unsupported
@@ -479,21 +536,47 @@ pub fn match_domain_suffix(query: &[u8], suffixes: &[impl AsRef<str>]) -> Option
         return None;
     }
     let mut name = [0u8; 255];
-    let mut len = 0;
-    let mut embedded_dot = false;
-    walk_name(query, HEADER_LEN, |label| {
-        if label.len() > 1 {
-            embedded_dot |= label[1..].contains(&b'.');
-            name[len..len + label.len() - 1].copy_from_slice(&label[1..]);
-            name[len + label.len() - 1] = b'.';
+    let len = if let Some(plain) = plain_name(query) {
+        name[..plain.len()].copy_from_slice(plain);
+        plain.len()
+    } else {
+        let mut len = 0;
+        walk_name(query, HEADER_LEN, |label| {
+            name[len..len + label.len()].copy_from_slice(label);
             len += label.len();
+        })?;
+        len
+    };
+    let labels = &mut name[..len - 1];
+    labels.make_ascii_lowercase();
+    match_suffix(dotted(labels)?, suffixes)
+}
+
+/// Replace length bytes with separators, excluding the root. A literal dot
+/// within a label (e.g. DNS-SD) cannot be a configured boundary. Only whole
+/// labels to its right can match. Both callers supply validated wire names.
+fn dotted(labels: &mut [u8]) -> Option<&[u8]> {
+    let mut start = 1;
+    let mut offset = 0;
+    while offset < labels.len() {
+        let end = offset + 1 + usize::from(labels[offset]);
+        if labels.get(offset + 1..end)?.contains(&b'.') {
+            start = end + 1;
         }
-    })?;
-    if embedded_dot || len == 0 {
-        return None;
+        labels[offset] = b'.';
+        offset = end;
     }
-    name[..len - 1].make_ascii_lowercase();
-    match_suffix(&name[..len - 1], suffixes)
+    labels.get(start..)
+}
+
+/// QueryMeta keys are lowercase and uncompressed. Strip the root and the
+/// five trailing question/flag bytes without parsing the stored reply.
+pub fn match_key_suffix(key: &[u8], rules: &[impl AsRef<str>]) -> Option<usize> {
+    let len = key.len().checked_sub(6)?;
+    let mut buf = [0; 255];
+    let labels = buf.get_mut(..len)?;
+    labels.copy_from_slice(&key[..len]);
+    match_suffix(dotted(labels)?, rules)
 }
 
 /// Match a normalized lower-case name using the same ordering as wire lookups.
@@ -751,13 +834,48 @@ mod tests {
     }
 
     #[test]
-    fn parses_query_key_edns_size_and_do() {
-        let meta = parse_query_meta(&question(0x1234, true)).unwrap();
-        assert_eq!(meta.key.qname, b"\x07example\x03com\0");
-        assert_eq!(meta.key.qtype, 1);
-        assert_eq!(meta.key.qclass, 1);
-        assert_eq!(meta.udp_size, 4096);
-        assert!(meta.key.do_bit);
+    fn verify_key_fields() {
+        // Exhaust each independent 16-bit field, holding the others fixed.
+        let mut q = question(0, true);
+        let plain = parse_query_meta(&question(0, false)).unwrap();
+        let base = parse_query_meta(&q).unwrap();
+        assert_ne!(plain.key(), base.key());
+        assert_eq!(base.qname(), b"\x07example\x03com\0");
+        let end = HEADER_LEN + base.qname().len();
+        for v in 0..=u16::MAX {
+            let bytes = v.to_be_bytes();
+            for at in [0, end, end + 2, end + 7, end + 11] {
+                let old = [q[at], q[at + 1]];
+                q[at..at + 2].copy_from_slice(&bytes);
+                let parsed = parse_query_meta(&q).unwrap();
+                let differs = match at {
+                    0 => false,
+                    a if a == end || a == end + 2 => v != 1,
+                    a if a == end + 7 => {
+                        assert_eq!(parsed.udp_size, usize::from(v.clamp(512, 4096)));
+                        false
+                    }
+                    _ => v & 0x8000 == 0,
+                };
+                assert_eq!(parsed.key() != base.key(), differs, "at {at}, value {v}");
+                assert_eq!(&parsed.key()[13..17], &q[end..end + 4]);
+                assert_eq!(parsed.qtype(), if at == end { v } else { 1 });
+                q[at..at + 2].copy_from_slice(&old);
+            }
+        }
+        let mut keys = std::collections::HashSet::new();
+        for flags in [0, 0x10, 0x20, 0x30] {
+            for opt in [None, Some(0), Some(0x80)] {
+                let mut q = question(0, opt.is_some());
+                q[3] = flags;
+                if let Some(do_bit) = opt {
+                    q[end + 11] = do_bit;
+                }
+                let meta = parse_query_meta(&q).unwrap();
+                assert!(keys.insert(meta.key().to_vec()));
+            }
+        }
+        assert_eq!(keys.len(), 12);
     }
 
     #[test]
@@ -958,6 +1076,55 @@ mod tests {
         message.extend_from_slice(&[0, 1, 0, 1]);
         message.extend_from_slice(&name[prefix_len..]);
         message
+    }
+
+    #[test]
+    fn verify_question_comparison() {
+        // The reference expands both names, folds ASCII, then compares binary
+        // fields. It never uses plain_name or the verbatim echo shortcut.
+        fn canonical(packet: &[u8]) -> Option<Vec<u8>> {
+            let (mut name, end) = read_name(packet, HEADER_LEN)?;
+            name.extend_from_slice(packet.get(end..end + 4)?);
+            Some(name)
+        }
+        let name = b"\x03A.\xff\x01Z\0";
+        let encodings = [
+            named_question(name),
+            compressed_question(name, 0),
+            compressed_question(name, 4),
+        ];
+        let mut checked = 0;
+        let mut accepted = 0;
+        for mut input in encodings.clone() {
+            // Every one-byte replacement, including length/pointer and binary
+            // type/class octets. Check identical mutations on BOTH sides too.
+            for at in HEADER_LEN..input.len() {
+                let original = input[at];
+                for byte in 0..=u8::MAX {
+                    input[at] = byte;
+                    let decoded = canonical(&input);
+                    for other in encodings.iter().chain([&input]) {
+                        let expected = decoded.is_some() && decoded == canonical(other);
+                        for (a, b) in [(&input, other), (other, &input)] {
+                            assert_eq!(
+                                questions_match(a, b) == Some(true),
+                                expected,
+                                "{a:?} {b:?}"
+                            );
+                            checked += 1;
+                            accepted += usize::from(expected);
+                        }
+                    }
+                }
+                input[at] = original;
+            }
+            for n in HEADER_LEN..input.len() {
+                let cut = &input[..n];
+                assert_ne!(questions_match(cut, cut), Some(true));
+            }
+        }
+        assert_eq!(checked, (11 + 13 + 13) * 256 * 8);
+        assert!(accepted > 0 && accepted < checked);
     }
 
     #[test]
@@ -1320,13 +1487,158 @@ mod tests {
     }
 
     #[test]
-    fn cache_ttl_does_not_clamp_answer_ttl_with_authority_ns_ttl() {
+    fn whole_response_expires_with_the_shortest_ordinary_record() {
+        for (ttl, expected) in [(0u32, None), (1, Some(1)), (0x8000_0001, None)] {
+            for mut resp in [positive_response(1, 300, false), negative_response(90, 60)] {
+                let mut ns = resp.clone();
+                ns[9] += 1;
+                ns.extend_from_slice(&[0xc0, 12, 0, 2, 0, 1]);
+                ns.extend_from_slice(&ttl.to_be_bytes());
+                ns.extend_from_slice(&[0, 2, 0xc0, 12]);
+                assert_eq!(cache_ttl(&ns, 1), expected);
+
+                resp[11] = 1;
+                resp.extend_from_slice(&[0xc0, 12, 0, 1, 0, 1]);
+                resp.extend_from_slice(&ttl.to_be_bytes());
+                resp.extend_from_slice(&[0, 4, 192, 0, 2, 1]);
+                assert_eq!(cache_ttl(&resp, 1), expected);
+            }
+        }
+    }
+
+    #[test]
+    fn servfail_requires_a_complete_question_and_no_transaction_data() {
+        let mut reply = servfail_response(&question(1, false));
+        assert_eq!(cache_ttl(&reply, 1), Some(1));
+        for end in 0..reply.len() {
+            assert_eq!(cache_ttl(&reply[..end], 1), None);
+        }
+        for (index, value) in [(2, 0x83), (2, 0x01), (5, 0), (7, 1), (9, 1), (11, 1)] {
+            let mut invalid = reply.clone();
+            invalid[index] = value;
+            assert_eq!(cache_ttl(&invalid, 1), None);
+        }
+        reply[11] = 1;
+        let mut opt = minimal_opt(0x8000);
+        let end = reply.len();
+        reply.extend_from_slice(&opt);
+        assert_eq!(cache_ttl(&reply, 1), Some(1));
+        for index in [5, 6] {
+            reply[end + index] = 1;
+            assert_eq!(cache_ttl(&reply, 1), None);
+            reply[end + index] = 0;
+        }
+        opt[10] = 6;
+        reply[end..].copy_from_slice(&opt);
+        reply.extend_from_slice(&[0, 15, 0, 2, 0, 0]);
+        assert_eq!(cache_ttl(&reply, 1), None);
+    }
+
+    #[test]
+    fn transaction_specific_edns_bypasses_cache_but_keeps_first_negative_cap() {
+        let ede = [0, 0, 41, 4, 208, 0, 0, 0, 0, 0, 7, 0, 15, 0, 3, 0, 0, b'a'];
+        let mut resp = negative_response(90, 60);
+        let soa = questions_end(&resp).unwrap() + 6;
+        resp[11] = 1;
+        resp.extend_from_slice(&ede);
+        cap_negative_ttl(&mut resp, 5);
+        assert_eq!(read_u32(&resp, soa), Some(5));
+        assert!(resp.ends_with(&ede));
+        assert_eq!(cache_ttl(&resp, 1), None);
+
         let mut resp = positive_response(1, 300, false);
-        resp[8..10].copy_from_slice(&1u16.to_be_bytes());
-        resp.extend_from_slice(&[0xc0, 0x0c, 0, 2, 0, 1]);
-        resp.extend_from_slice(&10u32.to_be_bytes());
-        resp.extend_from_slice(&[0, 2, 0xc0, 0x0c]);
-        assert_eq!(cache_ttl(&resp, 1), Some(300));
+        resp[11] = 1;
+        resp.extend_from_slice(&ede);
+        assert_eq!(cache_ttl(&resp, 1), None);
+        let mut duplicate = positive_response(1, 300, true);
+        duplicate[11] = 2;
+        duplicate.extend_from_within(duplicate.len() - 11..);
+        assert_eq!(cache_ttl(&duplicate, 1), None);
+    }
+
+    #[test]
+    fn verify_suffix_boundaries() {
+        // Reference compares whole labels, never a dotted candidate. Include
+        // the scan/binary search crossover and a label containing a dot.
+        let alphabet: [&[u8]; 6] = [b"a", b"A", b"b", b"a.b", b".", b"\xff"];
+        let mut cases = 0;
+        for size in [1, 8, 9] {
+            let mut rules = [
+                "b", "a", "a.b", "a.a", "b.b", "b.a", "b.a.b", "a.b.a", "a.b.a.b",
+            ][..size]
+                .to_vec();
+            rules.sort_by(|a, b| suffix_order(a.as_bytes(), b.as_bytes()));
+            for depth in 0..=4 {
+                for mut index in 0..alphabet.len().pow(depth) {
+                    let mut labels = Vec::new();
+                    let mut name = Vec::new();
+                    for _ in 0..depth {
+                        let label = alphabet[index % alphabet.len()];
+                        index /= alphabet.len();
+                        labels.push(label);
+                        name.push(label.len() as u8);
+                        name.extend_from_slice(label);
+                    }
+                    name.push(0);
+                    let expected = rules.iter().position(|rule| {
+                        let mut actual = labels.iter().rev();
+                        rule.rsplit('.').all(|part| {
+                            actual
+                                .next()
+                                .is_some_and(|a| a.eq_ignore_ascii_case(part.as_bytes()))
+                        })
+                    });
+                    let query = named_question(&name);
+                    let meta = parse_query_meta(&query).unwrap();
+                    assert_eq!(match_key_suffix(meta.key(), &rules), expected, "{labels:?}");
+                    assert_eq!(match_domain_suffix(&query, &rules), expected);
+                    let mut offset = 0;
+                    for label in labels {
+                        let compressed = compressed_question(&name, offset);
+                        assert_eq!(match_domain_suffix(&compressed, &rules), expected);
+                        offset += 1 + label.len();
+                    }
+                    cases += 1;
+                }
+            }
+        }
+        assert_eq!(cases, 4665);
+    }
+
+    #[test]
+    #[ignore = "manual suffix selection benchmark"]
+    fn benchmark_route_lookup() {
+        use std::hint::black_box;
+        let rules = (0..512)
+            .map(|i| format!("r{i:03}.test"))
+            .collect::<Vec<_>>();
+        for size in [1, 512] {
+            let rules = &rules[..size];
+            for compressed in [false, true] {
+                let name = b"\x04HOST\x04R000\x04TeSt\0";
+                let q = if compressed {
+                    compressed_question(name, 5)
+                } else {
+                    named_question(name)
+                };
+                let mut samples = [0.0; 9];
+                for sample in &mut samples {
+                    let start = std::time::Instant::now();
+                    for _ in 0..100_000 {
+                        assert_eq!(
+                            match_domain_suffix(black_box(&q), black_box(rules)),
+                            Some(0)
+                        );
+                    }
+                    *sample = start.elapsed().as_nanos() as f64 / 100_000.;
+                }
+                samples.sort_by(f64::total_cmp);
+                println!(
+                    "rules={size} compressed={compressed} median={:.1} ns",
+                    samples[4]
+                );
+            }
+        }
     }
 
     #[test]
@@ -1355,6 +1667,32 @@ mod tests {
         }
         let binary = named_question(b"\x01\xff\x07EXAMPLE\0");
         assert_eq!(match_domain_suffix(&binary, &rules), Some(rules.len() - 1));
+    }
+
+    #[test]
+    fn literal_dots_preserve_real_parents_without_creating_label_boundaries() {
+        for size in [2, 16] {
+            let mut rules = vec!["corp.test".to_owned(), "test".to_owned()];
+            rules.extend((2..size).map(|i| format!("other{i}.test")));
+            rules.sort_by(|a, b| suffix_order(a.as_bytes(), b.as_bytes()));
+            let matched = |name: &[u8]| {
+                match_domain_suffix(&named_question(name), &rules).map(|i| rules[i].as_str())
+            };
+            assert_eq!(
+                matched(b"\x09Floor 3.2\x04_ipp\x04_tcp\x04CoRp\x04TeSt\0"),
+                Some("corp.test")
+            );
+            assert_eq!(
+                matched(b"\x03a.b\x03c.d\x04corp\x04test\0"),
+                Some("corp.test")
+            );
+            assert_eq!(matched(b"\x04corp\x06x.corp\x04test\0"), Some("test"));
+            assert_eq!(matched(b"\x09corp.test\0"), None);
+            assert_eq!(matched(b"\x03a.b\x04corp\x04test\x40"), None);
+            let compressed = compressed_question(b"\x03a.b\x04corp\x04test\0", 4);
+            let index = match_domain_suffix(&compressed, &rules).unwrap();
+            assert_eq!(rules[index], "corp.test");
+        }
     }
 
     #[test]

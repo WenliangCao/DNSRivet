@@ -634,10 +634,8 @@ fn wait_for_dns(addr: SocketAddr, timeout: Duration) -> Result<(), String> {
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
         .subsec_nanos() as u16;
-    let mut query = Vec::from(id.to_be_bytes());
-    query.extend_from_slice(&[0x01, 0x00, 0, 1, 0, 0, 0, 0, 0, 0]);
-    query.extend_from_slice(&[7, b'e', b'x', b'a', b'm', b'p', b'l', b'e']);
-    query.extend_from_slice(&[3, b'c', b'o', b'm', 0, 0, 1, 0, 1]);
+    let mut query = crate::probe::QUERY.to_vec();
+    query[..2].copy_from_slice(&id.to_be_bytes());
     let mut response = [0u8; 4096];
     let mut last_error = "no response".to_string();
     while Instant::now() < deadline {
@@ -659,14 +657,20 @@ fn wait_for_dns(addr: SocketAddr, timeout: Duration) -> Result<(), String> {
             socket.recv(&mut response)
         });
         match result {
-            Ok(n)
-                if n >= 12
-                    && response[..2] == id.to_be_bytes()
-                    && response[2] & 0x80 != 0
-                    && response[3] & 0x0f == 0
-                    && u16::from_be_bytes([response[6], response[7]]) != 0 =>
-            {
-                return Ok(());
+            Ok(n) if n >= 2 && response[..2] == id.to_be_bytes() => {
+                let reply = &response[..n];
+                let result = if crate::upstream::legacy::is_truncated(reply)
+                    && crate::wire::validate_response(&query, reply).is_ok()
+                {
+                    retry_probe_tcp(addr, &query, deadline)
+                        .map_err(|err| format!("truncated UDP response, TCP retry failed: {err}"))
+                } else {
+                    crate::probe::check_response(reply).map_err(str::to_owned)
+                };
+                match result {
+                    Ok(()) => return Ok(()),
+                    Err(err) => last_error = err,
+                }
             }
             Ok(_) => last_error = "invalid DNS probe response".into(),
             Err(err)
@@ -689,9 +693,154 @@ fn wait_for_dns(addr: SocketAddr, timeout: Duration) -> Result<(), String> {
     Err(last_error)
 }
 
+// The service CLI is synchronous. Only a matching TC reply needs the async
+// DNS transport, which checks the TCP transaction ID and question for us.
+fn retry_probe_tcp(addr: SocketAddr, query: &[u8], deadline: Instant) -> Result<(), String> {
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .map_err(|err| err.to_string())?;
+    runtime.block_on(async {
+        let request = crate::upstream::legacy::query_tcp(addr, query);
+        let reply = tokio::time::timeout_at(deadline.into(), request)
+            .await
+            .map_err(|_| "probe deadline expired")??;
+        crate::probe::check_response(&reply).map_err(str::to_owned)
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn dns_probe_waits_for_a_matching_complete_answer() {
+        let socket = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let addr = socket.local_addr().unwrap();
+        socket
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .unwrap();
+        let server = std::thread::spawn(move || {
+            let mut query = [0; 512];
+            for case in [
+                "wrong question",
+                "truncated",
+                "unrelated",
+                "alias only",
+                "valid",
+            ] {
+                let (n, peer) = socket.recv_from(&mut query).unwrap();
+                let mut answer = query[..n].to_vec();
+                answer[2] |= 0x80;
+                answer[7] = 1;
+                match case {
+                    "wrong question" => answer[13] = b'x',
+                    "truncated" => answer[2] |= 0x02,
+                    _ => {}
+                }
+                if case == "alias only" {
+                    answer
+                        .extend_from_slice(&[0xc0, 12, 0, 5, 0, 1, 0, 0, 0, 60, 0, 3, 1, b'x', 0]);
+                } else {
+                    let owner = if case == "unrelated" { 20 } else { 12 };
+                    answer.extend_from_slice(&[
+                        0xc0, owner, 0, 1, 0, 1, 0, 0, 0, 3, 0, 4, 192, 0, 2, 1,
+                    ]);
+                }
+                socket.send_to(&answer, peer).unwrap();
+            }
+        });
+        wait_for_dns(addr, Duration::from_secs(4)).unwrap();
+        server.join().unwrap();
+    }
+
+    fn probe_answer(query: &[u8], count: u8, truncated: bool) -> Vec<u8> {
+        use hickory_net::proto::op::{Message, MessageType};
+        use hickory_net::proto::rr::{RData, Record, rdata::A};
+
+        let mut reply = Message::from_vec(query).unwrap();
+        reply.metadata.message_type = MessageType::Response;
+        reply.metadata.truncation = truncated;
+        let name = reply.queries[0].name().clone();
+        for suffix in 1..=count {
+            reply.add_answer(Record::from_rdata(
+                name.clone(),
+                30,
+                RData::A(A(std::net::Ipv4Addr::new(192, 0, 2, suffix))),
+            ));
+        }
+        reply.to_vec().unwrap()
+    }
+
+    fn send_truncated_probe(udp: &UdpSocket) {
+        udp.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+        let mut query = [0; 512];
+        let (n, peer) = udp.recv_from(&mut query).unwrap();
+        assert_eq!(&query[2..n], &crate::probe::QUERY[2..]);
+        let reply = probe_answer(&query[..n], 30, true);
+        assert_eq!(reply.len(), 509);
+        udp.send_to(&reply, peer).unwrap();
+    }
+
+    #[test]
+    fn dns_probe_retries_truncated_udp_and_checks_the_full_tcp_answer() {
+        use std::io::Read;
+
+        let (addr, udp, tcp) = crate::test_dns::bind("127.0.0.1:0");
+        let server = std::thread::spawn(move || {
+            // A matching TCP frame without a terminal A, or still truncated,
+            // must never mark the service ready. The third attempt succeeds.
+            for (count, truncated) in [(0, false), (30, true), (31, false)] {
+                send_truncated_probe(&udp);
+                let (mut stream, _) = tcp.accept().unwrap();
+                stream
+                    .set_read_timeout(Some(Duration::from_secs(2)))
+                    .unwrap();
+                let mut length = [0; 2];
+                stream.read_exact(&mut length).unwrap();
+                let mut query = vec![0; usize::from(u16::from_be_bytes(length))];
+                stream.read_exact(&mut query).unwrap();
+                assert_eq!(&query[2..], &crate::probe::QUERY[2..]);
+                let answer = probe_answer(&query, count, truncated);
+                if count == 31 {
+                    assert_eq!(answer.len(), 525);
+                }
+                stream
+                    .write_all(&(answer.len() as u16).to_be_bytes())
+                    .unwrap();
+                stream.write_all(&answer).unwrap();
+            }
+        });
+        wait_for_dns(addr, Duration::from_secs(3)).unwrap();
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn dns_probe_rejects_truncated_udp_when_tcp_is_unavailable() {
+        let (addr, udp, tcp) = crate::test_dns::bind("127.0.0.1:0");
+        drop(tcp);
+        let server = std::thread::spawn(move || send_truncated_probe(&udp));
+        let error = wait_for_dns(addr, Duration::from_millis(180)).unwrap_err();
+        assert!(error.contains("TCP retry failed"), "{error}");
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn dns_probe_tcp_reads_share_the_udp_deadline() {
+        let (addr, udp, tcp) = crate::test_dns::bind("127.0.0.1:0");
+        let server = std::thread::spawn(move || {
+            send_truncated_probe(&udp);
+            let (mut stream, _) = tcp.accept().unwrap();
+            // Keep the connection open with an incomplete length prefix.
+            stream.write_all(&[0]).unwrap();
+            stream
+        });
+        let start = Instant::now();
+        let error = wait_for_dns(addr, Duration::from_millis(180)).unwrap_err();
+        assert!(error.contains("probe deadline expired"), "{error}");
+        assert!(start.elapsed() < Duration::from_millis(500));
+        server.join().unwrap();
+    }
 
     #[test]
     fn dns_probe_accepts_a_late_answer_to_the_first_attempt() {

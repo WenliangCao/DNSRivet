@@ -10,8 +10,11 @@ mod config;
 mod doctor;
 mod logger;
 mod osdns;
+mod probe;
 mod proxy;
 mod service;
+#[cfg(test)]
+mod test_dns;
 mod upstream;
 mod wire;
 
