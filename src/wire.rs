@@ -5,84 +5,14 @@
 //! aging, UDP response truncation, suffix routing, and RFC 5452 / RFC 8484
 //! validation without allocating a full DNS message tree.
 
-use aws_lc_rs::rand::{SecureRandom, SystemRandom};
+use std::collections::hash_map::RandomState;
+use std::hash::{BuildHasher, Hasher};
 
 const HEADER_LEN: usize = 12;
 const TYPE_SOA: u16 = 6;
 const TYPE_OPT: u16 = 41;
 // Bound negative caching to ten minutes, even for long-lived zone SOAs.
 pub const MAX_NEGATIVE_TTL: u32 = 600;
-
-#[inline]
-fn mix64(a: u64, b: u64) -> u64 {
-    let r = u128::from(a).wrapping_mul(u128::from(b));
-    (r as u64) ^ ((r >> 64) as u64)
-}
-
-/// Sample a fresh 128-bit secret key pair from the OS CSPRNG for HashDoS-safe
-/// open-addressing tables (`Cache` and `SuffixTable`).
-pub(crate) fn hash_keys() -> (u64, u64) {
-    let mut raw = [0u8; 16];
-    SystemRandom::new()
-        .fill(&mut raw)
-        .expect("OS CSPRNG must be available for hash table seeding");
-    let k0 = u64::from_ne_bytes(raw[..8].try_into().unwrap());
-    let k1 = u64::from_ne_bytes(raw[8..16].try_into().unwrap());
-    (k0 | 1, k1 | 1)
-}
-
-/// Fast 64-bit keyed hash (wyhash-style folded 128-bit multiply) over wire keys.
-#[inline]
-pub(crate) fn keyed_hash(bytes: &[u8], k0: u64, k1: u64) -> u64 {
-    const P0: u64 = 0xa076_1d64_78bd_642f;
-    const P1: u64 = 0xe703_7ed1_a0b4_28db;
-    const P2: u64 = 0x8ebc_6af0_9c88_c6e3;
-    let len = bytes.len();
-    let mut seed = mix64(k0 ^ P0, k1 ^ (len as u64));
-    let (a, b) = if len <= 16 {
-        if len >= 8 {
-            let lo = u64::from_ne_bytes(bytes[..8].try_into().unwrap());
-            let hi = u64::from_ne_bytes(bytes[len - 8..].try_into().unwrap());
-            (lo, hi)
-        } else if len >= 4 {
-            let lo = u32::from_ne_bytes(bytes[..4].try_into().unwrap());
-            let hi = u32::from_ne_bytes(bytes[len - 4..].try_into().unwrap());
-            (u64::from(lo), u64::from(hi))
-        } else if len > 0 {
-            let a = (u64::from(bytes[0]) << 16)
-                | (u64::from(bytes[len >> 1]) << 8)
-                | u64::from(bytes[len - 1]);
-            (a, 0)
-        } else {
-            (0, 0)
-        }
-    } else {
-        let mut rem = bytes;
-        if rem.len() > 32 {
-            let mut s1 = mix64(k1 ^ P2, seed);
-            while rem.len() > 32 {
-                let a0 = u64::from_ne_bytes(rem[..8].try_into().unwrap());
-                let b0 = u64::from_ne_bytes(rem[8..16].try_into().unwrap());
-                let a1 = u64::from_ne_bytes(rem[16..24].try_into().unwrap());
-                let b1 = u64::from_ne_bytes(rem[24..32].try_into().unwrap());
-                seed = mix64(a0 ^ k0, b0 ^ seed);
-                s1 = mix64(a1 ^ k1, b1 ^ s1);
-                rem = &rem[32..];
-            }
-            seed ^= s1;
-        }
-        while rem.len() > 16 {
-            let lo = u64::from_ne_bytes(rem[..8].try_into().unwrap());
-            let hi = u64::from_ne_bytes(rem[8..16].try_into().unwrap());
-            seed = mix64(lo ^ k0, hi ^ seed);
-            rem = &rem[16..];
-        }
-        let lo = u64::from_ne_bytes(bytes[len - 16..len - 8].try_into().unwrap());
-        let hi = u64::from_ne_bytes(bytes[len - 8..].try_into().unwrap());
-        (lo, hi)
-    };
-    mix64(a ^ k0 ^ P1, b ^ seed) ^ (len as u64)
-}
 
 #[derive(Debug)]
 enum KeyBytes {
@@ -1124,8 +1054,7 @@ pub struct SuffixTable {
     len_mask: [u64; 4],
     min_len: usize,
     max_len: usize,
-    k0: u64,
-    k1: u64,
+    hasher: RandomState,
 }
 
 impl SuffixTable {
@@ -1138,8 +1067,7 @@ impl SuffixTable {
                 len_mask: [0; 4],
                 min_len: usize::MAX,
                 max_len: 0,
-                k0: 0,
-                k1: 0,
+                hasher: RandomState::new(),
             };
         }
         let approx_bytes: usize = rules.iter().map(|r| r.as_ref().len() + 1).sum();
@@ -1176,15 +1104,17 @@ impl SuffixTable {
             });
         }
 
-        let (k0, k1, buckets) = if entries.len() > 8 {
-            let (k0, k1) = hash_keys();
+        let hasher = RandomState::new();
+        let buckets = if entries.len() > 8 {
             let size = (entries.len() * 2).next_power_of_two().max(32);
             let mask = size - 1;
             let mut buckets = vec![SuffixBucket::EMPTY; size];
             for (ei, entry) in entries.iter().enumerate() {
                 let start = entry.offset as usize;
                 let wire = &arena[start..start + usize::from(entry.len)];
-                let hash = keyed_hash(wire, k0, k1);
+                let mut h = hasher.build_hasher();
+                h.write(wire);
+                let hash = h.finish();
                 let tag = (hash >> 32) as u32;
                 let mut pos = (hash as usize) & mask;
                 loop {
@@ -1207,9 +1137,9 @@ impl SuffixTable {
                     pos = (pos + 1) & mask;
                 }
             }
-            (k0, k1, buckets)
+            buckets
         } else {
-            (0, 0, Vec::new())
+            Vec::new()
         };
 
         Self {
@@ -1219,8 +1149,7 @@ impl SuffixTable {
             len_mask,
             min_len,
             max_len,
-            k0,
-            k1,
+            hasher,
         }
     }
 
@@ -1261,7 +1190,9 @@ impl SuffixTable {
         let mask = self.buckets.len() - 1;
         while wire.len() >= self.min_len {
             if wire.len() <= self.max_len && self.has_len(wire.len()) {
-                let hash = keyed_hash(wire, self.k0, self.k1);
+                let mut h = self.hasher.build_hasher();
+                h.write(wire);
+                let hash = h.finish();
                 let tag = (hash >> 32) as u32;
                 let mut pos = (hash as usize) & mask;
                 loop {

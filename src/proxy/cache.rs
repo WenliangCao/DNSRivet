@@ -1,6 +1,8 @@
 use crate::ttl_now;
 use crate::wire::{self, OwnedQueryMeta, QueryKey, QueryMeta, SuffixTable};
 use std::collections::HashMap;
+use std::collections::hash_map::RandomState;
+use std::hash::{BuildHasher, Hasher};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -49,8 +51,10 @@ enum NodeSlot {
     },
 }
 
-/// Safe, contiguous arena-backed LRU cache with keyed 64-bit open addressing
-/// and backward-shift deletion (no tombstones, no per-node heap allocations).
+/// Safe, contiguous arena-backed LRU cache with SipHash (`RandomState`) open
+/// addressing and backward-shift deletion (no tombstones; LRU links live in
+/// the contiguous `nodes` vec, while each entry owns an `Arc<[u8]>` key and a
+/// boxed response slab).
 struct ArenaLru {
     nodes: Vec<NodeSlot>,
     table: Vec<Bucket>,
@@ -59,17 +63,15 @@ struct ArenaLru {
     head: u32,
     tail: u32,
     free_head: u32,
-    k0: u64,
-    k1: u64,
+    hasher: RandomState,
 }
 
 impl ArenaLru {
     fn new(capacity: usize) -> Self {
-        let (k0, k1) = wire::hash_keys();
-        Self::with_keys(capacity, k0, k1)
+        Self::with_hasher(capacity, RandomState::new())
     }
 
-    fn with_keys(capacity: usize, k0: u64, k1: u64) -> Self {
+    fn with_hasher(capacity: usize, hasher: RandomState) -> Self {
         Self {
             nodes: Vec::new(),
             table: Vec::new(),
@@ -78,14 +80,15 @@ impl ArenaLru {
             head: NONE,
             tail: NONE,
             free_head: NONE,
-            k0,
-            k1,
+            hasher,
         }
     }
 
     #[inline]
     fn hash_key(&self, key: &[u8]) -> u64 {
-        wire::keyed_hash(key, self.k0, self.k1)
+        let mut h = self.hasher.build_hasher();
+        h.write(key);
+        h.finish()
     }
 
     #[cfg(test)]
@@ -1610,8 +1613,7 @@ mod tests {
             for a in ops {
                 for b in ops {
                     for c in ops {
-                        let mut lru =
-                            ArenaLru::with_keys(cap, 0x1111_2222_3333_4445, 0x9999_aaaa_bbbb_cccd);
+                        let mut lru = ArenaLru::new(cap);
                         let mut model: Vec<(Vec<u8>, u32)> = Vec::new();
                         for (step, op) in [a, b, c].into_iter().enumerate() {
                             let val = (step as u32) + 1;
@@ -1657,10 +1659,12 @@ mod tests {
         // insert keys whose low 4 hash bits land at 14, 15, 0, 1, then delete
         // every subset order to stress backward-shift wrap-around.
         let mut bucket_keys: [Vec<Arc<[u8]>>; 16] = std::array::from_fn(|_| Vec::new());
-        let (k0, k1) = (0x243f_6a88_85a3_08d3, 0x1319_8a2e_0370_7345);
+        let hasher = RandomState::new();
         for n in 0u32..4000 {
             let k: Arc<[u8]> = Arc::from(format!("wrap-{n}").into_bytes());
-            let b = (wire::keyed_hash(&k, k0, k1) as usize) & 15;
+            let mut h = hasher.build_hasher();
+            h.write(&k);
+            let b = (h.finish() as usize) & 15;
             if bucket_keys[b].len() < 4 {
                 bucket_keys[b].push(k);
             }
@@ -1671,7 +1675,7 @@ mod tests {
             .collect();
         assert_eq!(cluster.len(), 8);
         for delete_first in 0..cluster.len() {
-            let mut lru = ArenaLru::with_keys(8, k0, k1);
+            let mut lru = ArenaLru::with_hasher(8, hasher.clone());
             let mut model = Vec::new();
             for (i, k) in cluster.iter().enumerate() {
                 lru.put(Arc::clone(k), make_entry(i as u32 + 1));
