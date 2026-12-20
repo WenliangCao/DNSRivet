@@ -28,6 +28,10 @@ CONTROLS = {
         'interleaved_tcp_reads': ('read_buf.copy_within(*read_pos..*read_end, 0);', ''),
         'tcp_write_timeout': ('tokio::time::timeout(TCP_IDLE_TIMEOUT, writer.write_all(remaining)).await??;',
                               'let _ = writer.write(remaining).await?;'),
+        'tcp_miss_batching_and_permits': (
+            'let res = write_all_timed(writer, frame).await;\n    frame.clear();\n    permits.clear();',
+            'permits.clear();\n    let res = write_all_timed(writer, frame).await;\n    frame.clear();',
+        ),
     },
     'wire': {
         'key_fields': ('bytes[..n].make_ascii_lowercase();', 'bytes[..n + 4].make_ascii_lowercase();'),

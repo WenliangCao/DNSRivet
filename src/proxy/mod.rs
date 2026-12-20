@@ -1527,6 +1527,68 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn verify_tcp_miss_batching_and_permits() {
+        // 1) Coalesced misses in `write_completed_misses` must retain their
+        //    permits until `write_all_timed` finishes writing to the peer.
+        let manager = Arc::new(Manager::new(vec![], &[], vec![]).unwrap());
+        let q1 = named_a_query(0x1001, &[b"a"]);
+        let q2 = named_a_query(0x1002, &[b"b"]);
+        let mut two_frames = Vec::new();
+        append_frame(&mut two_frames, &q1);
+        append_frame(&mut two_frames, &q2);
+
+        let permits = Arc::new(Semaphore::new(2));
+        let resolver = test_resolver(manager.clone(), Cache::new(false, 0), permits.clone());
+        let expected_len = tcp_frame(&q1, wire::servfail_response(&q1)).len()
+            + tcp_frame(&q2, wire::servfail_response(&q2)).len();
+        // Hold less than one frame so `write_all_timed` blocks while holding permits.
+        let (writer, mut sink) = tokio::io::duplex(8);
+        let serving = tokio::spawn(serve_tcp(
+            std::io::Cursor::new(two_frames.clone()),
+            writer,
+            resolver,
+        ));
+        for _ in 0..8 {
+            tokio::task::yield_now().await;
+        }
+        assert_eq!(
+            permits.available_permits(),
+            0,
+            "permits must stay held until write_all_timed completes"
+        );
+        let mut received = Vec::new();
+        sink.read_to_end(&mut received).await.unwrap();
+        serving.await.unwrap().unwrap();
+        assert_eq!(received.len(), expected_len);
+        assert_eq!(permits.available_permits(), 2);
+
+        // 2) Global permit exhaustion (`need_permit_for_miss` + `reserved_permit`)
+        //    must deliver every pipelined miss without dropping buffered bytes.
+        let q3 = named_a_query(0x1003, &[b"c"]);
+        let mut three_frames = two_frames.clone();
+        append_frame(&mut three_frames, &q3);
+        let one_permit = Arc::new(Semaphore::new(1));
+        let resolver = test_resolver(manager, Cache::new(false, 0), one_permit.clone());
+        let (writer, mut sink) = tokio::io::duplex(4096);
+        let serving = tokio::spawn(serve_tcp(
+            std::io::Cursor::new(three_frames),
+            writer,
+            resolver,
+        ));
+        let mut ids = Vec::new();
+        for _ in 0..3 {
+            let len = usize::from(sink.read_u16().await.unwrap());
+            let mut reply = vec![0u8; len];
+            sink.read_exact(&mut reply).await.unwrap();
+            ids.push(u16::from_be_bytes([reply[0], reply[1]]));
+        }
+        serving.await.unwrap().unwrap();
+        ids.sort_unstable();
+        assert_eq!(ids, vec![0x1001, 0x1002, 0x1003]);
+        assert_eq!(one_permit.available_permits(), 1);
+    }
+
+    #[tokio::test]
     async fn tcp_per_conn_cap_prevents_exhausting_global_inflight() {
         let upstream = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
         let addr = upstream.local_addr().unwrap();
