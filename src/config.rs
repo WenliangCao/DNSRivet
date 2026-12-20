@@ -22,6 +22,7 @@ struct RawService {
     log_path: String,
     cache_enable: bool,
     cache_size: usize,
+    cache_prefetch: bool,
     #[serde(skip_serializing_if = "String::is_empty")]
     control_socket: String,
     split_negative_ttl: Option<u32>,
@@ -36,6 +37,7 @@ impl Default for RawService {
             log_path: String::new(),
             cache_enable: true,
             cache_size: 4096,
+            cache_prefetch: true,
             control_socket: String::new(),
             split_negative_ttl: None,
             nat64_discovery: false,
@@ -122,6 +124,7 @@ pub struct Service {
     pub log_path: Option<String>,
     pub cache_enable: bool,
     pub cache_size: usize,
+    pub cache_prefetch: bool,
     pub control_socket: Option<String>,
     pub split_negative_ttl: Option<u32>,
     pub nat64_discovery: bool,
@@ -494,6 +497,7 @@ fn scan_unknown(root: &toml::Table, warnings: &mut Vec<String>) {
                     | "log_path"
                     | "cache_enable"
                     | "cache_size"
+                    | "cache_prefetch"
                     | "control_socket"
                     | "split_negative_ttl"
                     | "nat64_discovery"
@@ -576,6 +580,7 @@ fn parse_service(raw: RawService, warnings: &mut Vec<String>) -> Result<Service,
         log_path: (!raw.log_path.is_empty()).then_some(raw.log_path),
         cache_enable,
         cache_size: raw.cache_size.max(1),
+        cache_prefetch: raw.cache_prefetch,
         control_socket: (!raw.control_socket.is_empty()).then_some(raw.control_socket),
         split_negative_ttl: raw.split_negative_ttl,
         nat64_discovery: raw.nat64_discovery,

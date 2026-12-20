@@ -13,7 +13,7 @@ use crate::osdns::ScopedRoute;
 use crate::upstream::Manager;
 use crate::wire;
 use bytes::Bytes;
-use cache::Cache;
+use cache::{Cache, HitStatus};
 use std::net::{IpAddr, SocketAddr};
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
@@ -28,6 +28,9 @@ use tokio::sync::Semaphore;
 
 /// Bound on concurrently in-flight queries (memory backstop).
 const MAX_INFLIGHT: usize = 512;
+/// Separate bounded budget for demand-driven predictive cache prefetches so
+/// background refreshes never compete with foreground client queries.
+const MAX_PREFETCH: usize = 32;
 const MAX_TCP_CONNECTIONS: usize = 64;
 const MAX_TCP_INFLIGHT_PER_CONN: usize = 32;
 // Bound synchronous datagram draining per readiness wakeup so TCP and upstream
@@ -100,6 +103,7 @@ pub async fn serve(
     }
     let mut cache = Cache::new(config.service.cache_enable, config.service.cache_size);
     cache.split_negative_ttl = config.service.split_negative_ttl;
+    cache.prefetch = config.service.cache_prefetch;
     let rule_index = wire::SuffixTable::new(&config.split_dns);
     let resolver = Arc::new(Resolver {
         manager: Arc::new(manager),
@@ -108,6 +112,7 @@ pub async fn serve(
         rules: config.split_dns,
         rule_index,
         inflight: Arc::new(Semaphore::new(MAX_INFLIGHT)),
+        prefetch: Arc::new(Semaphore::new(MAX_PREFETCH)),
         metrics: Arc::new(Metrics::new()),
         managed,
         cache_enabled: config.service.cache_enable,
@@ -374,6 +379,7 @@ struct Resolver {
     rules: Vec<SplitRule>,
     rule_index: wire::SuffixTable,
     inflight: Arc<Semaphore>,
+    prefetch: Arc<Semaphore>,
     metrics: Arc<Metrics>,
     managed: bool,
     cache_enabled: bool,
@@ -388,6 +394,7 @@ impl Controller for Resolver {
             cache_enabled: self.cache_enabled,
             cache_entries,
             cache_capacity,
+            cache_prefetch: self.cache.prefetch,
             fallback_active: self.manager.fallback_active(),
             system_fallback_queries: self.manager.system_fallback_queries(),
             split_rules: self.rules.len(),
@@ -404,6 +411,50 @@ impl Controller for Resolver {
         }
         removed
     }
+}
+
+fn spawn_prefetch_task(resolver: &Arc<Resolver>, task: PrefetchTask, query: Bytes) {
+    let Ok(permit) = resolver.prefetch.clone().try_acquire_owned() else {
+        return;
+    };
+    Metrics::inc(&resolver.metrics.cache_prefetches);
+    let resolver = resolver.clone();
+    tokio::spawn(async move {
+        let _permit = permit;
+        let Ok(_fill) = resolver.cache.begin_fill(&task.meta) else {
+            return;
+        };
+        let answer = match task.target {
+            Destination::Default => resolver.manager.forward_prefetch(&query).await,
+            Destination::Manual(target @ SplitTarget::Upstream(_)) => {
+                resolver.manager.forward_split(&query, true, target).await
+            }
+            _ => None,
+        };
+        let Some(answer) = answer else {
+            return;
+        };
+        if !answer.cacheable || answer.bytes[3] & 15 == 2 {
+            return;
+        }
+        let still_valid = match task.target {
+            Destination::Manual(_) => task.generation == resolver.cache.generation(),
+            Destination::Default => resolver
+                .manager
+                .scoped
+                .as_ref()
+                .is_none_or(|routes| scoped_route(&query, &routes.borrow()) == Ok(None)),
+            Destination::Scoped(_) => false,
+        };
+        if still_valid {
+            resolver.cache.store(
+                &task.meta,
+                &answer.bytes,
+                task.target != Destination::Default,
+            );
+            Metrics::inc(&resolver.metrics.cache_prefetch_ok);
+        }
+    });
 }
 
 impl Resolver {
@@ -478,7 +529,7 @@ async fn udp_loop(sock: Arc<UdpSocket>, resolver: Arc<Resolver>) {
                 rule_index,
                 ..
             } = &*resolver;
-            let miss = lookup_indexed(
+            let outcome = lookup_indexed_full(
                 &resolver.manager,
                 cache,
                 rules,
@@ -488,6 +539,14 @@ async fn udp_loop(sock: Arc<UdpSocket>, resolver: Arc<Resolver>) {
                 &mut response,
                 Some(&resolver.metrics),
             );
+            let miss = match outcome {
+                LookupOutcome::Hit => None,
+                LookupOutcome::HitPrefetch(prefetch) => {
+                    spawn_prefetch_task(&resolver, prefetch, Bytes::copy_from_slice(query));
+                    None
+                }
+                LookupOutcome::Miss(miss) => Some(miss),
+            };
             // Inline replies need no task or forwarding slot. A blocked send
             // must take the same bounded path as a miss before we spawn it.
             if miss.is_none() {
@@ -677,7 +736,7 @@ async fn serve_tcp(
     let mut write_permits = Vec::new();
     let lookup_tcp = |query: &[u8], response: &mut Vec<u8>| {
         Metrics::inc(&resolver.metrics.queries_tcp);
-        lookup_indexed(
+        match lookup_indexed_full(
             &resolver.manager,
             &resolver.cache,
             &resolver.rules,
@@ -686,7 +745,14 @@ async fn serve_tcp(
             true,
             response,
             Some(&resolver.metrics),
-        )
+        ) {
+            LookupOutcome::Hit => None,
+            LookupOutcome::HitPrefetch(prefetch) => {
+                spawn_prefetch_task(&resolver, prefetch, Bytes::copy_from_slice(query));
+                None
+            }
+            LookupOutcome::Miss(miss) => Some(miss),
+        }
     };
     let mut reading = true;
     let mut reserved_permit: Option<tokio::sync::OwnedSemaphorePermit> = None;
@@ -841,6 +907,18 @@ struct Miss {
     meta: Option<wire::OwnedQueryMeta>,
 }
 
+struct PrefetchTask {
+    generation: u64,
+    target: Destination,
+    meta: wire::OwnedQueryMeta,
+}
+
+enum LookupOutcome {
+    Hit,
+    HitPrefetch(PrefetchTask),
+    Miss(Miss),
+}
+
 fn scoped_route<'a>(
     query: &[u8],
     routes: &'a [ScopedRoute],
@@ -880,13 +958,16 @@ fn lookup(
     client_tcp: bool,
     response: &mut Vec<u8>,
 ) -> Option<Miss> {
-    lookup_indexed(
+    match lookup_indexed_full(
         manager, cache, rules, None, query, client_tcp, response, None,
-    )
+    ) {
+        LookupOutcome::Miss(miss) => Some(miss),
+        LookupOutcome::Hit | LookupOutcome::HitPrefetch(_) => None,
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
-fn lookup_indexed(
+fn lookup_indexed_full(
     manager: &Manager,
     cache: &Cache,
     rules: &[SplitRule],
@@ -895,30 +976,42 @@ fn lookup_indexed(
     client_tcp: bool,
     response: &mut Vec<u8>,
     metrics: Option<&Metrics>,
-) -> Option<Miss> {
+) -> LookupOutcome {
     if wire::is_multi_question_query(query) {
         if let Some(m) = metrics {
             Metrics::inc(&m.local_errors);
         }
         *response = formerr(query);
-        return None;
+        return LookupOutcome::Hit;
     }
     if rules.is_empty() && manager.scoped.is_none() {
         let meta = cache.query_meta(query);
-        if let Some(parsed) = &meta
-            && cached_reply(cache, parsed, query, client_tcp, response)
-        {
-            if let Some(m) = metrics {
-                Metrics::inc(&m.cache_hits);
+        if let Some(parsed) = &meta {
+            match cached_reply_status(cache, parsed, query, client_tcp, response) {
+                HitStatus::Fresh => {
+                    if let Some(m) = metrics {
+                        Metrics::inc(&m.cache_hits);
+                    }
+                    return LookupOutcome::Hit;
+                }
+                HitStatus::FreshNeedsPrefetch => {
+                    if let Some(m) = metrics {
+                        Metrics::inc(&m.cache_hits);
+                    }
+                    return LookupOutcome::HitPrefetch(PrefetchTask {
+                        generation: cache.generation(),
+                        target: Destination::Default,
+                        meta: meta.unwrap().into_owned(),
+                    });
+                }
+                HitStatus::Miss => {
+                    if let Some(m) = metrics {
+                        Metrics::inc(&m.cache_misses);
+                    }
+                }
             }
-            return None;
         }
-        if meta.is_some()
-            && let Some(m) = metrics
-        {
-            Metrics::inc(&m.cache_misses);
-        }
-        return Some(Miss {
+        return LookupOutcome::Miss(Miss {
             generation: cache.generation(),
             target: Destination::Default,
             meta: meta.map(wire::QueryMeta::into_owned),
@@ -951,7 +1044,7 @@ fn lookup_indexed(
                         Metrics::inc(&m.local_errors);
                     }
                     *response = wire::error_response(query, rcode);
-                    return None;
+                    return LookupOutcome::Hit;
                 }
             }
         } else {
@@ -979,7 +1072,7 @@ fn lookup_indexed(
                     Metrics::inc(&m.local_errors);
                 }
                 *response = wire::error_response(query, rcode);
-                return None;
+                return LookupOutcome::Hit;
             }
         }
     } else {
@@ -989,24 +1082,54 @@ fn lookup_indexed(
         Destination::Default | Destination::Manual(SplitTarget::Upstream(_)) => parsed_meta,
         _ => None,
     };
-    if let Some(parsed) = &meta
-        && cached_reply(cache, parsed, query, client_tcp, response)
-    {
-        if let Some(m) = metrics {
-            Metrics::inc(&m.cache_hits);
+    if let Some(parsed) = &meta {
+        match cached_reply_status(cache, parsed, query, client_tcp, response) {
+            HitStatus::Fresh => {
+                if let Some(m) = metrics {
+                    Metrics::inc(&m.cache_hits);
+                }
+                return LookupOutcome::Hit;
+            }
+            HitStatus::FreshNeedsPrefetch => {
+                if let Some(m) = metrics {
+                    Metrics::inc(&m.cache_hits);
+                }
+                return LookupOutcome::HitPrefetch(PrefetchTask {
+                    generation: cache.generation(),
+                    target,
+                    meta: meta.unwrap().into_owned(),
+                });
+            }
+            HitStatus::Miss => {
+                if let Some(m) = metrics {
+                    Metrics::inc(&m.cache_misses);
+                }
+            }
         }
-        return None;
     }
-    if meta.is_some()
-        && let Some(m) = metrics
-    {
-        Metrics::inc(&m.cache_misses);
-    }
-    Some(Miss {
+    LookupOutcome::Miss(Miss {
         generation: cache.generation(),
         target,
         meta: meta.map(wire::QueryMeta::into_owned),
     })
+}
+
+fn cached_reply_status<'a>(
+    cache: &Cache,
+    meta: impl Into<wire::QueryKey<'a>>,
+    query: &[u8],
+    tcp: bool,
+    response: &mut Vec<u8>,
+) -> HitStatus {
+    let meta = meta.into();
+    let status = cache.get_into_with_prefetch(meta, [query[0], query[1]], tcp, response);
+    if status == HitStatus::Miss {
+        return HitStatus::Miss;
+    }
+    let end = 12 + meta.qname().len();
+    response[12..end].copy_from_slice(&query[12..end]);
+    log::debug!("cache hit");
+    status
 }
 
 fn cached_reply<'a>(
@@ -1016,14 +1139,7 @@ fn cached_reply<'a>(
     tcp: bool,
     response: &mut Vec<u8>,
 ) -> bool {
-    let meta = meta.into();
-    if !cache.get_into(meta, [query[0], query[1]], tcp, response) {
-        return false;
-    }
-    let end = 12 + meta.qname().len();
-    response[12..end].copy_from_slice(&query[12..end]);
-    log::debug!("cache hit");
-    true
+    cached_reply_status(cache, meta, query, tcp, response) != HitStatus::Miss
 }
 
 #[cfg(test)]
@@ -1263,6 +1379,7 @@ mod tests {
             rules: vec![],
             rule_index: wire::SuffixTable::new(&[] as &[&str]),
             inflight,
+            prefetch: Arc::new(Semaphore::new(MAX_PREFETCH)),
             metrics: Arc::new(Metrics::new()),
             managed: false,
             cache_enabled: true,
@@ -2509,6 +2626,7 @@ mod tests {
             rules: config.split_dns,
             rule_index,
             inflight: Arc::new(Semaphore::new(1)),
+            prefetch: Arc::new(Semaphore::new(MAX_PREFETCH)),
             metrics: Arc::new(Metrics::new()),
             managed: false,
             cache_enabled: true,

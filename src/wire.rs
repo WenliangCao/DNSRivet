@@ -344,6 +344,8 @@ impl TtlOffsets {
 
 pub struct CachePolicy {
     pub ttl: u32,
+    /// True only for positive NOERROR answers (not NXDOMAIN, NODATA, or SERVFAIL).
+    pub positive: bool,
     // Keep offsets for cache normalization and the optional split TTL cap.
     // Normal positive responses need no heap allocation here.
     pub negative_soa_ttls: Vec<usize>,
@@ -372,6 +374,7 @@ pub fn servfail_policy(message: &[u8]) -> Option<CachePolicy> {
     let edns = parse_edns(message, offset)?;
     edns.cacheable.then_some(CachePolicy {
         ttl: 1, // RFC 9520 §3.2 minimum, independent of negative SOA TTLs.
+        positive: false,
         negative_soa_ttls: Vec::new(),
         opt_offset: edns.present.then_some(offset),
         ttl_offsets: TtlOffsets::new(),
@@ -393,6 +396,7 @@ pub fn cache_policy(message: &[u8], query_type: u16) -> Option<CachePolicy> {
     let ttl = records.packet_ttl.min(limit);
     (ttl > 0).then_some(CachePolicy {
         ttl,
+        positive: records.negative.is_none(),
         negative_soa_ttls: records.soa_offsets,
         opt_offset: records.opt_offset,
         ttl_offsets: records.ttl_offsets,

@@ -9,6 +9,22 @@ use std::time::Duration;
 use tokio::sync::watch;
 
 const NONE: u32 = u32::MAX;
+/// Minimum original TTL eligible for demand-driven predictive prefetching.
+const MIN_PREFETCH_TTL: u32 = 10;
+/// Maximum remaining-TTL window that triggers a background prefetch.
+const MAX_PREFETCH_WINDOW: u32 = 30;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum HitStatus {
+    Miss,
+    Fresh,
+    FreshNeedsPrefetch,
+}
+
+#[inline]
+fn prefetch_threshold(orig_ttl: u32) -> u32 {
+    (orig_ttl / 10).clamp(1, MAX_PREFETCH_WINDOW)
+}
 
 struct Entry {
     /// Wire response `[..resp_len]` followed by native-endian `u16` RR TTL
@@ -17,8 +33,11 @@ struct Entry {
     /// TTLs in response and ttl are relative to this whole-second boundary.
     aged_at: Duration,
     ttl: u32,
+    orig_ttl: u32,
     resp_len: u16,
     route_dependent: bool,
+    positive: bool,
+    prefetched: bool,
 }
 
 impl Entry {
@@ -451,6 +470,7 @@ impl Drop for Fill<'_> {
 pub struct Cache {
     pending: Pending,
     pub split_negative_ttl: Option<u32>,
+    pub prefetch: bool,
     generation: AtomicU64,
     entries: Option<Mutex<Entries>>,
 }
@@ -467,6 +487,7 @@ impl Cache {
             pending: Pending::default(),
             entries,
             split_negative_ttl: None,
+            prefetch: false,
             generation: AtomicU64::new(0),
         }
     }
@@ -549,6 +570,7 @@ impl Cache {
     }
 
     /// Copy a hit into caller-owned storage; a miss leaves it unchanged.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn get_into<'a>(
         &self,
         meta: impl Into<QueryKey<'a>>,
@@ -556,9 +578,22 @@ impl Cache {
         tcp: bool,
         response: &mut Vec<u8>,
     ) -> bool {
-        self.get_into_at(meta.into(), request_id, tcp, response, ttl_now)
+        self.get_into_with_prefetch(meta, request_id, tcp, response) != HitStatus::Miss
     }
 
+    /// Copy a fresh hit into caller-owned storage and report whether a
+    /// demand-driven background prefetch should refresh the expiring entry.
+    pub fn get_into_with_prefetch<'a>(
+        &self,
+        meta: impl Into<QueryKey<'a>>,
+        request_id: [u8; 2],
+        tcp: bool,
+        response: &mut Vec<u8>,
+    ) -> HitStatus {
+        self.get_into_status_at(meta.into(), request_id, tcp, response, ttl_now)
+    }
+
+    #[cfg(test)]
     fn get_into_at<'a>(
         &self,
         meta: impl Into<QueryKey<'a>>,
@@ -567,20 +602,30 @@ impl Cache {
         response: &mut Vec<u8>,
         now: impl FnOnce() -> Duration,
     ) -> bool {
-        let meta = meta.into();
+        self.get_into_status_at(meta.into(), request_id, tcp, response, now) != HitStatus::Miss
+    }
+
+    fn get_into_status_at<'a>(
+        &self,
+        meta: QueryKey<'a>,
+        request_id: [u8; 2],
+        tcp: bool,
+        response: &mut Vec<u8>,
+        now: impl FnOnce() -> Duration,
+    ) -> HitStatus {
         let Some(entries) = &self.entries else {
-            return false;
+            return HitStatus::Miss;
         };
         let mut entries = entries.lock().unwrap();
         let hash = entries.lru.hash_key(meta.key());
         let Some((bpos, slot)) = entries.lru.find_bucket(meta.key(), hash) else {
-            return false;
+            return HitStatus::Miss;
         };
         let entry = entries.lru.entry_mut(slot);
         let elapsed = now().saturating_sub(entry.aged_at).as_secs();
         if elapsed >= u64::from(entry.ttl) {
             entries.lru.remove_at(bpos, slot);
-            return false;
+            return HitStatus::Miss;
         }
         // Age the canonical entry once per whole second, not every client copy.
         // Preserve the fractional second; resetting to now would extend TTLs.
@@ -589,6 +634,14 @@ impl Cache {
             wire::age_ttl_offsets(&mut entry.slab, resp_len, elapsed);
             entry.ttl -= elapsed as u32; // elapsed < ttl above
             entry.aged_at += Duration::from_secs(elapsed);
+        }
+        let trigger_prefetch = self.prefetch
+            && entry.positive
+            && !entry.prefetched
+            && entry.orig_ttl >= MIN_PREFETCH_TTL
+            && entry.ttl <= prefetch_threshold(entry.orig_ttl);
+        if trigger_prefetch {
+            entry.prefetched = true;
         }
         response.clear();
         let wire = entry.wire();
@@ -610,7 +663,11 @@ impl Cache {
         entries.lru.move_to_front(slot);
         drop(entries);
         response[..2].copy_from_slice(&request_id);
-        true
+        if trigger_prefetch {
+            HitStatus::FreshNeedsPrefetch
+        } else {
+            HitStatus::Fresh
+        }
     }
 
     #[cfg(test)]
@@ -682,9 +739,12 @@ impl Cache {
             owned_key,
             Entry {
                 route_dependent,
+                positive: policy.positive,
+                prefetched: false,
                 slab,
                 aged_at: ttl_now(),
                 ttl,
+                orig_ttl: ttl,
                 resp_len: response.len() as u16,
             },
         );
@@ -1548,8 +1608,11 @@ mod tests {
                 slab: Box::from([0u8, 0, 0x81, 0x80]),
                 aged_at: Duration::ZERO,
                 ttl: val,
+                orig_ttl: val,
                 resp_len: 4,
                 route_dependent: val & 1 == 1,
+                positive: true,
+                prefetched: false,
             }
         }
 
@@ -1728,5 +1791,68 @@ mod tests {
         let meta = wire::parse_query_meta(&query(1)).unwrap();
         cache.insert(&meta, &response_with_records(1, 60, 300));
         assert!(cache.get(&meta, [0, 1]).is_none());
+    }
+
+    #[test]
+    fn predictive_prefetch_triggers_once_in_final_window_for_positive_entries_only() {
+        let mut cache = Cache::new(true, 4);
+        cache.prefetch = true;
+        let q = query(1);
+        let meta = wire::parse_query_meta(&q).unwrap();
+        // 100s TTL -> prefetch threshold = 10s (triggers once remaining TTL <= 10s).
+        cache.insert(&meta, &response(1, 100));
+        let start = cache
+            .entries
+            .as_ref()
+            .unwrap()
+            .lock()
+            .unwrap()
+            .lru
+            .peek(meta.key())
+            .unwrap()
+            .aged_at;
+        let mut out = Vec::new();
+        assert_eq!(
+            cache.get_into_status_at(meta.as_key(), [0, 2], true, &mut out, || {
+                start + Duration::from_secs(50)
+            }),
+            HitStatus::Fresh
+        );
+        assert_eq!(
+            cache.get_into_status_at(meta.as_key(), [0, 3], true, &mut out, || {
+                start + Duration::from_secs(90)
+            }),
+            HitStatus::FreshNeedsPrefetch
+        );
+        assert_eq!(
+            cache.get_into_status_at(meta.as_key(), [0, 4], true, &mut out, || {
+                start + Duration::from_secs(95)
+            }),
+            HitStatus::Fresh
+        );
+
+        // Short TTL (< 10s) never triggers prefetch.
+        let mut q2 = query(2);
+        q2[13] = b'b';
+        let meta2 = wire::parse_query_meta(&q2).unwrap();
+        let mut r2 = response(2, 5);
+        r2[13] = b'b';
+        cache.insert(&meta2, &r2);
+        let start2 = cache
+            .entries
+            .as_ref()
+            .unwrap()
+            .lock()
+            .unwrap()
+            .lru
+            .peek(meta2.key())
+            .unwrap()
+            .aged_at;
+        assert_eq!(
+            cache.get_into_status_at(meta2.as_key(), [0, 5], true, &mut out, || {
+                start2 + Duration::from_secs(4)
+            }),
+            HitStatus::Fresh
+        );
     }
 }

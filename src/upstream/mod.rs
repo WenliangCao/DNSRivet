@@ -247,6 +247,40 @@ impl Manager {
         self.system_fallback.subscribe()
     }
 
+    /// Background predictive-prefetch helper: queries configured upstreams only
+    /// and never falls back to plaintext system DNS.
+    pub async fn forward_prefetch(&self, query: &Bytes) -> Option<Answer> {
+        if query.len() < 12 || query[2] & 0x80 != 0 {
+            return None;
+        }
+        if !self.entries.is_empty() && self.attempts.available_permits() == 0 {
+            return None;
+        }
+        if self.has_encrypted && preflight_encrypted(query).is_err() {
+            return None;
+        }
+        let outcome = if let [entry] = self.entries.as_slice() {
+            if let Ok(_permit) = self.attempts.try_acquire() {
+                let result = entry.run(query, true, None).await;
+                match self.configured_answer(entry, query, result, true) {
+                    Some(bytes) => ConfiguredOutcome::Answered(bytes),
+                    None => ConfiguredOutcome::AllFailed,
+                }
+            } else {
+                ConfiguredOutcome::BudgetExhausted
+            }
+        } else {
+            Box::pin(self.forward_hedged(share_query(query), true)).await
+        };
+        match outcome {
+            ConfiguredOutcome::Answered(bytes) => Some(Answer {
+                bytes,
+                cacheable: true,
+            }),
+            _ => None,
+        }
+    }
+
     /// Try each upstream in config order; None when all of them failed.
     /// An upstream silent for [`HEDGE_DELAY`] is raced against the next one
     /// rather than waited out. `client_tcp` enables the TC-triggered TCP
