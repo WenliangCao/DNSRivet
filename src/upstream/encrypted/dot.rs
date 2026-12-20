@@ -138,6 +138,7 @@ where
 }
 
 async fn read_loop<R: AsyncRead + Unpin>(reader: &mut R, mux: &Mutex<Mux>) -> &'static str {
+    let mut reader = tokio::io::BufReader::with_capacity(4096, reader);
     loop {
         let Ok(size) = reader.read_u16().await else {
             return "connection closed";

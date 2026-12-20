@@ -12,9 +12,13 @@ CONTROLS = {
     'proxy/cache': {
         'fill_lifetimes': ('self.pending.lock().unwrap().remove(self.key);', 'let _ = self.key;'),
         'cache_age': ('elapsed >= u64::from(entry.ttl)', 'elapsed > u64::from(entry.ttl)'),
-        'cached_udp_truncation': ('entry.response.len() > meta.udp_size',
-                                  'entry.response.len() >= meta.udp_size'),
+        'cached_udp_truncation': ('wire.len() > meta.udp_size',
+                                  'wire.len() >= meta.udp_size'),
         'route_cache': ('let route_dependent = split || failure;', 'let route_dependent = split;'),
+        'arena_lru': (
+            'if (hole.wrapping_sub(ideal) & mask) < (cur.wrapping_sub(ideal) & mask) {',
+            'if false {',
+        ),
     },
     'proxy/mod': {
         'duplicate_reuse_requires_a_cacheable_reply': (
@@ -29,6 +33,14 @@ CONTROLS = {
         'key_fields': ('bytes[..n].make_ascii_lowercase();', 'bytes[..n + 4].make_ascii_lowercase();'),
         'question_comparison': ('&& sent_fields == echoed_fields', ''),
         'suffix_boundaries': ('p.is_empty() || p.ends_with(b".")', 'p.is_empty()'),
+        'suffix_table': (
+            'len_mask[wire_len >> 6] |= 1u64 << (wire_len & 63);',
+            'len_mask[wire_len >> 6] |= 1u64 << ((wire_len + 1) & 63);',
+        ),
+        'ttl_offset_aging': (
+            'wire[off..off + 4].copy_from_slice(&ttl.saturating_sub(elapsed).to_be_bytes());',
+            'wire[off..off + 4].copy_from_slice(&ttl.to_be_bytes());',
+        ),
         'encrypted_query_validation': ('&& valid_edns_options(message, rr.rdata_offset, rr.end)', ''),
     },
     'probe': {

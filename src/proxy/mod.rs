@@ -85,11 +85,13 @@ pub async fn serve(config: Config, managed: bool) -> Result<(), String> {
     }
     let mut cache = Cache::new(config.service.cache_enable, config.service.cache_size);
     cache.split_negative_ttl = config.service.split_negative_ttl;
+    let rule_index = wire::SuffixTable::new(&config.split_dns);
     let resolver = Arc::new(Resolver {
         manager: Arc::new(manager),
         cache,
         flush: tokio::sync::Notify::new(),
         rules: config.split_dns,
+        rule_index,
         inflight: Arc::new(Semaphore::new(MAX_INFLIGHT)),
     });
     let tcp_connections = Arc::new(Semaphore::new(MAX_TCP_CONNECTIONS));
@@ -268,6 +270,7 @@ struct Resolver {
     manager: Arc<Manager>,
     cache: Cache,
     rules: Vec<SplitRule>,
+    rule_index: wire::SuffixTable,
     inflight: Arc<Semaphore>,
 }
 
@@ -336,8 +339,21 @@ async fn udp_loop(sock: Arc<UdpSocket>, resolver: Arc<Resolver>) {
                 continue;
             }
             let query = &buf[..n];
-            let Resolver { cache, rules, .. } = &*resolver;
-            let miss = lookup(&resolver.manager, cache, rules, query, false, &mut response);
+            let Resolver {
+                cache,
+                rules,
+                rule_index,
+                ..
+            } = &*resolver;
+            let miss = lookup_indexed(
+                &resolver.manager,
+                cache,
+                rules,
+                Some(rule_index),
+                query,
+                false,
+                &mut response,
+            );
             // Inline replies need no task or forwarding slot. A blocked send
             // must take the same bounded path as a miss before we spawn it.
             if miss.is_none() {
@@ -519,10 +535,11 @@ async fn serve_tcp(
     let mut frame = Vec::new();
     let mut write_permits = Vec::new();
     let lookup_tcp = |query: &[u8], response: &mut Vec<u8>| {
-        lookup(
+        lookup_indexed(
             &resolver.manager,
             &resolver.cache,
             &resolver.rules,
+            Some(&resolver.rule_index),
             query,
             true,
             response,
@@ -689,7 +706,23 @@ fn scoped_route<'a>(
     Ok(Some(route))
 }
 
+fn scoped_route_for_qname<'a>(
+    query: &[u8],
+    qname: &[u8],
+    routes: &'a [ScopedRoute],
+) -> Result<Option<&'a ScopedRoute>, u8> {
+    let Some(index) = wire::match_qname_suffix(qname, routes) else {
+        return Ok(None);
+    };
+    let route = &routes[index];
+    if route.suffix == crate::osdns::NAT64_NAME && !wire::nat64_discovery(query)? {
+        return Ok(None);
+    }
+    Ok(Some(route))
+}
+
 /// None means the reply is ready in `response`; misses leave it untouched.
+#[cfg(test)]
 fn lookup(
     manager: &Manager,
     cache: &Cache,
@@ -698,11 +731,61 @@ fn lookup(
     client_tcp: bool,
     response: &mut Vec<u8>,
 ) -> Option<Miss> {
+    lookup_indexed(manager, cache, rules, None, query, client_tcp, response)
+}
+
+fn lookup_indexed(
+    manager: &Manager,
+    cache: &Cache,
+    rules: &[SplitRule],
+    rule_index: Option<&wire::SuffixTable>,
+    query: &[u8],
+    client_tcp: bool,
+    response: &mut Vec<u8>,
+) -> Option<Miss> {
     if wire::is_multi_question_query(query) {
         *response = formerr(query);
         return None;
     }
-    let target = if let Some(i) = wire::match_domain_suffix(query, rules) {
+    if rules.is_empty() && manager.scoped.is_none() {
+        let meta = cache.query_meta(query);
+        if let Some(parsed) = &meta
+            && cached_reply(cache, parsed, query, client_tcp, response)
+        {
+            return None;
+        }
+        return Some(Miss {
+            generation: cache.generation(),
+            target: Destination::Default,
+            meta: meta.map(wire::QueryMeta::into_owned),
+        });
+    }
+    // Parse standard cacheable queries once so split-DNS, scoped routes, and
+    // cache lookup share the same canonical lowercase wire QNAME.
+    let parsed_meta = cache.query_meta(query);
+    let target = if let Some(parsed) = &parsed_meta {
+        let qname = parsed.qname();
+        if let Some(i) = rule_index.map_or_else(
+            || wire::match_qname_suffix(qname, rules),
+            |table| table.match_qname(qname),
+        ) {
+            Destination::Manual(rules[i].target)
+        } else if let Some(active) = &manager.scoped {
+            match scoped_route_for_qname(query, qname, &active.borrow()) {
+                Ok(Some(route)) => Destination::Scoped(Box::new(route.clone())),
+                Ok(None) => Destination::Default,
+                Err(rcode) => {
+                    *response = wire::error_response(query, rcode);
+                    return None;
+                }
+            }
+        } else {
+            Destination::Default
+        }
+    } else if let Some(i) = rule_index.map_or_else(
+        || wire::match_domain_suffix(query, rules),
+        |table| table.match_query(query),
+    ) {
         Destination::Manual(rules[i].target)
     } else if let Some(active) = &manager.scoped {
         match scoped_route(query, &active.borrow()) {
@@ -717,9 +800,7 @@ fn lookup(
         Destination::Default
     };
     let meta = match target {
-        Destination::Default | Destination::Manual(SplitTarget::Upstream(_)) => {
-            cache.query_meta(query)
-        }
+        Destination::Default | Destination::Manual(SplitTarget::Upstream(_)) => parsed_meta,
         _ => None,
     };
     if let Some(parsed) = &meta
@@ -960,6 +1041,7 @@ mod tests {
             manager,
             cache,
             rules: vec![],
+            rule_index: wire::SuffixTable::new(&[] as &[&str]),
             inflight,
         })
     }
@@ -2104,11 +2186,13 @@ mod tests {
         ))
         .unwrap()
         .config;
+        let rule_index = wire::SuffixTable::new(&config.split_dns);
         let mut resolver = Resolver {
             flush: tokio::sync::Notify::new(),
             manager: Arc::new(Manager::new(config.upstreams, &[], vec![]).unwrap()),
             cache: Cache::new(true, 4),
             rules: config.split_dns,
+            rule_index,
             inflight: Arc::new(Semaphore::new(1)),
         };
         let hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));

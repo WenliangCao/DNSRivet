@@ -1,8 +1,11 @@
-//! Small DNS wire helpers used on the cache hot path.
+//! Small DNS wire helpers used on the cache, routing, and encrypted transport
+//! hot paths.
 //!
-//! Hickory remains the protocol implementation for upstream transports. These
-//! helpers deliberately parse only the fields needed for cache safety, TTL
-//! aging, and UDP response truncation.
+//! Deliberately parses only the wire fields needed for cache safety, TTL
+//! aging, UDP response truncation, suffix routing, and RFC 5452 / RFC 8484
+//! validation without allocating a full DNS message tree.
+
+use aws_lc_rs::rand::{SecureRandom, SystemRandom};
 
 const HEADER_LEN: usize = 12;
 const TYPE_SOA: u16 = 6;
@@ -10,11 +13,88 @@ const TYPE_OPT: u16 = 41;
 // Bound negative caching to ten minutes, even for long-lived zone SOAs.
 pub const MAX_NEGATIVE_TTL: u32 = 600;
 
+#[inline]
+fn mix64(a: u64, b: u64) -> u64 {
+    let r = u128::from(a).wrapping_mul(u128::from(b));
+    (r as u64) ^ ((r >> 64) as u64)
+}
+
+/// Sample a fresh 128-bit secret key pair from the OS CSPRNG for HashDoS-safe
+/// open-addressing tables (`Cache` and `SuffixTable`).
+pub(crate) fn hash_keys() -> (u64, u64) {
+    let mut raw = [0u8; 16];
+    SystemRandom::new()
+        .fill(&mut raw)
+        .expect("OS CSPRNG must be available for hash table seeding");
+    let k0 = u64::from_ne_bytes(raw[..8].try_into().unwrap());
+    let k1 = u64::from_ne_bytes(raw[8..16].try_into().unwrap());
+    (k0 | 1, k1 | 1)
+}
+
+/// Fast 64-bit keyed hash (wyhash-style folded 128-bit multiply) over wire keys.
+#[inline]
+pub(crate) fn keyed_hash(bytes: &[u8], k0: u64, k1: u64) -> u64 {
+    const P0: u64 = 0xa076_1d64_78bd_642f;
+    const P1: u64 = 0xe703_7ed1_a0b4_28db;
+    const P2: u64 = 0x8ebc_6af0_9c88_c6e3;
+    let len = bytes.len();
+    let mut seed = mix64(k0 ^ P0, k1 ^ (len as u64));
+    let (a, b) = if len <= 16 {
+        if len >= 8 {
+            let lo = u64::from_ne_bytes(bytes[..8].try_into().unwrap());
+            let hi = u64::from_ne_bytes(bytes[len - 8..].try_into().unwrap());
+            (lo, hi)
+        } else if len >= 4 {
+            let lo = u32::from_ne_bytes(bytes[..4].try_into().unwrap());
+            let hi = u32::from_ne_bytes(bytes[len - 4..].try_into().unwrap());
+            (u64::from(lo), u64::from(hi))
+        } else if len > 0 {
+            let a = (u64::from(bytes[0]) << 16)
+                | (u64::from(bytes[len >> 1]) << 8)
+                | u64::from(bytes[len - 1]);
+            (a, 0)
+        } else {
+            (0, 0)
+        }
+    } else {
+        let mut rem = bytes;
+        if rem.len() > 32 {
+            let mut s1 = mix64(k1 ^ P2, seed);
+            while rem.len() > 32 {
+                let a0 = u64::from_ne_bytes(rem[..8].try_into().unwrap());
+                let b0 = u64::from_ne_bytes(rem[8..16].try_into().unwrap());
+                let a1 = u64::from_ne_bytes(rem[16..24].try_into().unwrap());
+                let b1 = u64::from_ne_bytes(rem[24..32].try_into().unwrap());
+                seed = mix64(a0 ^ k0, b0 ^ seed);
+                s1 = mix64(a1 ^ k1, b1 ^ s1);
+                rem = &rem[32..];
+            }
+            seed ^= s1;
+        }
+        while rem.len() > 16 {
+            let lo = u64::from_ne_bytes(rem[..8].try_into().unwrap());
+            let hi = u64::from_ne_bytes(rem[8..16].try_into().unwrap());
+            seed = mix64(lo ^ k0, hi ^ seed);
+            rem = &rem[16..];
+        }
+        let lo = u64::from_ne_bytes(bytes[len - 16..len - 8].try_into().unwrap());
+        let hi = u64::from_ne_bytes(bytes[len - 8..].try_into().unwrap());
+        (lo, hi)
+    };
+    mix64(a ^ k0 ^ P1, b ^ seed) ^ (len as u64)
+}
+
+#[derive(Debug)]
+enum KeyBytes {
+    Small([u8; 64]),
+    Large([u8; 255 + 4 + 1]),
+}
+
 /// A canonical, length-delimited wire name, QTYPE, QCLASS and flags. Keep
 /// lookup storage on the stack. Convert to `OwnedQueryMeta` only on a miss.
 #[derive(Debug)]
 pub struct QueryMeta {
-    bytes: [u8; 255 + 4 + 1],
+    bytes: KeyBytes,
     name_len: u8,
     pub udp_size: usize,
 }
@@ -53,19 +133,25 @@ impl QueryMeta {
         }
     }
 
+    #[inline]
     pub fn key(&self) -> &[u8] {
-        &self.bytes[..self.name_len as usize + 5]
+        let slice = match &self.bytes {
+            KeyBytes::Small(buf) => &buf[..],
+            KeyBytes::Large(buf) => &buf[..],
+        };
+        &slice[..self.name_len as usize + 5]
     }
 
-    #[cfg(test)]
+    #[inline]
     pub fn qname(&self) -> &[u8] {
-        &self.bytes[..self.name_len as usize]
+        &self.key()[..self.name_len as usize]
     }
 
     #[cfg(test)]
     pub fn qtype(&self) -> u16 {
+        let key = self.key();
         let n = self.name_len as usize;
-        u16::from_be_bytes([self.bytes[n], self.bytes[n + 1]])
+        u16::from_be_bytes([key[n], key[n + 1]])
     }
 }
 
@@ -135,6 +221,7 @@ fn plain_name(message: &[u8]) -> Option<&[u8]> {
 
 /// Only conventional recursive queries can share replies. Never follow
 /// compression pointers here, since the question is echoed in place on hits.
+#[inline]
 pub fn parse_query_meta(message: &[u8]) -> Option<QueryMeta> {
     if message.get(4..10)? != [0, 1, 0, 0, 0, 0] || message[2] & 0xf9 != 1 {
         return None;
@@ -147,7 +234,15 @@ pub fn parse_query_meta(message: &[u8]) -> Option<QueryMeta> {
     if !edns.cacheable {
         return None;
     }
-    let mut bytes = [0; 260];
+    let mut storage = if n + 5 <= 64 {
+        KeyBytes::Small([0; 64])
+    } else {
+        KeyBytes::Large([0; 255 + 4 + 1])
+    };
+    let bytes = match &mut storage {
+        KeyBytes::Small(buf) => &mut buf[..],
+        KeyBytes::Large(buf) => &mut buf[..],
+    };
     bytes[..n + 4].copy_from_slice(question);
     bytes[..n].make_ascii_lowercase();
     // Only ASCII letters fold. Label lengths are <= 63. QTYPE/QCLASS must
@@ -155,7 +250,7 @@ pub fn parse_query_meta(message: &[u8]) -> Option<QueryMeta> {
     bytes[n + 4] =
         (message[3] & 0x30) | (u8::from(edns.present) << 6) | ((edns.control >> 8) as u8 & 0x80);
     Some(QueryMeta {
-        bytes,
+        bytes: storage,
         name_len: n as u8,
         udp_size: edns.udp_size,
     })
@@ -264,6 +359,59 @@ pub fn adjust_ttls(message: &mut [u8], elapsed_secs: u64) -> bool {
     offset == message.len()
 }
 
+/// Age prevalidated non-OPT RR TTL fields stored as native-endian `u16`
+/// offsets immediately after `slab[..resp_len]` without re-parsing the wire.
+#[inline]
+pub fn age_ttl_offsets(slab: &mut [u8], resp_len: usize, elapsed_secs: u64) {
+    let elapsed = elapsed_secs.min(u64::from(u32::MAX)) as u32;
+    let (wire, offsets) = slab.split_at_mut(resp_len);
+    for &pair in offsets.as_chunks::<2>().0 {
+        let off = usize::from(u16::from_ne_bytes(pair));
+        let ttl = u32::from_be_bytes([wire[off], wire[off + 1], wire[off + 2], wire[off + 3]]);
+        wire[off..off + 4].copy_from_slice(&ttl.saturating_sub(elapsed).to_be_bytes());
+    }
+}
+
+/// Inline storage for up to 8 RR TTL offsets so normal positive answers need
+/// no temporary heap allocation during `cache_policy`.
+pub struct TtlOffsets {
+    inline: [u16; 8],
+    len: usize,
+    overflow: Vec<u16>,
+}
+
+impl TtlOffsets {
+    fn new() -> Self {
+        Self {
+            inline: [0; 8],
+            len: 0,
+            overflow: Vec::new(),
+        }
+    }
+
+    fn push(&mut self, offset: u16) {
+        if self.overflow.is_empty() && self.len < self.inline.len() {
+            self.inline[self.len] = offset;
+            self.len += 1;
+        } else {
+            if self.overflow.is_empty() {
+                self.overflow.reserve(self.len + 8);
+                self.overflow.extend_from_slice(&self.inline[..self.len]);
+            }
+            self.overflow.push(offset);
+            self.len += 1;
+        }
+    }
+
+    pub fn as_slice(&self) -> &[u16] {
+        if self.overflow.is_empty() {
+            &self.inline[..self.len]
+        } else {
+            &self.overflow
+        }
+    }
+}
+
 pub struct CachePolicy {
     pub ttl: u32,
     // Keep offsets for cache normalization and the optional split TTL cap.
@@ -271,6 +419,8 @@ pub struct CachePolicy {
     pub negative_soa_ttls: Vec<usize>,
     /// Only a single empty, root-owned EDNS(0) OPT can be rebuilt in place.
     pub opt_offset: Option<usize>,
+    /// Prevalidated non-OPT RR TTL offsets within `message` (for O(R) aging).
+    pub ttl_offsets: TtlOffsets,
 }
 
 #[cfg(test)]
@@ -294,6 +444,7 @@ pub fn servfail_policy(message: &[u8]) -> Option<CachePolicy> {
         ttl: 1, // RFC 9520 §3.2 minimum, independent of negative SOA TTLs.
         negative_soa_ttls: Vec::new(),
         opt_offset: edns.present.then_some(offset),
+        ttl_offsets: TtlOffsets::new(),
     })
 }
 
@@ -305,7 +456,7 @@ pub fn cache_policy(message: &[u8], query_type: u16) -> Option<CachePolicy> {
     if message.get(3)? & 0x0f == 2 {
         return servfail_policy(message);
     }
-    let records = response_ttls(message, query_type)?;
+    let records = response_ttls(message, query_type, message.len() <= 4096)?;
     let limit = records
         .negative
         .map_or(86_400, |soa| soa.min(MAX_NEGATIVE_TTL));
@@ -314,6 +465,7 @@ pub fn cache_policy(message: &[u8], query_type: u16) -> Option<CachePolicy> {
         ttl,
         negative_soa_ttls: records.soa_offsets,
         opt_offset: records.opt_offset,
+        ttl_offsets: records.ttl_offsets,
     })
 }
 
@@ -323,10 +475,15 @@ struct ResponseTtls {
     negative: Option<u32>,
     soa_offsets: Vec<usize>,
     opt_offset: Option<usize>,
+    ttl_offsets: TtlOffsets,
 }
 
 /// Validate the complete message before exposing offsets for in-place edits.
-fn response_ttls(message: &[u8], query_type: u16) -> Option<ResponseTtls> {
+fn response_ttls(
+    message: &[u8],
+    query_type: u16,
+    collect_ttls: bool,
+) -> Option<ResponseTtls> {
     if message.len() < HEADER_LEN || message[2] & 0x80 == 0 || message[2] & 0x02 != 0 {
         return None;
     }
@@ -343,6 +500,7 @@ fn response_ttls(message: &[u8], query_type: u16) -> Option<ResponseTtls> {
     let mut opt_offset = None;
     let mut soa_min: Option<u32> = None;
     let mut soa_offsets = Vec::new();
+    let mut ttl_offsets = TtlOffsets::new();
     let mut has_requested_answer = false;
 
     for index in 0..answers + authorities + additionals {
@@ -363,6 +521,9 @@ fn response_ttls(message: &[u8], query_type: u16) -> Option<ResponseTtls> {
             }
         } else {
             packet_ttl = packet_ttl.min(rr.ttl);
+            if collect_ttls && let Ok(off) = u16::try_from(rr.ttl_offset) {
+                ttl_offsets.push(off);
+            }
         }
         // Additional SIG(0) or TSIG authenticates the message, including TTLs.
         if index >= answers + authorities && matches!(rr.kind, 24 | 250) {
@@ -400,6 +561,7 @@ fn response_ttls(message: &[u8], query_type: u16) -> Option<ResponseTtls> {
         negative,
         soa_offsets,
         opt_offset,
+        ttl_offsets,
     })
 }
 
@@ -411,7 +573,7 @@ pub fn cap_negative_ttl(message: &mut [u8], cap: u32) {
     let Some(qtype) = skip_name(message, HEADER_LEN).and_then(|end| read_u16(message, end)) else {
         return;
     };
-    if let Some(records) = response_ttls(message, qtype)
+    if let Some(records) = response_ttls(message, qtype, false)
         && let Some(soa) = records.negative
     {
         let ttl = soa.min(cap).to_be_bytes();
@@ -783,6 +945,75 @@ pub fn suffix_order(a: &[u8], b: &[u8]) -> std::cmp::Ordering {
     b.len().cmp(&a.len()).then_with(|| a.cmp(b))
 }
 
+/// Match a single wire label-sequence suffix against a dotted lowercase rule
+/// without copying or allocating. Label length octets prevent literal dots
+/// inside a wire label from ever matching a dot separator in `rule`.
+#[inline]
+fn wire_matches_dotted(mut wire: &[u8], rule: &[u8]) -> bool {
+    if wire.len() != rule.len() + 1 {
+        return false;
+    }
+    for rlabel in rule.split(|&b| b == b'.') {
+        let Some((&llen, rest)) = wire.split_first() else {
+            return false;
+        };
+        if usize::from(llen) != rlabel.len() {
+            return false;
+        }
+        let (label, tail) = rest.split_at(rlabel.len());
+        if !label.eq_ignore_ascii_case(rlabel) {
+            return false;
+        }
+        wire = tail;
+    }
+    wire.is_empty()
+}
+
+/// Match uncompressed wire labels (without trailing root 0) against a small
+/// sorted slice of dotted rules without copying or zeroing a stack buffer.
+#[inline]
+fn match_wire_small(mut wire: &[u8], suffixes: &[impl AsRef<str>]) -> Option<usize> {
+    let longest = suffixes.first()?.as_ref().len() + 1;
+    let shortest = suffixes.last()?.as_ref().len() + 1;
+    while wire.len() >= shortest {
+        if wire.len() <= longest {
+            for (index, rule) in suffixes.iter().enumerate() {
+                if wire_matches_dotted(wire, rule.as_ref().as_bytes()) {
+                    // `suffixes` is ordered longest-first; walking from the
+                    // longest wire suffix ensures the first hit is the longest.
+                    return Some(index);
+                }
+            }
+        }
+        let llen = usize::from(*wire.first()?);
+        wire = wire.get(1 + llen..)?;
+    }
+    None
+}
+
+/// Match an already-parsed lowercase wire QNAME (with trailing root 0) against
+/// a sorted slice of dotted rules without re-parsing the packet.
+pub fn match_qname_suffix(qname: &[u8], suffixes: &[impl AsRef<str>]) -> Option<usize> {
+    if suffixes.is_empty() {
+        return None;
+    }
+    let labels = qname.strip_suffix(&[0])?;
+    if suffixes.len() <= 8 {
+        return match_wire_small(labels, suffixes);
+    }
+    if labels.len() <= 64 {
+        let mut buf = [0u8; 64];
+        let slice = &mut buf[..labels.len()];
+        slice.copy_from_slice(labels);
+        match_suffix(dotted(slice)?, suffixes)
+    } else {
+        let mut buf = [0u8; 255];
+        let slice = buf.get_mut(..labels.len())?;
+        slice.copy_from_slice(labels);
+        match_suffix(dotted(slice)?, suffixes)
+    }
+}
+
 /// Find the longest match in a table sorted by `suffix_order`. Probe only
 /// whole-label suffixes of this query instead of visiting every rule.
 pub fn match_domain_suffix(query: &[u8], suffixes: &[impl AsRef<str>]) -> Option<usize> {
@@ -793,19 +1024,34 @@ pub fn match_domain_suffix(query: &[u8], suffixes: &[impl AsRef<str>]) -> Option
     {
         return None;
     }
+    if let Some(plain) = plain_name(query) {
+        let labels = &plain[..plain.len() - 1];
+        if suffixes.len() <= 8 {
+            return match_wire_small(labels, suffixes);
+        }
+        if labels.len() <= 64 {
+            let mut buf = [0u8; 64];
+            let slice = &mut buf[..labels.len()];
+            slice.copy_from_slice(labels);
+            slice.make_ascii_lowercase();
+            return match_suffix(dotted(slice)?, suffixes);
+        }
+        let mut buf = [0u8; 255];
+        let slice = &mut buf[..labels.len()];
+        slice.copy_from_slice(labels);
+        slice.make_ascii_lowercase();
+        return match_suffix(dotted(slice)?, suffixes);
+    }
     let mut name = [0u8; 255];
-    let len = if let Some(plain) = plain_name(query) {
-        name[..plain.len()].copy_from_slice(plain);
-        plain.len()
-    } else {
-        let mut len = 0;
-        walk_name(query, HEADER_LEN, |label| {
-            name[len..len + label.len()].copy_from_slice(label);
-            len += label.len();
-        })?;
-        len
-    };
+    let mut len = 0;
+    walk_name(query, HEADER_LEN, |label| {
+        name[len..len + label.len()].copy_from_slice(label);
+        len += label.len();
+    })?;
     let labels = &mut name[..len - 1];
+    if suffixes.len() <= 8 {
+        return match_wire_small(labels, suffixes);
+    }
     labels.make_ascii_lowercase();
     match_suffix(dotted(labels)?, suffixes)
 }
@@ -829,12 +1075,273 @@ fn dotted(labels: &mut [u8]) -> Option<&[u8]> {
 
 /// QueryMeta keys are lowercase and uncompressed. Strip the root and the
 /// five trailing question/flag bytes without parsing the stored reply.
+#[cfg(test)]
 pub fn match_key_suffix(key: &[u8], rules: &[impl AsRef<str>]) -> Option<usize> {
+    if rules.is_empty() {
+        return None;
+    }
     let len = key.len().checked_sub(6)?;
-    let mut buf = [0; 255];
-    let labels = buf.get_mut(..len)?;
-    labels.copy_from_slice(&key[..len]);
-    match_suffix(dotted(labels)?, rules)
+    let labels = &key[..len];
+    if rules.len() <= 8 {
+        return match_wire_small(labels, rules);
+    }
+    if len <= 64 {
+        let mut buf = [0u8; 64];
+        let slice = &mut buf[..len];
+        slice.copy_from_slice(labels);
+        match_suffix(dotted(slice)?, rules)
+    } else {
+        let mut buf = [0; 255];
+        let slice = buf.get_mut(..len)?;
+        slice.copy_from_slice(labels);
+        match_suffix(dotted(slice)?, rules)
+    }
+}
+
+#[derive(Clone, Copy)]
+struct SuffixEntry {
+    offset: u32,
+    len: u8,
+    rule_index: u32,
+}
+
+#[derive(Clone, Copy)]
+struct SuffixBucket {
+    tag: u32,
+    entry_index: u32,
+}
+
+impl SuffixBucket {
+    const EMPTY: Self = Self {
+        tag: 0,
+        entry_index: u32::MAX,
+    };
+}
+
+/// Pre-encoded wire-format domain suffix index for O(1) longest-match routing
+/// and cache eviction. Explicit wire length octets enforce label boundaries by
+/// construction so literal dots inside labels can never spoof a rule.
+pub struct SuffixTable {
+    arena: Vec<u8>,
+    entries: Vec<SuffixEntry>,
+    buckets: Vec<SuffixBucket>,
+    len_mask: [u64; 4],
+    min_len: usize,
+    max_len: usize,
+    k0: u64,
+    k1: u64,
+}
+
+impl SuffixTable {
+    pub fn new(rules: &[impl AsRef<str>]) -> Self {
+        if rules.is_empty() {
+            return Self {
+                arena: Vec::new(),
+                entries: Vec::new(),
+                buckets: Vec::new(),
+                len_mask: [0; 4],
+                min_len: usize::MAX,
+                max_len: 0,
+                k0: 0,
+                k1: 0,
+            };
+        }
+        let approx_bytes: usize = rules.iter().map(|r| r.as_ref().len() + 1).sum();
+        let mut arena = Vec::with_capacity(approx_bytes);
+        let mut entries = Vec::with_capacity(rules.len());
+        let mut len_mask = [0u64; 4];
+        let mut min_len = usize::MAX;
+        let mut max_len = 0usize;
+
+        for (rule_index, rule) in rules.iter().enumerate() {
+            let text = rule.as_ref();
+            let start = arena.len();
+            let mut valid = !text.is_empty();
+            for label in text.split('.') {
+                if label.is_empty() || label.len() > 63 {
+                    valid = false;
+                    break;
+                }
+                arena.push(label.len() as u8);
+                arena.extend(label.bytes().map(|b| b.to_ascii_lowercase()));
+            }
+            let wire_len = arena.len() - start;
+            if !valid || wire_len == 0 || wire_len > 254 {
+                arena.truncate(start);
+                continue;
+            }
+            len_mask[wire_len >> 6] |= 1u64 << (wire_len & 63);
+            min_len = min_len.min(wire_len);
+            max_len = max_len.max(wire_len);
+            entries.push(SuffixEntry {
+                offset: start as u32,
+                len: wire_len as u8,
+                rule_index: rule_index as u32,
+            });
+        }
+
+        let (k0, k1, buckets) = if entries.len() > 8 {
+            let (k0, k1) = hash_keys();
+            let size = (entries.len() * 2).next_power_of_two().max(32);
+            let mask = size - 1;
+            let mut buckets = vec![SuffixBucket::EMPTY; size];
+            for (ei, entry) in entries.iter().enumerate() {
+                let start = entry.offset as usize;
+                let wire = &arena[start..start + usize::from(entry.len)];
+                let hash = keyed_hash(wire, k0, k1);
+                let tag = (hash >> 32) as u32;
+                let mut pos = (hash as usize) & mask;
+                loop {
+                    let b = buckets[pos];
+                    if b.entry_index == u32::MAX {
+                        buckets[pos] = SuffixBucket {
+                            tag,
+                            entry_index: ei as u32,
+                        };
+                        break;
+                    }
+                    if b.tag == tag {
+                        let existing = entries[b.entry_index as usize];
+                        let es = existing.offset as usize;
+                        if &arena[es..es + usize::from(existing.len)] == wire {
+                            // Keep the first (lowest rule_index) duplicate.
+                            break;
+                        }
+                    }
+                    pos = (pos + 1) & mask;
+                }
+            }
+            (k0, k1, buckets)
+        } else {
+            (0, 0, Vec::new())
+        };
+
+        Self {
+            arena,
+            entries,
+            buckets,
+            len_mask,
+            min_len,
+            max_len,
+            k0,
+            k1,
+        }
+    }
+
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
+    #[inline]
+    fn has_len(&self, len: usize) -> bool {
+        len < 256 && (self.len_mask[len >> 6] & (1u64 << (len & 63))) != 0
+    }
+
+    /// Match canonical lowercase uncompressed wire labels (without trailing
+    /// root `0`), walking from longest whole-label suffix to shortest.
+    #[inline]
+    pub fn match_wire_labels(&self, mut wire: &[u8]) -> Option<usize> {
+        if wire.len() < self.min_len {
+            return None;
+        }
+        if self.buckets.is_empty() {
+            while wire.len() >= self.min_len {
+                if wire.len() <= self.max_len && self.has_len(wire.len()) {
+                    for entry in &self.entries {
+                        if usize::from(entry.len) == wire.len() {
+                            let start = entry.offset as usize;
+                            if &self.arena[start..start + wire.len()] == wire {
+                                return Some(entry.rule_index as usize);
+                            }
+                        }
+                    }
+                }
+                let llen = usize::from(*wire.first()?);
+                wire = wire.get(1 + llen..)?;
+            }
+            return None;
+        }
+        let mask = self.buckets.len() - 1;
+        while wire.len() >= self.min_len {
+            if wire.len() <= self.max_len && self.has_len(wire.len()) {
+                let hash = keyed_hash(wire, self.k0, self.k1);
+                let tag = (hash >> 32) as u32;
+                let mut pos = (hash as usize) & mask;
+                loop {
+                    let b = self.buckets[pos];
+                    if b.entry_index == u32::MAX {
+                        break;
+                    }
+                    if b.tag == tag {
+                        let entry = self.entries[b.entry_index as usize];
+                        if usize::from(entry.len) == wire.len() {
+                            let start = entry.offset as usize;
+                            if &self.arena[start..start + wire.len()] == wire {
+                                return Some(entry.rule_index as usize);
+                            }
+                        }
+                    }
+                    pos = (pos + 1) & mask;
+                }
+            }
+            let llen = usize::from(*wire.first()?);
+            wire = wire.get(1 + llen..)?;
+        }
+        None
+    }
+
+    /// Match a canonical lowercase wire QNAME (with trailing root `0`).
+    #[inline]
+    pub fn match_qname(&self, qname: &[u8]) -> Option<usize> {
+        let len = qname.len().checked_sub(1)?;
+        self.match_wire_labels(&qname[..len])
+    }
+
+    /// Match a canonical `QueryMeta` cache key directly without copying.
+    #[inline]
+    pub fn match_key(&self, key: &[u8]) -> Option<usize> {
+        let len = key.len().checked_sub(6)?;
+        self.match_wire_labels(&key[..len])
+    }
+
+    /// Match any DNS query packet (including compressed or non-RD queries).
+    pub fn match_query(&self, query: &[u8]) -> Option<usize> {
+        if self.is_empty()
+            || query.len() < HEADER_LEN
+            || query[2] & 0x78 != 0
+            || read_u16(query, 4)? == 0
+        {
+            return None;
+        }
+        if let Some(plain) = plain_name(query) {
+            let labels = &plain[..plain.len() - 1];
+            if labels.len() < self.min_len {
+                return None;
+            }
+            if labels.len() <= 64 {
+                let mut buf = [0u8; 64];
+                let slice = &mut buf[..labels.len()];
+                slice.copy_from_slice(labels);
+                slice.make_ascii_lowercase();
+                return self.match_wire_labels(slice);
+            }
+            let mut buf = [0u8; 255];
+            let slice = &mut buf[..labels.len()];
+            slice.copy_from_slice(labels);
+            slice.make_ascii_lowercase();
+            return self.match_wire_labels(slice);
+        }
+        let mut name = [0u8; 255];
+        let mut len = 0;
+        walk_name(query, HEADER_LEN, |label| {
+            name[len..len + label.len()].copy_from_slice(label);
+            len += label.len();
+        })?;
+        let labels = &mut name[..len - 1];
+        labels.make_ascii_lowercase();
+        self.match_wire_labels(labels)
+    }
 }
 
 /// Match a normalized lower-case name using the same ordering as wire lookups.
@@ -1850,6 +2357,22 @@ mod tests {
                     let meta = parse_query_meta(&query).unwrap();
                     assert_eq!(match_key_suffix(meta.key(), &rules), expected, "{labels:?}");
                     assert_eq!(match_domain_suffix(&query, &rules), expected);
+                    if labels
+                        .iter()
+                        .all(|l| !l.contains(&b'.') && l.is_ascii())
+                    {
+                        let dotted_name: Vec<u8> = labels
+                            .iter()
+                            .enumerate()
+                            .flat_map(|(i, l)| {
+                                (i > 0)
+                                    .then_some(b'.')
+                                    .into_iter()
+                                    .chain(l.iter().map(u8::to_ascii_lowercase))
+                            })
+                            .collect();
+                        assert_eq!(match_suffix(&dotted_name, &rules), expected);
+                    }
                     let mut offset = 0;
                     for label in labels {
                         let compressed = compressed_question(&name, offset);
@@ -1861,6 +2384,208 @@ mod tests {
             }
         }
         assert_eq!(cases, 4665);
+    }
+
+    #[test]
+    fn verify_suffix_table() {
+        // Exhaustively verify SuffixTable against the independent label-by-label
+        // oracle across empty, small linear (<=8), hashed (>8), duplicate rules,
+        // literal dots inside labels, non-UTF-8 octets, and compressed QNAMEs.
+        let alphabet: [&[u8]; 6] = [b"a", b"A", b"b", b"a.b", b".", b"\xff"];
+        let mut cases = 0usize;
+        for size in [0, 1, 8, 9] {
+            let mut rules = [
+                "b", "a", "a.b", "a.a", "b.b", "b.a", "b.a.b", "a.b.a", "a.b.a.b",
+            ][..size]
+                .to_vec();
+            rules.sort_by(|a, b| suffix_order(a.as_bytes(), b.as_bytes()));
+            let table = SuffixTable::new(&rules);
+            assert_eq!(table.is_empty(), size == 0);
+            for depth in 0..=4 {
+                for mut index in 0..alphabet.len().pow(depth) {
+                    let mut labels = Vec::new();
+                    let mut name = Vec::new();
+                    for _ in 0..depth {
+                        let label = alphabet[index % alphabet.len()];
+                        index /= alphabet.len();
+                        labels.push(label);
+                        name.push(label.len() as u8);
+                        name.extend_from_slice(label);
+                    }
+                    name.push(0);
+                    let expected = rules.iter().position(|rule| {
+                        let mut actual = labels.iter().rev();
+                        rule.rsplit('.').all(|part| {
+                            actual
+                                .next()
+                                .is_some_and(|a| a.eq_ignore_ascii_case(part.as_bytes()))
+                        })
+                    });
+                    let query = named_question(&name);
+                    let meta = parse_query_meta(&query).unwrap();
+                    assert_eq!(table.match_key(meta.key()), expected, "{labels:?}");
+                    assert_eq!(table.match_qname(meta.qname()), expected, "{labels:?}");
+                    assert_eq!(table.match_query(&query), expected, "{labels:?}");
+                    let mut offset = 0;
+                    for label in labels {
+                        let compressed = compressed_question(&name, offset);
+                        assert_eq!(table.match_query(&compressed), expected);
+                        offset += 1 + label.len();
+                    }
+                    cases += 1;
+                }
+            }
+        }
+        // Duplicate rules must keep the first (lowest) index in both small and hashed modes.
+        let mut dup_rules: Vec<String> = (0..16).map(|i| format!("r{i:02}.test")).collect();
+        dup_rules.insert(1, "r00.test".into());
+        let dup_table = SuffixTable::new(&dup_rules);
+        assert_eq!(
+            dup_table.match_query(&named_question(b"\x03www\x03r00\x04test\0")),
+            Some(0)
+        );
+        assert_eq!(cases, 4 * (1 + 6 + 36 + 216 + 1296));
+    }
+
+    #[test]
+    fn verify_ttl_offset_aging() {
+        // Precomputed TTL offsets must age every cacheable response byte-for-byte
+        // identically to full wire re-parsing (`adjust_ttls`), covering inline
+        // (<=8 RRs) and overflow (>8 RRs), OPT preservation, negative SOA, and SERVFAIL.
+        let mut cases = 0usize;
+        let elapsed_values = [0u64, 1, 17, 59, 60, 300, u64::from(u32::MAX)];
+        for rr_count in [1u16, 2, 8, 9, 20] {
+            for with_opt in [false, true] {
+                let mut msg = question(1, false);
+                msg[2] = 0x81;
+                msg[3] = 0x80;
+                msg[6..8].copy_from_slice(&rr_count.to_be_bytes());
+                for i in 0..rr_count {
+                    let ttl = 60u32 + u32::from(i) * 10;
+                    msg.extend_from_slice(&[0xc0, 0x0c, 0, 1, 0, 1]);
+                    msg.extend_from_slice(&ttl.to_be_bytes());
+                    msg.extend_from_slice(&[0, 4, 192, 0, 2, (i as u8) + 1]);
+                }
+                if with_opt {
+                    msg[11] = 1;
+                    msg.extend_from_slice(&minimal_opt(0x8000));
+                }
+                let policy = cache_policy(&msg, 1).expect("cacheable positive reply");
+                assert_eq!(policy.ttl_offsets.as_slice().len(), usize::from(rr_count));
+                for elapsed in elapsed_values {
+                    let mut expected = msg.clone();
+                    assert!(adjust_ttls(&mut expected, elapsed));
+                    let mut slab = Vec::with_capacity(msg.len() + policy.ttl_offsets.as_slice().len() * 2);
+                    slab.extend_from_slice(&msg);
+                    for &off in policy.ttl_offsets.as_slice() {
+                        slab.extend_from_slice(&off.to_ne_bytes());
+                    }
+                    age_ttl_offsets(&mut slab, msg.len(), elapsed);
+                    assert_eq!(&slab[..msg.len()], &expected[..]);
+                    cases += 1;
+                }
+            }
+        }
+        // Negative SOA + OPT and SERVFAIL + OPT.
+        let mut neg = negative_response(120, 60);
+        neg[11] = 1;
+        neg.extend_from_slice(&minimal_opt(0x8000));
+        let mut sf = servfail_response(&question(1, false));
+        sf[11] = 1;
+        sf.extend_from_slice(&minimal_opt(0));
+        for msg in [neg, sf] {
+            let policy = cache_policy(&msg, 1).expect("cacheable reply");
+            for elapsed in elapsed_values {
+                let mut expected = msg.clone();
+                assert!(adjust_ttls(&mut expected, elapsed));
+                let mut slab = Vec::with_capacity(msg.len() + policy.ttl_offsets.as_slice().len() * 2);
+                slab.extend_from_slice(&msg);
+                for &off in policy.ttl_offsets.as_slice() {
+                    slab.extend_from_slice(&off.to_ne_bytes());
+                }
+                age_ttl_offsets(&mut slab, msg.len(), elapsed);
+                assert_eq!(&slab[..msg.len()], &expected[..]);
+                cases += 1;
+            }
+        }
+        assert_eq!(cases, (5 * 2 + 2) * elapsed_values.len());
+    }
+
+    #[test]
+    #[ignore = "manual TTL aging benchmark: precomputed offsets vs wire re-parse"]
+    fn benchmark_ttl_aging() {
+        use std::hint::black_box;
+        for rr_count in [1u16, 32, 250] {
+            let mut msg = question(1, false);
+            msg[2] = 0x81;
+            msg[3] = 0x80;
+            msg[6..8].copy_from_slice(&rr_count.to_be_bytes());
+            for _ in 0..rr_count {
+                msg.extend_from_slice(&[0xc0, 0x0c, 0, 1, 0, 1]);
+                msg.extend_from_slice(&3600u32.to_be_bytes());
+                msg.extend_from_slice(&[0, 4, 192, 0, 2, 1]);
+            }
+            let policy = cache_policy(&msg, 1).unwrap();
+            let mut slab = Vec::with_capacity(msg.len() + policy.ttl_offsets.as_slice().len() * 2);
+            slab.extend_from_slice(&msg);
+            for &off in policy.ttl_offsets.as_slice() {
+                slab.extend_from_slice(&off.to_ne_bytes());
+            }
+            let mut reparse = msg.clone();
+            let mut s_reparse = [0.0; 7];
+            let mut s_offsets = [0.0; 7];
+            for sample in 0..7 {
+                let start = std::time::Instant::now();
+                for _ in 0..50_000 {
+                    assert!(adjust_ttls(black_box(&mut reparse), black_box(1)));
+                }
+                s_reparse[sample] = start.elapsed().as_nanos() as f64 / 50_000.;
+                let start = std::time::Instant::now();
+                for _ in 0..50_000 {
+                    age_ttl_offsets(black_box(&mut slab), msg.len(), black_box(1));
+                }
+                s_offsets[sample] = start.elapsed().as_nanos() as f64 / 50_000.;
+            }
+            s_reparse.sort_by(f64::total_cmp);
+            s_offsets.sort_by(f64::total_cmp);
+            println!(
+                "RRs={rr_count} adjust_ttls={:.1} ns age_ttl_offsets={:.1} ns speedup={:.2}x",
+                s_reparse[3],
+                s_offsets[3],
+                s_reparse[3] / s_offsets[3]
+            );
+        }
+    }
+
+    #[test]
+    #[ignore = "manual suffix table benchmark"]
+    fn benchmark_suffix_table() {
+        use std::hint::black_box;
+        let rules = (0..512)
+            .map(|i| format!("r{i:03}.test"))
+            .collect::<Vec<_>>();
+        for size in [1, 512] {
+            let table = SuffixTable::new(&rules[..size]);
+            let name = b"\x04host\x04r000\x04test\0";
+            let q = named_question(b"\x04HOST\x04R000\x04TeSt\0");
+            for (kind, mode) in [("qname", 0), ("query", 1)] {
+                let mut samples = [0.0; 9];
+                for sample in &mut samples {
+                    let start = std::time::Instant::now();
+                    for _ in 0..200_000 {
+                        let got = if mode == 0 {
+                            table.match_qname(black_box(name))
+                        } else {
+                            table.match_query(black_box(&q))
+                        };
+                        assert_eq!(got, Some(0));
+                    }
+                    *sample = start.elapsed().as_nanos() as f64 / 200_000.;
+                }
+                samples.sort_by(f64::total_cmp);
+                println!("table rules={size} {kind} median={:.1} ns", samples[4]);
+            }
+        }
     }
 
     #[test]

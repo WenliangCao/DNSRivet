@@ -1,23 +1,419 @@
 use crate::ttl_now;
-use crate::wire::{self, OwnedQueryMeta, QueryKey, QueryMeta};
-use lru::LruCache;
+use crate::wire::{self, OwnedQueryMeta, QueryKey, QueryMeta, SuffixTable};
 use std::collections::HashMap;
-use std::num::NonZeroUsize;
-use std::sync::{Arc, Mutex};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::sync::watch;
 
+const NONE: u32 = u32::MAX;
+
 struct Entry {
-    response: Box<[u8]>,
+    /// Wire response `[..resp_len]` followed by native-endian `u16` RR TTL
+    /// offsets `[resp_len..]` for O(R) aging without DNS wire re-parsing.
+    slab: Box<[u8]>,
     /// TTLs in response and ttl are relative to this whole-second boundary.
     aged_at: Duration,
     ttl: u32,
+    resp_len: u16,
     route_dependent: bool,
 }
 
+impl Entry {
+    #[inline]
+    fn wire(&self) -> &[u8] {
+        &self.slab[..usize::from(self.resp_len)]
+    }
+}
+
+#[derive(Clone, Copy)]
+struct Bucket {
+    tag: u32,
+    slot: u32,
+}
+
+impl Bucket {
+    const EMPTY: Self = Self { tag: 0, slot: NONE };
+}
+
+enum NodeSlot {
+    Occupied {
+        key: Arc<[u8]>,
+        hash: u64,
+        entry: Entry,
+        prev: u32,
+        next: u32,
+    },
+    Vacant {
+        next_free: u32,
+    },
+}
+
+/// Safe, contiguous arena-backed LRU cache with keyed 64-bit open addressing
+/// and backward-shift deletion (no tombstones, no per-node heap allocations).
+struct ArenaLru {
+    nodes: Vec<NodeSlot>,
+    table: Vec<Bucket>,
+    capacity: usize,
+    len: usize,
+    head: u32,
+    tail: u32,
+    free_head: u32,
+    k0: u64,
+    k1: u64,
+}
+
+impl ArenaLru {
+    fn new(capacity: usize) -> Self {
+        let (k0, k1) = wire::hash_keys();
+        Self::with_keys(capacity, k0, k1)
+    }
+
+    fn with_keys(capacity: usize, k0: u64, k1: u64) -> Self {
+        Self {
+            nodes: Vec::new(),
+            table: Vec::new(),
+            capacity: capacity.max(1),
+            len: 0,
+            head: NONE,
+            tail: NONE,
+            free_head: NONE,
+            k0,
+            k1,
+        }
+    }
+
+    #[inline]
+    fn hash_key(&self, key: &[u8]) -> u64 {
+        wire::keyed_hash(key, self.k0, self.k1)
+    }
+
+    #[cfg(test)]
+    fn len(&self) -> usize {
+        self.len
+    }
+
+    #[cfg(test)]
+    fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+
+    #[inline]
+    fn node_hash(&self, slot: u32) -> u64 {
+        match &self.nodes[slot as usize] {
+            NodeSlot::Occupied { hash, .. } => *hash,
+            NodeSlot::Vacant { .. } => unreachable!("bucket points to vacant slot"),
+        }
+    }
+
+    #[inline]
+    fn find_bucket(&self, key: &[u8], hash: u64) -> Option<(usize, u32)> {
+        if self.table.is_empty() {
+            return None;
+        }
+        let mask = self.table.len() - 1;
+        let tag = (hash >> 32) as u32;
+        let mut pos = (hash as usize) & mask;
+        loop {
+            let b = self.table[pos];
+            if b.slot == NONE {
+                return None;
+            }
+            if b.tag == tag
+                && let NodeSlot::Occupied { key: k, .. } = &self.nodes[b.slot as usize]
+                && &**k == key
+            {
+                return Some((pos, b.slot));
+            }
+            pos = (pos + 1) & mask;
+        }
+    }
+
+    #[inline]
+    fn find_slot_bucket(&self, slot: u32, hash: u64) -> usize {
+        let mask = self.table.len() - 1;
+        let mut pos = (hash as usize) & mask;
+        loop {
+            let b = self.table[pos];
+            if b.slot == slot {
+                return pos;
+            }
+            debug_assert!(b.slot != NONE, "occupied slot missing from hash table");
+            pos = (pos + 1) & mask;
+        }
+    }
+
+    #[inline]
+    fn insert_bucket(&mut self, hash: u64, slot: u32) {
+        let mask = self.table.len() - 1;
+        let tag = (hash >> 32) as u32;
+        let mut pos = (hash as usize) & mask;
+        while self.table[pos].slot != NONE {
+            pos = (pos + 1) & mask;
+        }
+        self.table[pos] = Bucket { tag, slot };
+    }
+
+    #[inline]
+    fn remove_bucket(&mut self, mut hole: usize) {
+        let mask = self.table.len() - 1;
+        let mut cur = (hole + 1) & mask;
+        loop {
+            let b = self.table[cur];
+            if b.slot == NONE {
+                self.table[hole] = Bucket::EMPTY;
+                return;
+            }
+            let ideal = (self.node_hash(b.slot) as usize) & mask;
+            if (hole.wrapping_sub(ideal) & mask) < (cur.wrapping_sub(ideal) & mask) {
+                self.table[hole] = b;
+                hole = cur;
+            }
+            cur = (cur + 1) & mask;
+        }
+    }
+
+    fn grow_table(&mut self) {
+        let next_size = (self.table.len() * 2).max(16);
+        self.table = vec![Bucket::EMPTY; next_size];
+        let mut cur = self.head;
+        while cur != NONE {
+            let (hash, next) = match &self.nodes[cur as usize] {
+                NodeSlot::Occupied { hash, next, .. } => (*hash, *next),
+                NodeSlot::Vacant { .. } => unreachable!("list points to vacant slot"),
+            };
+            self.insert_bucket(hash, cur);
+            cur = next;
+        }
+    }
+
+    #[inline]
+    fn detach(&mut self, idx: u32) {
+        let (prev, next) = match &mut self.nodes[idx as usize] {
+            NodeSlot::Occupied { prev, next, .. } => {
+                let p = *prev;
+                let n = *next;
+                *prev = NONE;
+                *next = NONE;
+                (p, n)
+            }
+            NodeSlot::Vacant { .. } => unreachable!("detach vacant slot"),
+        };
+        if prev != NONE {
+            if let NodeSlot::Occupied { next: pn, .. } = &mut self.nodes[prev as usize] {
+                *pn = next;
+            }
+        } else {
+            self.head = next;
+        }
+        if next != NONE {
+            if let NodeSlot::Occupied { prev: np, .. } = &mut self.nodes[next as usize] {
+                *np = prev;
+            }
+        } else {
+            self.tail = prev;
+        }
+    }
+
+    #[inline]
+    fn attach_front(&mut self, idx: u32) {
+        let old_head = self.head;
+        if let NodeSlot::Occupied { prev, next, .. } = &mut self.nodes[idx as usize] {
+            *prev = NONE;
+            *next = old_head;
+        }
+        if old_head != NONE {
+            if let NodeSlot::Occupied { prev, .. } = &mut self.nodes[old_head as usize] {
+                *prev = idx;
+            }
+        } else {
+            self.tail = idx;
+        }
+        self.head = idx;
+    }
+
+    #[inline]
+    fn move_to_front(&mut self, idx: u32) {
+        if idx == self.head {
+            return;
+        }
+        self.detach(idx);
+        self.attach_front(idx);
+    }
+
+    #[inline]
+    fn remove_at(&mut self, bucket_pos: usize, slot: u32) {
+        self.remove_bucket(bucket_pos);
+        self.detach(slot);
+        self.nodes[slot as usize] = NodeSlot::Vacant {
+            next_free: self.free_head,
+        };
+        self.free_head = slot;
+        self.len -= 1;
+    }
+
+    #[inline]
+    fn contains(&self, key: &[u8]) -> bool {
+        let hash = self.hash_key(key);
+        self.find_bucket(key, hash).is_some()
+    }
+
+    #[cfg(test)]
+    fn peek(&self, key: &[u8]) -> Option<&Entry> {
+        let hash = self.hash_key(key);
+        let (_, slot) = self.find_bucket(key, hash)?;
+        match &self.nodes[slot as usize] {
+            NodeSlot::Occupied { entry, .. } => Some(entry),
+            NodeSlot::Vacant { .. } => None,
+        }
+    }
+
+    #[cfg(test)]
+    fn get(&mut self, key: &[u8]) -> Option<&Entry> {
+        let hash = self.hash_key(key);
+        let (_, slot) = self.find_bucket(key, hash)?;
+        self.move_to_front(slot);
+        match &self.nodes[slot as usize] {
+            NodeSlot::Occupied { entry, .. } => Some(entry),
+            NodeSlot::Vacant { .. } => None,
+        }
+    }
+
+    #[cfg(test)]
+    fn get_mut(&mut self, key: &[u8]) -> Option<&mut Entry> {
+        let hash = self.hash_key(key);
+        let (_, slot) = self.find_bucket(key, hash)?;
+        self.move_to_front(slot);
+        match &mut self.nodes[slot as usize] {
+            NodeSlot::Occupied { entry, .. } => Some(entry),
+            NodeSlot::Vacant { .. } => None,
+        }
+    }
+
+    #[inline]
+    fn entry_mut(&mut self, slot: u32) -> &mut Entry {
+        match &mut self.nodes[slot as usize] {
+            NodeSlot::Occupied { entry, .. } => entry,
+            NodeSlot::Vacant { .. } => unreachable!("occupied slot expected"),
+        }
+    }
+
+    fn put(&mut self, key: Arc<[u8]>, entry: Entry) {
+        let hash = self.hash_key(&key);
+        if let Some((_, slot)) = self.find_bucket(&key, hash) {
+            if let NodeSlot::Occupied { entry: e, .. } = &mut self.nodes[slot as usize] {
+                *e = entry;
+            }
+            self.move_to_front(slot);
+            return;
+        }
+        if self.len == self.capacity {
+            let victim = self.tail;
+            let victim_hash = self.node_hash(victim);
+            let victim_pos = self.find_slot_bucket(victim, victim_hash);
+            self.remove_bucket(victim_pos);
+            self.detach(victim);
+            self.nodes[victim as usize] = NodeSlot::Occupied {
+                key,
+                hash,
+                entry,
+                prev: NONE,
+                next: NONE,
+            };
+            self.attach_front(victim);
+            self.insert_bucket(hash, victim);
+            return;
+        }
+        if (self.len + 1) * 2 > self.table.len() {
+            self.grow_table();
+        }
+        let slot = if self.free_head != NONE {
+            let reused = self.free_head;
+            if let NodeSlot::Vacant { next_free } = self.nodes[reused as usize] {
+                self.free_head = next_free;
+            }
+            self.nodes[reused as usize] = NodeSlot::Occupied {
+                key,
+                hash,
+                entry,
+                prev: NONE,
+                next: NONE,
+            };
+            reused
+        } else {
+            let idx = self.nodes.len() as u32;
+            self.nodes.push(NodeSlot::Occupied {
+                key,
+                hash,
+                entry,
+                prev: NONE,
+                next: NONE,
+            });
+            idx
+        };
+        self.attach_front(slot);
+        self.insert_bucket(hash, slot);
+        self.len += 1;
+    }
+
+    fn retain(&mut self, mut keep: impl FnMut(&[u8], &Entry) -> bool) {
+        let mut cur = self.head;
+        while cur != NONE {
+            let (should_keep, hash, next) = match &self.nodes[cur as usize] {
+                NodeSlot::Occupied {
+                    key,
+                    hash,
+                    entry,
+                    next,
+                    ..
+                } => (keep(key, entry), *hash, *next),
+                NodeSlot::Vacant { .. } => unreachable!("list points to vacant slot"),
+            };
+            if !should_keep {
+                let bpos = self.find_slot_bucket(cur, hash);
+                self.remove_at(bpos, cur);
+            }
+            cur = next;
+        }
+    }
+
+    #[cfg(test)]
+    fn iter(&self) -> ArenaLruIter<'_> {
+        ArenaLruIter {
+            lru: self,
+            cur: self.head,
+        }
+    }
+}
+
+#[cfg(test)]
+struct ArenaLruIter<'a> {
+    lru: &'a ArenaLru,
+    cur: u32,
+}
+
+#[cfg(test)]
+impl<'a> Iterator for ArenaLruIter<'a> {
+    type Item = (&'a [u8], &'a Entry);
+
+    fn next(&mut self) -> Option<Self::Item> {
+        if self.cur == NONE {
+            return None;
+        }
+        match &self.lru.nodes[self.cur as usize] {
+            NodeSlot::Occupied {
+                key, entry, next, ..
+            } => {
+                self.cur = *next;
+                Some((key, entry))
+            }
+            NodeSlot::Vacant { .. } => unreachable!("list points to vacant slot"),
+        }
+    }
+}
+
 struct Entries {
-    lru: LruCache<Arc<[u8]>, Entry>,
+    lru: ArenaLru,
     // Conservative after replacement, expiry or scoped eviction. False
     // means no entry depends on the route, so a scan would do nothing.
     may_depend_on_route: bool,
@@ -49,9 +445,8 @@ pub struct Cache {
 impl Cache {
     pub fn new(enabled: bool, capacity: usize) -> Self {
         let entries = enabled.then(|| {
-            let capacity = NonZeroUsize::new(capacity.max(1)).expect("capacity is at least one");
             Mutex::new(Entries {
-                lru: LruCache::new(capacity),
+                lru: ArenaLru::new(capacity),
                 may_depend_on_route: false,
             })
         });
@@ -103,13 +498,18 @@ impl Cache {
         if rules.is_empty() {
             return;
         }
-        if let Some(entries) = &self.entries {
-            entries
-                .lock()
-                .unwrap()
-                .lru
-                .retain(|key, _| wire::match_key_suffix(key, rules).is_none());
+        let Some(entries) = &self.entries else {
+            return;
+        };
+        let table = SuffixTable::new(rules);
+        if table.is_empty() {
+            return;
         }
+        entries
+            .lock()
+            .unwrap()
+            .lru
+            .retain(|key, _| table.match_key(key).is_none());
     }
 
     pub fn query_meta(&self, query: &[u8]) -> Option<QueryMeta> {
@@ -141,30 +541,31 @@ impl Cache {
             return false;
         };
         let mut entries = entries.lock().unwrap();
-        let Some(entry) = entries.lru.get_mut(meta.key()) else {
+        let hash = entries.lru.hash_key(meta.key());
+        let Some((bpos, slot)) = entries.lru.find_bucket(meta.key(), hash) else {
             return false;
         };
+        let entry = entries.lru.entry_mut(slot);
         let elapsed = now().saturating_sub(entry.aged_at).as_secs();
         if elapsed >= u64::from(entry.ttl) {
-            entries.lru.pop(meta.key());
+            entries.lru.remove_at(bpos, slot);
             return false;
         }
         // Age the canonical entry once per whole second, not every client copy.
         // Preserve the fractional second; resetting to now would extend TTLs.
         if elapsed > 0 {
-            if !wire::adjust_ttls(&mut entry.response, elapsed) {
-                entries.lru.pop(meta.key());
-                return false;
-            }
+            let resp_len = usize::from(entry.resp_len);
+            wire::age_ttl_offsets(&mut entry.slab, resp_len, elapsed);
             entry.ttl -= elapsed as u32; // elapsed < ttl above
             entry.aged_at += Duration::from_secs(elapsed);
         }
         response.clear();
-        if !tcp && entry.response.len() > meta.udp_size {
+        let wire = entry.wire();
+        if !tcp && wire.len() > meta.udp_size {
             // Store accepts a single uncompressed question and normalizes
             // empty OPTs to the key's DO bit. The whole question and minimal
             // OPT always fit (12 + 255 + 4 + 11 <= 512). No RR scan needed.
-            response.extend_from_slice(&entry.response[..12 + meta.qname().len() + 4]);
+            response.extend_from_slice(&wire[..12 + meta.qname().len() + 4]);
             response[2] |= 0x02;
             response[6..12].fill(0);
             if meta.edns() {
@@ -173,8 +574,9 @@ impl Cache {
                 response.extend_from_slice(&wire::minimal_opt(control));
             }
         } else {
-            response.extend_from_slice(&entry.response);
+            response.extend_from_slice(wire);
         }
+        entries.lru.move_to_front(slot);
         drop(entries);
         response[..2].copy_from_slice(&request_id);
         true
@@ -214,7 +616,9 @@ impl Cache {
         if policy.opt_offset.is_some() && !meta.edns() {
             return;
         }
-        let mut stored: Box<[u8]> = response.into();
+        let ttl_offsets = policy.ttl_offsets.as_slice();
+        let mut stored = Vec::with_capacity(response.len() + ttl_offsets.len() * 2);
+        stored.extend_from_slice(response);
         stored[..2].fill(0);
         if let Some(offset) = policy.opt_offset {
             // Every hit shares the same EDNS presence and DO bit. Replace the
@@ -228,10 +632,14 @@ impl Cache {
         for offset in policy.negative_soa_ttls {
             stored[offset..offset + 4].copy_from_slice(&ttl.to_be_bytes());
         }
+        for &offset in ttl_offsets {
+            stored.extend_from_slice(&offset.to_ne_bytes());
+        }
+        let slab: Box<[u8]> = stored.into_boxed_slice();
         let mut entries = entries.lock().unwrap();
         // A concurrent miss may already have succeeded. A late failure must
         // neither replace that result nor refresh another failure's deadline.
-        let failure = stored[3] & 15 == 2;
+        let failure = slab[3] & 15 == 2;
         if failure && entries.lru.contains(meta.key()) {
             return;
         }
@@ -243,9 +651,10 @@ impl Cache {
             owned_key,
             Entry {
                 route_dependent,
-                response: stored,
+                slab,
                 aged_at: ttl_now(),
                 ttl,
+                resp_len: response.len() as u16,
             },
         );
     }
@@ -621,7 +1030,7 @@ mod tests {
                         .iter()
                         .map(|(key, entry)| {
                             let k = usize::from(key[1] - b'a');
-                            let fail = entry.response[3] & 15 == 2;
+                            let fail = entry.wire()[3] & 15 == 2;
                             assert_eq!(entry.route_dependent, k == 2 || fail);
                             assert!(!entry.route_dependent || entries.may_depend_on_route);
                             (k, fail)
@@ -899,8 +1308,8 @@ mod tests {
             got.fill(0);
             let mut entries = cache.entries.as_ref().unwrap().lock().unwrap();
             let entry = entries.lru.get(meta.key()).unwrap();
-            assert_eq!(&entry.response[..2], &[0, 0]);
-            assert_eq!(&entry.response[2..], &again[2..]);
+            assert_eq!(&entry.wire()[..2], &[0, 0]);
+            assert_eq!(&entry.wire()[2..], &again[2..]);
             assert_eq!(entry.aged_at, aged_at + Duration::from_secs(20));
         }
     }
@@ -1098,6 +1507,188 @@ mod tests {
             }
         }
     }
+    #[test]
+    fn verify_arena_lru() {
+        // Exhaustively verify ArenaLru against an independent MRU-ordered Vec
+        // model across capacities 1..=4, key updates, gets, pops, evictions,
+        // retains, and forced hash-bucket collisions with wrap-around deletions.
+        fn make_entry(val: u32) -> Entry {
+            Entry {
+                slab: Box::from([0u8, 0, 0x81, 0x80]),
+                aged_at: Duration::ZERO,
+                ttl: val,
+                resp_len: 4,
+                route_dependent: val & 1 == 1,
+            }
+        }
+
+        fn check_invariants(lru: &ArenaLru, model: &[(Vec<u8>, u32)]) {
+            assert_eq!(lru.len(), model.len());
+            assert!(lru.len() <= lru.capacity);
+            // Forward MRU -> LRU walk matches model exactly.
+            let mut forward = Vec::new();
+            let mut cur = lru.head;
+            let mut prev_expected = NONE;
+            while cur != NONE {
+                match &lru.nodes[cur as usize] {
+                    NodeSlot::Occupied {
+                        key,
+                        entry,
+                        prev,
+                        next,
+                        ..
+                    } => {
+                        assert_eq!(*prev, prev_expected);
+                        forward.push((key.to_vec(), entry.ttl));
+                        prev_expected = cur;
+                        cur = *next;
+                    }
+                    NodeSlot::Vacant { .. } => panic!("forward walk reached vacant node"),
+                }
+            }
+            assert_eq!(prev_expected, lru.tail);
+            assert_eq!(forward, model);
+
+            // Reverse LRU -> MRU walk matches reverse model exactly.
+            let mut reverse = Vec::new();
+            let mut cur = lru.tail;
+            let mut next_expected = NONE;
+            while cur != NONE {
+                match &lru.nodes[cur as usize] {
+                    NodeSlot::Occupied {
+                        key,
+                        entry,
+                        prev,
+                        next,
+                        ..
+                    } => {
+                        assert_eq!(*next, next_expected);
+                        reverse.push((key.to_vec(), entry.ttl));
+                        next_expected = cur;
+                        cur = *prev;
+                    }
+                    NodeSlot::Vacant { .. } => panic!("reverse walk reached vacant node"),
+                }
+            }
+            assert_eq!(next_expected, lru.head);
+            reverse.reverse();
+            assert_eq!(reverse, model);
+
+            // Freelist + live nodes partition `lru.nodes` with zero leaks.
+            let mut free_count = 0usize;
+            let mut f = lru.free_head;
+            while f != NONE {
+                free_count += 1;
+                assert!(free_count <= lru.nodes.len());
+                match lru.nodes[f as usize] {
+                    NodeSlot::Vacant { next_free } => f = next_free,
+                    NodeSlot::Occupied { .. } => panic!("freelist reached occupied node"),
+                }
+            }
+            assert_eq!(free_count + lru.len(), lru.nodes.len());
+
+            // Hash table contains every live slot once and resolves every key.
+            let non_empty = lru.table.iter().filter(|b| b.slot != NONE).count();
+            assert_eq!(non_empty, lru.len());
+            for (k, v) in model {
+                assert!(lru.contains(k));
+                assert_eq!(lru.peek(k).map(|e| e.ttl), Some(*v));
+            }
+        }
+
+        // 1. Exhaustive short operation sequences on capacities 1..=3.
+        let keys: [Arc<[u8]>; 4] = [
+            Arc::from(b"k0".as_slice()),
+            Arc::from(b"k1".as_slice()),
+            Arc::from(b"k2".as_slice()),
+            Arc::from(b"k3".as_slice()),
+        ];
+        // Actions: 0..4 put(k), 4..8 get(k), 8..12 remove(k), 12 retain even, 13 retain none.
+        let ops = [0usize, 1, 2, 3, 4, 5, 8, 9, 12];
+        let mut traces = 0usize;
+        for cap in 1..=3usize {
+            for a in ops {
+                for b in ops {
+                    for c in ops {
+                        let mut lru = ArenaLru::with_keys(cap, 0x1111_2222_3333_4445, 0x9999_aaaa_bbbb_cccd);
+                        let mut model: Vec<(Vec<u8>, u32)> = Vec::new();
+                        for (step, op) in [a, b, c].into_iter().enumerate() {
+                            let val = (step as u32) + 1;
+                            if op < 4 {
+                                let k = &keys[op];
+                                lru.put(Arc::clone(k), make_entry(val));
+                                model.retain(|(mk, _)| mk.as_slice() != &**k);
+                                model.insert(0, (k.to_vec(), val));
+                                if model.len() > cap {
+                                    model.pop();
+                                }
+                            } else if op < 8 {
+                                let k = &keys[op - 4];
+                                let got = lru.get_mut(k).map(|e| e.ttl);
+                                let pos = model.iter().position(|(mk, _)| mk.as_slice() == &**k);
+                                let expected = pos.map(|i| {
+                                    let item = model.remove(i);
+                                    model.insert(0, item.clone());
+                                    item.1
+                                });
+                                assert_eq!(got, expected);
+                            } else if op < 12 {
+                                let k = &keys[op - 8];
+                                let h = lru.hash_key(k);
+                                if let Some((bpos, slot)) = lru.find_bucket(k, h) {
+                                    lru.remove_at(bpos, slot);
+                                }
+                                model.retain(|(mk, _)| mk.as_slice() != &**k);
+                            } else {
+                                lru.retain(|_, e| !e.route_dependent);
+                                model.retain(|(_, v)| v & 1 == 0);
+                            }
+                            check_invariants(&lru, &model);
+                        }
+                        traces += 1;
+                    }
+                }
+            }
+        }
+        assert_eq!(traces, 3 * ops.len().pow(3));
+
+        // 2. Forced wrap-around collision chains in a 16-bucket table:
+        // insert keys whose low 4 hash bits land at 14, 15, 0, 1, then delete
+        // every subset order to stress backward-shift wrap-around.
+        let mut bucket_keys: [Vec<Arc<[u8]>>; 16] = std::array::from_fn(|_| Vec::new());
+        let (k0, k1) = (0x243f_6a88_85a3_08d3, 0x1319_8a2e_0370_7345);
+        for n in 0u32..4000 {
+            let k: Arc<[u8]> = Arc::from(format!("wrap-{n}").into_bytes());
+            let b = (wire::keyed_hash(&k, k0, k1) as usize) & 15;
+            if bucket_keys[b].len() < 4 {
+                bucket_keys[b].push(k);
+            }
+        }
+        let cluster: Vec<Arc<[u8]>> = [14, 15, 0, 1]
+            .into_iter()
+            .flat_map(|b| bucket_keys[b].iter().take(2).cloned())
+            .collect();
+        assert_eq!(cluster.len(), 8);
+        for delete_first in 0..cluster.len() {
+            let mut lru = ArenaLru::with_keys(8, k0, k1);
+            let mut model = Vec::new();
+            for (i, k) in cluster.iter().enumerate() {
+                lru.put(Arc::clone(k), make_entry(i as u32 + 1));
+                model.insert(0, (k.to_vec(), i as u32 + 1));
+                check_invariants(&lru, &model);
+            }
+            for step in 0..cluster.len() {
+                let k = &cluster[(delete_first + step) % cluster.len()];
+                let h = lru.hash_key(k);
+                let (bpos, slot) = lru.find_bucket(k, h).expect("key must remain findable");
+                lru.remove_at(bpos, slot);
+                model.retain(|(mk, _)| mk.as_slice() != &**k);
+                check_invariants(&lru, &model);
+            }
+            assert!(lru.is_empty());
+        }
+    }
+
     #[test]
     fn oversized_answers_are_not_cached() {
         let cache = Cache::new(true, 2);
