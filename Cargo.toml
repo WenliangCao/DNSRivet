@@ -58,4 +58,3 @@ strip = "symbols"
 
 [profile.release.package."*"]
 opt-level = "z"
-

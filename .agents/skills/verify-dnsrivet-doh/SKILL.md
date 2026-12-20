@@ -33,7 +33,7 @@ models as well.
 
 ## Maintenance
 
-Last checked against 83dbd99 on macOS with huacnlee/cargo 0.103.0-3.
+Last checked against 84ff2c3 on macOS with huacnlee/cargo 0.103.0-3.
 If the response pipeline changes, replay the failing trace on the unmodified
 production code. Keep the wire oracle independent of the implementation. If
 behavior intentionally changes, update the fixture, the production mutation in

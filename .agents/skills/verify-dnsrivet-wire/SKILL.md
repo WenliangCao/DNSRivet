@@ -45,7 +45,7 @@ Run `python3 verification/invariants.py` for the label-boundary SMT proof too.
 
 ## Maintenance
 
-Last checked against 83dbd99 on macOS with huacnlee/cargo 0.103.0-3.
+Last checked against 84ff2c3 on macOS with huacnlee/cargo 0.103.0-3.
 If a check fails, replay the failing trace on unmodified production code.
 Compare the oracle with the protocol and the documented bounds. Preserve a
 real counterexample. If behavior intentionally changes, update the oracle,
