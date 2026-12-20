@@ -1,49 +1,124 @@
 # DNSRivet performance and verification record
 
-This record compares the optimization branch with its starting point. It is kept with the code so a reviewer can reproduce the numbers instead of relying on a single headline metric.
+This record keeps measured results for the optimization branch. Each table comes
+from a checked-in command and reports the median of repeated process runs.
 
-## Reproduction
+## End to end loopback comparison
 
-- Baseline: `a2f37e8fa94d5e54bebd6549195b6dc039bde62e` (the parent of this work)
-- Candidate: `8038ffb`
-- Host: Apple MacBook Air M5, arm64, macOS 27.4
-- Toolchain: `cargo 1.102.0 ... (huacnlee/cargo 0.103.0-3)`
-- Workload: loopback DNS responder, 12,000 queries per case, five alternating process runs, one and 32 concurrent clients.
+The baseline binary is commit a2f37e8 and the runtime candidate is f8b1ba2. The
+candidate contains all production hot-path changes. Later commits add bounded
+verification cases and benchmark tooling only. Measurements ran on an Apple
+MacBook Air M5, arm64, macOS 27.4, with huacnlee/cargo 0.103.0-3. The Python
+responder ran on loopback and five process runs alternated binary order. Each
+case sent 12,000 queries.
 
-Build both binaries and run the comparison from the repository root.
+    cargo build --release --locked
+    python3 scripts/benchmark-local.py \
+      --binary baseline=/path/to/baseline \
+      --binary candidate=/path/to/candidate \
+      --mode cached tcp-cached pipeline legacy1 legacy2 \
+      --concurrency 1 32 --queries 12000 --samples 5 \
+      --json comparison.json
 
-```sh
-cargo build --release --locked
-python3 scripts/benchmark-local.py \
-  --binary baseline=/path/to/baseline \
-  --binary candidate=/path/to/candidate \
-  --mode cached tcp-cached pipeline legacy1 legacy2 \
-  --concurrency 1 32 --queries 12000 --samples 5 \
-  --json comparison.json
-```
+CPU is daemon CPU time per query, including startup and shutdown amortized over
+the workload. RSS is resident memory during the load. Values below are from
+.git/perf-20261219/latest-comparison.json.
 
-The table reports the median of the five process runs. CPU is daemon CPU time per query. RSS is the resident set size observed while the load was active.
-
-| Case | Baseline QPS | Candidate QPS | QPS change | Baseline p99 (us) | Candidate p99 (us) | Candidate CPU (us/query) | Candidate RSS (KiB) |
+| Case | Baseline QPS | Candidate QPS | Change | Baseline p99 us | Candidate p99 us | Candidate CPU us/query | Candidate RSS KiB |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| Cached UDP, 32 clients | 120,964 | 121,640 | +0.6% | 287.17 | 284.62 | 9.57 | 6,608 |
-| Cached TCP, 32 clients | 155,925 | 162,208 | +4.0% | 226.75 | 213.04 | 7.87 | 6,912 |
-| Pipelined TCP, 32 clients | 504,308 | 871,315 | +72.8% | 3,809.08 | 1,057.21 | 3.54 | 7,040 |
-| Legacy UDP, 1 client | 9,304 | 9,968 | +7.1% | 150.42 | 136.46 | 38.49 | 6,656 |
-| Legacy UDP, 32 clients | 13,501 | 18,024 | +33.5% | 4,382.75 | 5,093.75 | 46.60 | 6,800 |
-| Two legacy upstreams, 1 client | 8,881 | 10,387 | +17.0% | 170.92 | 132.83 | 36.16 | 6,656 |
-| Two legacy upstreams, 32 clients | 17,075 | 12,044 | -29.5% | 3,403.92 | 5,105.50 | 61.87 | 6,816 |
+| Cached UDP, 1 client | 25,150 | 25,548 | +1.6% | 44.62 | 44.46 | 12.378 | 6,640 |
+| Cached UDP, 32 clients | 120,774 | 121,251 | +0.4% | 285.00 | 284.92 | 9.625 | 6,624 |
+| Cached TCP, 1 client | 28,703 | 29,951 | +4.3% | 41.79 | 41.21 | 11.655 | 6,672 |
+| Cached TCP, 32 clients | 155,629 | 161,462 | +3.7% | 226.96 | 214.88 | 7.899 | 6,880 |
+| Pipelined TCP, 1 client | 249,914 | 509,470 | +103.9% | 129.71 | 72.46 | 3.537 | 6,672 |
+| Pipelined TCP, 32 clients | 511,227 | 887,254 | +73.6% | 3,714.08 | 1,062.38 | 3.512 | 7,008 |
+| Legacy UDP, 1 client | 9,525 | 10,054 | +5.6% | 144.92 | 130.62 | 37.678 | 6,576 |
+| Legacy UDP, 32 clients | 16,261 | 18,125 | +11.5% | 3,401.08 | 3,420.92 | 52.646 | 6,720 |
+| Two legacy upstreams, 1 client | 8,759 | 10,005 | +14.2% | 154.92 | 131.29 | 38.599 | 6,624 |
+| Two legacy upstreams, 32 clients | 15,797 | 15,480 | -2.0% | 3,566.71 | 5,314.21 | 51.205 | 6,784 |
 
-The 32-client two-upstream case has high scheduling variance on this single-threaded loopback host. It is recorded as a regression until a wider run establishes otherwise. The optimization does not claim a universal speedup or the requested 100x target.
+The final two-upstream, 32-client row is a measured regression. Its p99 is also
+noisy across runs. The branch reports it unchanged instead of presenting a
+favorable sample as a general result. The largest stable end to end gain is the
+pipelined TCP workload.
 
-A duplicate-wave stress case used 128 clients and 4,096 queries with five alternating runs. The baseline forwarded 4,096 upstream requests. The candidate forwarded 32 requests because duplicate fills are coalesced. Candidate median throughput was 8,383 QPS versus 7,789 QPS, CPU was 26.52 versus 54.41 us/query, and RSS was 7,312 versus 7,920 KiB. The 128x reduction is an upstream request count property of that duplicate workload, not a claim that every DNS query is 128 times faster.
+## Memory and admission measurements
 
-With 128 and 512 independent requests held at the local responder, candidate RSS grew 480 KiB and 1,888 KiB, versus 1,056 KiB and 4,208 KiB for the baseline. The benchmark mode is `inflight` in `scripts/benchmark-local.py` and does not count a request until its reply is released.
+The inflight mode holds exactly N independent requests at the upstream responder
+before releasing replies. Three runs gave these RSS growth medians.
 
-Release microbenchmarks on the candidate measured cache hit metadata at 53.9 ns for a short query and 256.0 ns for a long query. A warm bootstrap hit measured 72.7 ns for 64 addresses. These are component measurements and are not end to end service latency. The encrypted failover benchmark also measured 3.3 us for a normal in-memory failover and 2.1 us when the first channel was already in cooldown after the route lookup was deferred.
+| Held requests | Baseline growth KiB | Candidate growth KiB | Reduction |
+| ---: | ---: | ---: | ---: |
+| 128 | 1,040 | 464 | 55.4% |
+| 512 | 4,272 | 1,952 | 54.3% |
+
+The same run with a 4,050-byte EDNS Padding option exercises 4,096-byte DNS
+queries. Five runs measured 2,064 versus 1,472 KiB at 128 requests and 8,288
+versus 6,000 KiB at 512 requests. Padding is generated by the benchmark and is
+validated by the responder. It does not imply that production queries allocate
+that size.
+
+A duplicate-wave stress case used 128 clients and 4,096 cold names. The
+baseline sent 4,096 upstream requests. The candidate sent 32 because one
+bounded fill owner serves the duplicate wave. This is an upstream request-count
+property. It is not a claim that every DNS query is 128 times faster.
+
+The saturated admission microbenchmark held every attempt permit. Seven runs
+measured the following median nanoseconds per call before and after f8b1ba2.
+The call returns locally and sends no packet.
+
+| Configured upstreams | Before | After | Change |
+| ---: | ---: | ---: | ---: |
+| 1 | 11.3 | 4.8 | -57.5% |
+| 2 | 90.1 | 4.8 | -94.7% |
+| 32 | 96.1 | 4.9 | -94.9% |
+| 512 | 225.8 | 5.5 | -97.6% |
+
+The improvement moves the permit check before request ownership and parses an
+encrypted query only when a local error must be returned. The 1-upstream path
+still executes its normal attempt when capacity exists.
+
+The route source probe uses UDP connect without a send. Median time fell from
+20.7 to 12.4 us for IPv4 and from 50.2 to 28.4 us for IPv6. The encrypted
+cooldown fallback fell from 24.7 to 2.1 us by avoiding route probing while a
+channel is already cooling down. Component values do not represent public DNS
+latency.
 
 ## Correctness and formal checks
 
-The final run passed 290 ordinary tests, 16 bounded production-code properties, three Z3 inductive properties with negative controls, and clippy with warnings denied. The bounded properties cover cache fill ownership and TTL aging, TCP frame boundaries and partial writes, route suffix matching, UDP transaction identity, bootstrap reset publication, candidate ordering, and macOS DNS restoration. Run the production properties with `scripts/verify-proxy-fill.sh` and the arithmetic checks with `PYTHONPATH=.git/perf-20261219/solver python3 verification/invariants.py`.
+The complete Rust run currently passes 289 ordinary main tests, 13 ignored
+benchmarks, 7 packaging tests and 9 private integration tests. The verification
+runner passes 21 production properties. Every property has an independent
+negative control. The full negative run changes one production operation at a
+time in an isolated source copy and all 21 mutations fail. Three Z3 arithmetic
+properties also pass with satisfiable negative controls.
 
-The formal checks are bounded exhaustive executions of real Rust functions. They do not prove arbitrary client counts, route-table sizes, operating-system socket behavior, encrypted transport internals, or memory safety beyond Rust compiler guarantees.
+Run the checks from the repository root.
+
+    scripts/verify-proxy-fill.sh
+    scripts/verify-proxy-fill.sh --negative
+    python3 verification/invariants.py
+
+The properties execute production Rust functions over bounded state spaces.
+They cover cache fill ownership and expiry, route-dependent eviction, TCP frame
+boundaries and partial writes, DNS key and suffix boundaries, UDP transaction
+identity, bootstrap ordering and reset publication, encrypted connection
+ generations and cooldown route checks, saturated mixed transport admission,
+41,371 readiness probe answer sequences and macOS DNS restoration. The project
+skills under .agents/skills/verify-dnsrivet-* state each bound and counterexample.
+
+The checks do not prove arbitrary client counts, weak memory, every kernel packet
+schedule, TLS internals, power loss, operating system updates or the clock
+implementation. Z3 proves the arithmetic model and does not automatically
+translate Rust. Rust's compiler and ownership rules provide the separate
+memory-safety guarantee.
+
+## Rejected experiments
+
+Changing the release profile to opt-level 3, consuming the encrypted message on
+the first attempt, adding a second semaphore permit, duplicating the DNS wire
+decoder and changing Tokio's current-thread event interval to 8, 16 or 32 were
+measured. The event-interval grid was noisy and included a 26% two-upstream
+throughput regression. None of these changes is retained. The branch makes no
+universal 100x speed claim. It records the actual workload-specific gains and
+regressions above.
