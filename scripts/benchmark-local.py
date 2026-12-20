@@ -128,10 +128,10 @@ def rss_kib(pid):
     return int(subprocess.check_output(["ps", "-o", "rss=", "-p", str(pid)], text=True))
 
 
-async def inflight(binary, concurrency, responder, client, directory):
+async def inflight(binary, upstreams, concurrency, responder, client, directory):
     """Measure resident growth with exactly N transactions awaiting replies."""
-    upstream = responder.transport.get_extra_info("sockname")[1]
-    async with daemon(binary, [upstream], False, directory) as (pid, port, _):
+    before = responder.queries
+    async with daemon(binary, upstreams, False, directory) as (pid, port, _):
         await asyncio.wait_for(client.exchange(port, 0, responder.template), 5)
         idle = rss_kib(pid)
         responder.held = asyncio.Queue()
@@ -139,7 +139,8 @@ async def inflight(binary, concurrency, responder, client, directory):
         requests = []
         try:
             # Wait for each group to reach the upstream so kernel queue sizes
-            # don't become the limiting factor. Release before the 1 s retry.
+            # don't become the limiting factor. Reject any extra messages from
+            # the 300 ms hedge or the 1 s retry, including late arrivals.
             async with asyncio.timeout(0.9):
                 group = min(32, 16384 // len(responder.template))
                 for start in range(0, concurrency, group):
@@ -162,16 +163,18 @@ async def inflight(binary, concurrency, responder, client, directory):
             for request in requests:
                 request.cancel()
             await asyncio.gather(*requests, return_exceptions=True)
+    if responder.queries - before != concurrency + 1:
+        raise ValueError("expected exactly one upstream request per client query")
     return {"idle_kib": idle, "busy_kib": busy, "growth_kib": busy - idle, "forwarded": len(replies)}
 
 
 async def run_case(binary, mode, concurrency, queries, responder, client, directory):
-    if mode == "inflight":
-        return await inflight(binary, concurrency, responder, client, directory)
     upstream = responder.transport.get_extra_info("sockname")[1]
     # The second responder shares the same endpoint; a healthy primary must
     # receive exactly one forwarded copy, never speculative background traffic.
-    upstreams = [upstream] * (2 if mode == "legacy2" else 1)
+    upstreams = [upstream] * (2 if mode in ("legacy2", "inflight2") else 1)
+    if mode in ("inflight", "inflight2"):
+        return await inflight(binary, upstreams, concurrency, responder, client, directory)
     cached = mode not in ("legacy1", "legacy2")
     responder.delay = 0.010 if mode == "burst" else 0
     before = responder.queries
@@ -281,7 +284,7 @@ async def benchmark(args):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--binary", action="append", required=True, help="LABEL=PATH; repeat to compare")
-    parser.add_argument("--mode", nargs="+", choices=["cached", "tcp-cached", "legacy1", "legacy2", "burst", "pipeline", "inflight"], default=["cached", "legacy1", "legacy2"])
+    parser.add_argument("--mode", nargs="+", choices=["cached", "tcp-cached", "legacy1", "legacy2", "burst", "pipeline", "inflight", "inflight2"], default=["cached", "legacy1", "legacy2"])
     parser.add_argument("--concurrency", nargs="+", type=int, default=[1, 32])
     parser.add_argument("--queries", type=int, default=20000)
     parser.add_argument("--padding", type=int, default=0, help="EDNS padding bytes for uncached UDP or inflight")
@@ -289,9 +292,9 @@ def main():
     parser.add_argument("--json", help="also save measurements to this file")
     args = parser.parse_args()
     if args.padding and (not 1 <= args.padding <= 4096 - len(QUERY) - 15
-                         or set(args.mode) - {"inflight", "legacy1", "legacy2"}):
+                         or set(args.mode) - {"inflight", "inflight2", "legacy1", "legacy2"}):
         parser.error(f"padding requires uncached UDP and 1 to {4096 - len(QUERY) - 15} bytes")
-    limit = 512 if args.mode == ["inflight"] else 128
+    limit = 512 if set(args.mode) <= {"inflight", "inflight2"} else 128
     if args.queries < 1 or args.samples < 1 or any(not 1 <= n <= limit for n in args.concurrency):
         parser.error(f"positive query/sample counts and concurrency between 1 and {limit} are required")
     # Each TCP worker owns one persistent connection. UDP workers share a socket.
