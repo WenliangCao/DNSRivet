@@ -12,6 +12,8 @@ CONTROLS = {
     'proxy/cache': {
         'fill_lifetimes': ('self.pending.lock().unwrap().remove(self.key);', 'let _ = self.key;'),
         'cache_age': ('elapsed >= u64::from(entry.ttl)', 'elapsed > u64::from(entry.ttl)'),
+        'cached_udp_truncation': ('entry.response.len() > meta.udp_size',
+                                  'entry.response.len() >= meta.udp_size'),
         'route_cache': ('let route_dependent = split || failure;', 'let route_dependent = split;'),
     },
     'proxy/mod': {

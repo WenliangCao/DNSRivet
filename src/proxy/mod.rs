@@ -615,14 +615,11 @@ fn cached_reply(
     tcp: bool,
     response: &mut Vec<u8>,
 ) -> bool {
-    if !cache.get_into(meta, [query[0], query[1]], response) {
+    if !cache.get_into(meta, [query[0], query[1]], tcp, response) {
         return false;
     }
     let end = 12 + meta.qname().len();
     response[12..end].copy_from_slice(&query[12..end]);
-    if !tcp && response.len() > meta.udp_size {
-        wire::truncate_to(response, meta.udp_size, query);
-    }
     log::debug!("cache hit");
     true
 }

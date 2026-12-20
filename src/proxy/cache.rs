@@ -118,14 +118,21 @@ impl Cache {
     }
 
     /// Copy a hit into caller-owned storage; a miss leaves it unchanged.
-    pub fn get_into(&self, meta: &QueryMeta, request_id: [u8; 2], response: &mut Vec<u8>) -> bool {
-        self.get_into_at(meta, request_id, response, ttl_now)
+    pub fn get_into(
+        &self,
+        meta: &QueryMeta,
+        request_id: [u8; 2],
+        tcp: bool,
+        response: &mut Vec<u8>,
+    ) -> bool {
+        self.get_into_at(meta, request_id, tcp, response, ttl_now)
     }
 
     fn get_into_at(
         &self,
         meta: &QueryMeta,
         request_id: [u8; 2],
+        tcp: bool,
         response: &mut Vec<u8>,
         now: impl FnOnce() -> Duration,
     ) -> bool {
@@ -152,7 +159,21 @@ impl Cache {
             entry.aged_at += Duration::from_secs(elapsed);
         }
         response.clear();
-        response.extend_from_slice(&entry.response);
+        if !tcp && entry.response.len() > meta.udp_size {
+            // Store accepts a single uncompressed question and normalizes
+            // empty OPTs to the key's DO bit. The whole question and minimal
+            // OPT always fit (12 + 255 + 4 + 11 <= 512). No RR scan needed.
+            response.extend_from_slice(&entry.response[..12 + meta.qname().len() + 4]);
+            response[2] |= 0x02;
+            response[6..12].fill(0);
+            if meta.edns() {
+                response[11] = 1;
+                let control = if meta.do_bit() { 0x8000 } else { 0 };
+                response.extend_from_slice(&wire::minimal_opt(control));
+            }
+        } else {
+            response.extend_from_slice(&entry.response);
+        }
         drop(entries);
         response[..2].copy_from_slice(&request_id);
         true
@@ -161,7 +182,7 @@ impl Cache {
     #[cfg(test)]
     fn get(&self, meta: &QueryMeta, request_id: [u8; 2]) -> Option<Vec<u8>> {
         let mut response = Vec::new();
-        self.get_into(meta, request_id, &mut response)
+        self.get_into(meta, request_id, true, &mut response)
             .then_some(response)
     }
 
@@ -172,6 +193,7 @@ impl Cache {
 
     pub fn store(&self, meta: &QueryMeta, response: &[u8], split: bool) {
         if response.len() > 4096
+            || response.get(4..6) != Some(&[0, 1])
             || !response
                 .get(12..12 + meta.qname().len())
                 .is_some_and(|name| name.eq_ignore_ascii_case(meta.qname()))
@@ -280,12 +302,14 @@ mod tests {
             .unwrap()
             .aged_at;
         let mut output = Vec::new();
-        assert!(cache.get_into_at(&meta, [0, 2], &mut output, || start
+        assert!(cache.get_into_at(&meta, [0, 2], true, &mut output, || start
             + Duration::from_millis(999)));
         assert_eq!(output, wire::servfail_response(&query(2)));
         cache.insert(&meta, &failure);
-        assert!(!cache.get_into_at(&meta, [0, 3], &mut output, || start
-            + Duration::from_secs(1)));
+        assert!(
+            !cache.get_into_at(&meta, [0, 3], true, &mut output, || start
+                + Duration::from_secs(1))
+        );
 
         cache.insert(&meta, &failure);
         let success = response(1, 60);
@@ -422,13 +446,78 @@ mod tests {
         let mut output = Vec::with_capacity(512);
         let allocation = output.as_ptr();
         for id in 0..100u16 {
-            assert!(cache.get_into(&meta, id.to_be_bytes(), &mut output));
+            assert!(cache.get_into(&meta, id.to_be_bytes(), true, &mut output));
             assert_eq!(output.as_ptr(), allocation);
             assert_eq!(&output[..2], &id.to_be_bytes());
         }
         let before = output.clone();
-        assert!(!Cache::new(false, 1).get_into(&meta, [0, 0], &mut output));
+        assert!(!Cache::new(false, 1).get_into(&meta, [0, 0], true, &mut output));
         assert_eq!(output, before);
+    }
+
+    #[test]
+    fn verify_cached_udp_truncation() {
+        // The reference path gets the full normalized response first and
+        // then walks the records with the generic truncator used on misses.
+        let mut checked = 0;
+        for labels in [vec![1], vec![63, 63, 63, 61]] {
+            let mut name = Vec::new();
+            for length in labels {
+                name.push(length);
+                name.resize(name.len() + usize::from(length), b'a');
+            }
+            for (edns, dnssec, opt) in [
+                (false, false, false),
+                (true, false, false),
+                (true, false, true),
+                (true, true, false),
+                (true, true, true),
+            ] {
+                for count in [1, 31, 32, 76, 77, 238] {
+                    let mut reply = response_with_records(1, 120, count);
+                    reply.splice(12..14, name.iter().copied());
+                    if opt {
+                        reply[11] = 1;
+                        reply.extend_from_slice(&wire::minimal_opt(0x8001));
+                    }
+                    let n = reply.len() as u16;
+                    let cache = Cache::new(true, 1);
+                    for size in [0, 511, 512, 513, 1232, n - 1, n, n + 1, 4096, u16::MAX] {
+                        let mut client = if edns {
+                            edns_query(0xabcd, size)
+                        } else {
+                            query(0xabcd)
+                        };
+                        if dnssec {
+                            let do_index = client.len() - 4;
+                            client[do_index] = 0x80;
+                        }
+                        client.splice(12..14, name.iter().copied());
+                        client[13] = b'A';
+                        let meta = wire::parse_query_meta(&client).unwrap();
+                        cache.insert(&meta, &reply);
+                        let mut expected = cache.get(&meta, [0xab, 0xcd]).unwrap();
+                        expected[13] = b'A';
+                        let mut actual = vec![0x42; 1024];
+                        for tcp in [true, false] {
+                            if !tcp {
+                                wire::truncate_to(&mut expected, meta.udp_size, &client);
+                            }
+                            assert!(super::super::cached_reply(
+                                &cache,
+                                &meta,
+                                &client,
+                                tcp,
+                                &mut actual
+                            ));
+                            assert_eq!(actual, expected, "size={size} n={n} tcp={tcp} opt={opt}");
+                            checked += 1;
+                        }
+                    }
+                }
+            }
+        }
+        assert_eq!(checked, 1200);
     }
 
     #[test]
@@ -495,13 +584,14 @@ mod tests {
                         6..=11 => {
                             let expire = action >= 9;
                             let mut answer = Vec::new();
-                            let hit = cache.get_into_at(&rows[idx].0, [0, 1], &mut answer, || {
-                                if expire {
-                                    Duration::MAX
-                                } else {
-                                    Duration::ZERO
-                                }
-                            });
+                            let hit =
+                                cache.get_into_at(&rows[idx].0, [0, 1], true, &mut answer, || {
+                                    if expire {
+                                        Duration::MAX
+                                    } else {
+                                        Duration::ZERO
+                                    }
+                                });
                             let row = expected.iter().find(|&&(k, _)| k == idx).copied();
                             assert_eq!(hit, row.is_some() && !expire);
                             remove(&mut expected);
@@ -584,7 +674,8 @@ mod tests {
                     let gap = gaps[sequence / gaps.len().pow(step) % gaps.len()];
                     elapsed += Duration::from_nanos(gap);
                     let before = output.clone();
-                    let hit = cache.get_into_at(&meta, [0, 1], &mut output, || start + elapsed);
+                    let hit =
+                        cache.get_into_at(&meta, [0, 1], true, &mut output, || start + elapsed);
                     assert_eq!(hit, elapsed < lifetime, "{ttl} {sequence} {step}");
                     if !hit {
                         assert_eq!(output, before);
@@ -725,14 +816,16 @@ mod tests {
                 .aged_at;
             let mut hit = Vec::new();
             for age in [0, 2, 59] {
-                assert!(cache.get_into_at(&meta, [0, 2], &mut hit, || inserted
+                assert!(cache.get_into_at(&meta, [0, 2], true, &mut hit, || inserted
                     + Duration::from_secs(age)));
                 assert_eq!(&hit[soa..soa + 4], &(60 - age as u32).to_be_bytes());
                 assert_eq!(&hit[soa + 4..], &answer[soa + 4..]);
             }
             assert_eq!(&answer[soa..soa + 4], &300u32.to_be_bytes());
-            assert!(!cache.get_into_at(&meta, [0, 3], &mut hit, || inserted
-                + Duration::from_secs(60)));
+            assert!(
+                !cache.get_into_at(&meta, [0, 3], true, &mut hit, || inserted
+                    + Duration::from_secs(60))
+            );
         }
     }
 
@@ -936,7 +1029,7 @@ mod tests {
                 let start = std::time::Instant::now();
                 for _ in 0..250_000 {
                     let meta = cache.query_meta(black_box(&q)).unwrap();
-                    assert!(cache.get_into(&meta, [0, 2], &mut output));
+                    assert!(cache.get_into(&meta, [0, 2], true, &mut output));
                     black_box(&output);
                 }
                 *sample = start.elapsed().as_nanos() as f64 / 250_000.0;
