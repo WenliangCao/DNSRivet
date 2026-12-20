@@ -50,5 +50,32 @@ def aging():
           subtract(rr, first) - later == expected)
 
 
+def negative_cache():
+    # doh::response, wire::cap_negative_ttl and wire::cache_policy. Collapse
+    # non-SOA records to their minimum. Absence means no additional limit.
+    soa, minimum, other, age, later = Ints('soa minimum other age later')
+    inputs = [0 <= soa, soa < 2**32, 0 <= minimum, minimum < 2**32,
+              0 <= other, other < 2**31, 0 <= age, age < 2**64, later >= 0]
+
+    def least(x, y):
+        return If(x < y, x, y)
+
+    def left(value):
+        return If(value <= age, 0, value - age)
+
+    normal = If(soa < 2**31, soa, 0)
+    original = least(normal, minimum)
+    # No Age preserves the received wire bytes until insertion. Otherwise
+    # the SOA field was normalized before aging. MINIMUM is never rewritten.
+    field = If(age == 0, normal, left(original))
+    cached = least(least(field, minimum), least(left(other), 600))
+    reusable = (age + later < least(original, other))
+    expected = And(later < 600, reusable)
+    broken = least(least(left(normal), minimum), least(left(other), 600))
+    check('negative expiry respects HTTP Age, SOA MINIMUM and all records',
+          inputs, (later < cached) == expected, (later < broken) == expected)
+
+
 if __name__ == "__main__":
     aging()
+    negative_cache()

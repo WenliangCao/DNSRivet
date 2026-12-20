@@ -53,6 +53,9 @@ CONTROLS = {
         'probe_ownership': ('self.claim(NO_PIONEER);', ''),
         'cooldown_route': ('path.checked = now;', ''),
     },
+    'upstream/encrypted/doh': {
+        'http_age': ('wire::cap_negative_ttl(&mut bytes, u32::MAX);', ''),
+    },
     'osdns/macos': {
         'restore_inventories': ('if backup.location_id.is_some() && list(&backup)? != services {',
                                 'if false {'),
