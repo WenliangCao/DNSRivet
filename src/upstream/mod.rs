@@ -7,8 +7,8 @@ use bootstrap::Bootstrap;
 use hickory_net::proto::op::{Message, MessageType, OpCode};
 use std::borrow::Cow;
 use std::net::{IpAddr, SocketAddr};
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 use tokio::sync::{Semaphore, watch};
 use tokio::task::JoinSet;
@@ -57,50 +57,43 @@ struct Entry {
 }
 
 /// Borrow on the single-upstream path; own only when tasks can outlive forward.
-/// Encrypted attempts share one lazy parse, including failed parses.
+/// Preflight is complete before dispatch. Every encrypted attempt borrows the
+/// same validated message. Plaintext-only routes never parse with Hickory.
 struct Request<'a> {
     bytes: Cow<'a, [u8]>,
-    parsed: OnceLock<Result<Message, u8>>,
+    parsed: Option<Message>,
 }
 
 impl<'a> Request<'a> {
-    fn new(bytes: &'a [u8]) -> Self {
-        Self {
+    #[inline]
+    fn new(bytes: &'a [u8], encrypted: bool) -> Result<Self, Answer> {
+        let parsed = if encrypted {
+            Some(Self::parse(bytes)?)
+        } else {
+            None
+        };
+        Ok(Self {
             bytes: Cow::Borrowed(bytes),
-            parsed: OnceLock::new(),
+            parsed,
+        })
+    }
+
+    fn parse(bytes: &[u8]) -> Result<Message, Answer> {
+        let rejected = |rcode| Answer {
+            bytes: crate::wire::error_response(bytes, rcode),
+            cacheable: false,
+        };
+        let message = Message::from_vec(bytes).map_err(|_| rejected(1))?;
+        if !safe_encrypted_query(&message) {
+            return Err(rejected(4));
         }
+        Ok(message)
     }
 
     fn into_owned(self) -> Request<'static> {
         Request {
             bytes: Cow::Owned(self.bytes.into_owned()),
             parsed: self.parsed,
-        }
-    }
-
-    fn message(&self) -> Result<&Message, u8> {
-        self.parsed
-            .get_or_init(|| {
-                let message = Message::from_vec(&self.bytes).map_err(|_| 1u8)?;
-                if !safe_encrypted_query(&message) {
-                    return Err(4u8);
-                }
-                Ok(message)
-            })
-            .as_ref()
-            .map_err(|&rcode| rcode)
-    }
-
-    fn encrypted_error(&self, has_encrypted: bool) -> Option<Answer> {
-        if !has_encrypted {
-            return None;
-        }
-        match self.message() {
-            Ok(_) => None,
-            Err(rcode) => Some(Answer {
-                bytes: crate::wire::error_response(&self.bytes, rcode),
-                cacheable: false,
-            }),
         }
     }
 }
@@ -118,6 +111,7 @@ enum Backend {
     Encrypted(Box<encrypted::Channel>),
 }
 
+#[derive(Debug)]
 pub struct Answer {
     pub bytes: Vec<u8>,
     pub cacheable: bool,
@@ -216,15 +210,19 @@ impl Manager {
         if query.len() < 12 || query[2] & 0x80 != 0 {
             return None;
         }
-        let request = Request::new(query);
-        if let Some(answer) = request.encrypted_error(self.has_encrypted) {
-            return Some(answer);
+        // Admission failure bypasses system fallback. An unsupported encrypted
+        // query must still receive its usual local error, even under load.
+        if !self.entries.is_empty() && self.attempts.available_permits() == 0 {
+            return if self.has_encrypted {
+                Request::parse(query).err()
+            } else {
+                None
+            };
         }
-        // Preserve local encrypted errors above and the empty-list fallback below.
-        // Don't allocate a shared request for a race that can't start.
-        if self.entries.len() > 1 && self.attempts.available_permits() == 0 {
-            return None;
-        }
+        let request = match Request::new(query, self.has_encrypted) {
+            Ok(request) => request,
+            Err(answer) => return Some(answer),
+        };
         let outcome = if let [entry] = self.entries.as_slice() {
             // No task, owned query copy, or JoinSet for the common single-upstream case.
             if let Ok(_permit) = self.attempts.try_acquire() {
@@ -278,12 +276,11 @@ impl Manager {
             ),
             SplitTarget::Upstream(index) => {
                 let entry = self.entries.get(index)?;
-                let request = Request::new(query);
-                if let Some(answer) =
-                    request.encrypted_error(matches!(entry.backend, Backend::Encrypted(_)))
-                {
-                    return Some(answer);
-                }
+                let encrypted = matches!(entry.backend, Backend::Encrypted(_));
+                let request = match Request::new(query, encrypted) {
+                    Ok(request) => request,
+                    Err(answer) => return Some(answer),
+                };
                 let _permit = self.attempts.try_acquire().ok()?;
                 let result = entry.run(&request, client_tcp, None).await;
                 (self.configured_answer(entry, query, result, false)?, true)
@@ -635,8 +632,9 @@ impl Entry {
             }
             Backend::Encrypted(channel) => {
                 let message = request
-                    .message()
-                    .map_err(|rcode| format!("unsupported encrypted query (rcode {rcode})"))?;
+                    .parsed
+                    .as_ref()
+                    .ok_or("missing encrypted preflight")?;
                 let response = channel.query(message, deadline, pioneer).await?;
                 crate::wire::validate_response(query, &response)
                     .map_err(|err| format!("rejected response: {err}"))?;
@@ -680,23 +678,19 @@ mod tests {
     #[test]
     fn requests_borrow_until_shared_and_parse_encrypted_queries_only_once() {
         let query = labeled_query(1);
-        let request = Request::new(&query);
+        let plain = Request::new(&query, false).unwrap();
+        assert!(matches!(plain.bytes, Cow::Borrowed(_)));
+        assert!(plain.parsed.is_none());
+        let request = Request::new(&query, true).unwrap();
         assert!(matches!(request.bytes, Cow::Borrowed(_)));
-        assert!(
-            request.parsed.get().is_none(),
-            "legacy forwarding must not parse"
-        );
         let shared = Arc::new(request.into_owned());
         let next_attempt = shared.clone();
         assert!(std::ptr::eq(
-            shared.message().unwrap(),
-            next_attempt.message().unwrap()
+            shared.parsed.as_ref().unwrap(),
+            next_attempt.parsed.as_ref().unwrap()
         ));
         assert_eq!(shared.bytes.as_ref(), query);
-
-        let invalid = Request::new(&[0; 12]);
-        assert!(invalid.message().is_err());
-        assert!(invalid.parsed.get().unwrap().is_err());
+        assert!(Request::new(&[0; 12], true).is_err());
     }
 
     #[test]
@@ -735,7 +729,7 @@ mod tests {
         query.add_query(Query::query(name.clone(), RecordType::A));
         for edns in [None, Some(Edns::new())] {
             query.edns = edns;
-            assert!(Request::new(&query.to_vec().unwrap()).message().is_ok());
+            assert!(Request::new(&query.to_vec().unwrap(), true).is_ok());
         }
 
         // Exercise the encoder and parser boundary, not only the in-memory guard:
@@ -786,7 +780,7 @@ mod tests {
             let parsed =
                 Message::from_vec(&bytes).expect("fixture must be a decodable DNS message");
             assert!(!safe_encrypted_query(&parsed), "{parsed:?}");
-            assert!(Request::new(&bytes).message().is_err());
+            assert!(Request::new(&bytes, true).is_err());
         }
     }
 

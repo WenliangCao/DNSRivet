@@ -935,7 +935,7 @@ mod tests {
         let manager = Manager::new(vec![upstream], &[], Vec::new()).unwrap();
         let message = encrypted_test_query(0);
         let query = message.to_vec().unwrap();
-        let request = crate::upstream::Request::new(&query);
+        let request = crate::upstream::Request::new(&query, true).unwrap();
         // The task body must be measured too: moving work into a spawned task
         // must not make this guard pass while the actual attempt grows.
         for (name, size) in [
