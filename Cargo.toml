@@ -65,3 +65,10 @@ lto = true
 codegen-units = 1
 panic = "abort"
 strip = "symbols"
+
+# Hickory parses every encrypted DNS response before DNSRivet can return its
+# wire buffer. Keep the daemon and TLS stack size optimized, but compile this
+# parser at speed level 3. The release binary grows by about 1.5% while the
+# measured 48 KiB DoH body path is about 28% faster on Apple Silicon.
+[profile.release.package.hickory-proto]
+opt-level = 3

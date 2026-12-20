@@ -210,7 +210,39 @@ schedule, TLS internals, power loss, operating system updates or the clock
 implementation. Z3 proves the arithmetic model and does not automatically
 translate Rust. Rust's compiler and ownership rules provide the separate
 memory-safety guarantee. The CLI, configuration format and listener limits are unchanged.
-The release binary grew from 3,163,760 to 3,180,288 bytes on this host.
+The release binary grew from 3,163,760 to 3,229,552 bytes on this host. The
+extra 49 KiB comes from compiling Hickory's DNS parser at opt-level 3 while the
+daemon and TLS code stay at the size-optimized level. This was measured because
+the parser is on every encrypted response path.
+
+## Encrypted response parsing
+
+Hickory's DNS response parser is compiled at opt-level 3 in the release
+profile. A paired benchmark uses the real TLS and HTTP/2 or HTTP/3 loopback
+servers already used by the encrypted tests. Each row is the median of three
+independent seven-sample runs. The short response has no stable change, while
+the 48 KiB response has a repeatable improvement.
+
+    cargo -V | grep -F huacnlee/cargo && \
+      cargo test --release --locked --bin dnsrivet benchmark_doh_ \
+        -- --ignored --nocapture --test-threads 1
+
+To reproduce the size-optimized dependency baseline, add
+--config 'profile.release.package.hickory-proto.opt-level="z"' after
+cargo test.
+
+| Path and response size | Hickory opt z | Hickory opt 3 | Change |
+| --- | ---: | ---: | ---: |
+| Parser, 48,044 bytes | 150.1 us | 108.8 us | -27.5% |
+| HTTP/2 loopback, 48,060 bytes | 234.8 us | 193.2 us | -17.7% |
+| HTTP/3 loopback, 48,060 bytes | 373.2 us | 332.8 us | -10.8% |
+
+The three-round medians are 234.8 and 193.2 us for HTTP/2, and 373.2 and 332.8
+us for HTTP/3. These are warm loopback requests with TLS and Hickory parsing,
+not public resolver latency. Opt-level 2 was also measured at 139.2 us for the
+parser and 221.3 us for HTTP/2, so opt-level 3 was retained for the larger but
+faster result. Compiling hickory-net at opt-level 3 added another 49 KiB and
+did not improve the parser, so it was rejected.
 
 ## Rejected experiments
 
