@@ -28,10 +28,11 @@ output. No privileged networking or system DNS changes are required.
 | [Connections](../.agents/skills/verify-dnsrivet-upstream/SKILL.md) | upstream/encrypted | 46,656 slot traces and 46,656 probe traces |
 | [DoH](../.agents/skills/verify-dnsrivet-doh/SKILL.md) | upstream/encrypted/doh | 720 HTTP Age and negative-cache wire combinations |
 | [DoT](../.agents/skills/verify-dnsrivet-upstream/SKILL.md) | upstream/encrypted/dot | 46,656 ID multiplexer traces + u16 wrap-around collision check |
+| [DoQ](../.agents/skills/verify-dnsrivet-upstream/SKILL.md) | upstream/encrypted/doq | Loopback short-response `STOP_SENDING(0x2)` check and single-connection reuse |
 | [Restore](../.agents/skills/verify-dnsrivet-restore/SKILL.md) | osdns/macos | 500 inventory and fault combinations |
 
-The primary correctness evidence comes from the 31 production Rust verification
-properties (with 31 negative-control mutations in `verification/check.py`) that
+The primary correctness evidence comes from the 32 production Rust verification
+properties (with 32 negative-control mutations in `verification/check.py`) that
 run directly against production functions. Socket, Tokio and file tests cover
 selected schedules. The seven standalone Z3 checks in `verification/invariants.py`
 check mathematical integer and 16-bit bitvector equations with satisfiable

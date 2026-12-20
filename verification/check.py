@@ -77,6 +77,12 @@ CONTROLS = {
         'dot_mux': ('if let std::collections::hash_map::Entry::Vacant(slot) = self.pending.entry(id) {\n                slot.insert(tx);',
                     'if true {\n                self.pending.insert(id, tx);'),
     },
+    'upstream/encrypted/doq': {
+        'doq_short_response_stop': (
+            'if resp_len < 12 {\n            let _ = recv.stop(DOQ_PROTOCOL_ERROR.into());',
+            'if resp_len < 12 {\n            let _ = recv.stop(3u32.into());',
+        ),
+    },
     'osdns/macos': {
         'restore_inventories': ('if backup.location_id.is_some() && list(&backup)? != services {',
                                 'if false {'),

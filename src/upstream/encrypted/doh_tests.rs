@@ -521,20 +521,22 @@ async fn h3_per_request_stream_reset_preserves_connection() {
     task.abort();
 }
 
-#[tokio::test]
-async fn doq_short_response_stops_receive_stream_and_preserves_connection() {
+pub(super) async fn check_doq_short_response_stop() {
     let (client, server) = test_tls_configs(Some(b"doq"));
     let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
     let addr = socket.local_addr().unwrap();
     let endpoint = quic_server_endpoint(socket, server);
     let hits = Arc::new(AtomicUsize::new(0));
     let server_hits = hits.clone();
+    let (stop_tx, stop_rx) = tokio::sync::oneshot::channel();
+    let stop_tx = Arc::new(std::sync::Mutex::new(Some(stop_tx)));
     // Accept only one QUIC connection so a torn-down connection cannot succeed on retry.
     let task = tokio::spawn(async move {
         let connecting = endpoint.accept().await.unwrap();
         let quic = connecting.await.unwrap();
         while let Ok((mut send, mut recv)) = quic.accept_bi().await {
             let server_hits = server_hits.clone();
+            let stop_tx = stop_tx.clone();
             tokio::spawn(async move {
                 let mut len_buf = [0u8; 2];
                 recv.read_exact(&mut len_buf).await.unwrap();
@@ -544,10 +546,10 @@ async fn doq_short_response_stops_receive_stream_and_preserves_connection() {
                     // Send an invalid 4-byte length prefix without finishing so recv.stop()
                     // delivers STOP_SENDING(DOQ_PROTOCOL_ERROR) back to the server.
                     send.write_all(&4u16.to_be_bytes()).await.unwrap();
-                    assert_eq!(
-                        send.stopped().await.unwrap(),
-                        Some(quinn::VarInt::from_u32(0x2))
-                    );
+                    let code = send.stopped().await.ok().flatten();
+                    if let Some(tx) = stop_tx.lock().unwrap().take() {
+                        let _ = tx.send(code);
+                    }
                     return;
                 }
                 let (_, _, dns) = reply_dns(data, true);
@@ -583,6 +585,15 @@ async fn doq_short_response_stops_receive_stream_and_preserves_connection() {
     assert!(
         summary.contains("DoQ response shorter than header"),
         "{summary}"
+    );
+    let stopped_code = tokio::time::timeout(std::time::Duration::from_secs(2), stop_rx)
+        .await
+        .expect("server did not observe STOP_SENDING in time")
+        .expect("server task dropped STOP_SENDING channel");
+    assert_eq!(
+        stopped_code,
+        Some(quinn::VarInt::from_u32(0x2)),
+        "expected STOP_SENDING(DOQ_PROTOCOL_ERROR = 0x2)"
     );
     let answer = manager
         .forward(&query(b'0'), false)

@@ -12,6 +12,7 @@ From the repo root run the affected commands below.
     scripts/verify-proxy-fill.sh upstream/bootstrap --negative
     scripts/verify-proxy-fill.sh upstream/encrypted --negative
     scripts/verify-proxy-fill.sh upstream/encrypted/dot --negative
+    scripts/verify-proxy-fill.sh upstream/encrypted/doq --negative
 
 * In `src/upstream/mod.rs`, `verify_saturated_dispatch` checks `Manager::new`,
   `wire::validate_encrypted_query`, `forward_answer` and `forward_split` with
@@ -52,6 +53,12 @@ From the repo root run the affected commands below.
   46,656 six-step `Mux` traces (allocate, complete, cancel, close) plus
   `u16::MAX` wrap-around collision avoidance directly on production code.
   Overwriting an active ID drops an in-flight caller.
+* In `src/upstream/encrypted/doq.rs`, `verify_doq_short_response_stop` sends an
+  invalid `< 12`-byte DoQ response length prefix over loopback QUIC, forwards
+  the server's `send.stopped()` error code over a `oneshot` channel into the
+  test body, asserts `STOP_SENDING(DOQ_PROTOCOL_ERROR = 0x2)`, and verifies a
+  subsequent query succeeds on the same single QUIC connection. Mutating
+  `DOQ_PROTOCOL_ERROR` to `0x3` fails the check.
 
 These are whole-operation interleavings, consistent with the single-threaded
 runtime. They exclude weak memory, generation wrap, all orderings of kernel

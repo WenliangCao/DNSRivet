@@ -150,3 +150,11 @@ impl DoqClient {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    #[tokio::test]
+    async fn verify_doq_short_response_stop() {
+        super::super::doh_tests::check_doq_short_response_stop().await;
+    }
+}
