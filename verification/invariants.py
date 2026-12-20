@@ -1,4 +1,4 @@
-"""Inductive arithmetic checks. Install z3-solver==4.15.4.0 to run."""
+"""Inductive arithmetic checks with Z3 4.15.4. See verification/README.md."""
 from z3 import And, If, Implies, Ints, Not, Solver, sat, unsat
 
 

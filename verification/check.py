@@ -54,6 +54,8 @@ def run(root, names, broken=False):
     if 'huacnlee/cargo' not in version:
         raise SystemExit(f'expected huacnlee/cargo, got {version}')
     pattern = names[0] if len(names) == 1 else 'verify_'
+    if len({name.rsplit('::', 1)[0] for name in names}) == 1 and len(names) > 1:
+        pattern = names[0].rsplit('::', 1)[0] + '::verify_'
     result = subprocess.run(
         ['cargo', 'test', '--locked', '--bin', 'dnsrivet', pattern, '--', '--format', 'pretty'],
         cwd=root, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
@@ -63,6 +65,10 @@ def run(root, names, broken=False):
     if (result.returncode != (101 if broken else 0)
             or any(f'test {test} ... {expected}' not in lines for test in names)):
         raise SystemExit(result.stdout + f'\nExpected {expected} for {names}')
+    if not broken:
+        for line in lines:
+            if line.startswith('test ') and '::verify_' in line and line.split()[1] not in names:
+                raise SystemExit(f'Add the missing negative control for {line}')
     if broken:
         panic = next(line for line in lines if 'panicked at' in line)
         print(f'DETECTED {panic}', flush=True)
