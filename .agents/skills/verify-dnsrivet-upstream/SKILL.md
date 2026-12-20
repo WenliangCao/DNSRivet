@@ -20,10 +20,18 @@ From the repo root run the affected commands below.
   fail closed without contacting system DNS. Misclassifying a mixed list as
   plaintext loses the local error. Each position uses one encrypted protocol.
   Availability changes after admission are covered by separate race tests.
+* In src/upstream/mod.rs, `verify_request_storage` covers plain and encrypted
+  requests over four padding lengths and two origins (standalone and framed).
+  The 16 traces check that Request::into_owned retains the original storage
+  and that the surviving attempt reads the same bytes after the caller drops
+  its handle. A deep copy wastes a payload per forwarded request.
 * In src/upstream/legacy.rs, `verify_udp_transactions` runs exchange_udp
   with two outstanding questions on IPv4 and IPv6, with and without lo0
   binding, in both reply orders. Source ports must differ and IDs must return
-  to their clients. A missing ID rewrite breaks transaction association. The verify_udp_payload property sends an EDNS query through the two-slice vectored path and checks every byte after the randomized ID, so dropping the payload slice fails.
+  to their clients. A missing ID rewrite breaks transaction association. The separate
+  `verify_udp_payload` property checks every byte after the randomized ID
+  for 4,063 EDNS lengths on IPv4 loopback. Skipping one byte in the second
+  slice must fail the check.
 * In src/upstream/bootstrap.rs, `verify_candidate_order` checks 21,845
   lists of up to seven addresses over four choices. Preserve order within
   each family and remove interleaved repeats so dial budgets stay available.

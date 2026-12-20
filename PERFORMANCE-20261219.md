@@ -12,17 +12,34 @@ change the release binary. Measurements ran on an Apple MacBook Air M5, arm64,
 macOS 27.4, with huacnlee/cargo 0.103.0-3. The Python responder ran on loopback.
 Binary order alternated in seven process runs. Each process sent 12,000 queries.
 
-    cargo build --release --locked
-    python3 scripts/benchmark-local.py \\
-      --binary baseline=/path/to/baseline \\
-      --binary candidate=/path/to/candidate \\
-      --mode cached tcp-cached pipeline legacy1 legacy2 \\
-      --concurrency 1 32 --queries 12000 --samples 7 \\
+    cargo -V | grep -F huacnlee/cargo && cargo build --release --locked
+    python3 scripts/benchmark-local.py \
+      --binary baseline=/path/to/baseline \
+      --binary candidate=/path/to/candidate \
+      --mode cached tcp-cached pipeline legacy1 legacy2 \
+      --concurrency 1 32 --queries 12000 --samples 7 \
       --json comparison.json
 
 CPU is daemon CPU time per query, including startup and shutdown amortized over
-the workload. RSS is resident memory during the load. Values below are the
-medians from .git/perf-20261219/final-comparison.json.
+the workload. RSS is sampled just after the load, before daemon shutdown.
+The [440 process observations](verification/loopback.csv) include the primary
+comparison below and an earlier independent repeat. The TCP test uses batches
+of up to 32 requests per persistent connection. Latency starts at the batch
+write and ends with each complete answer. Calculate each column separately
+within a series, mode, concurrency and binary. For example, to reproduce the
+32-client pipeline results from both runs, execute
+
+    python3 - <<'PY'
+    import csv, statistics
+    rows = list(csv.DictReader(open('verification/loopback.csv')))
+    for series in ('repeat', 'primary'):
+        for binary in ('baseline', 'candidate'):
+            group = [r for r in rows if r['series'] == series and r['binary'] == binary
+                     and r['mode'] == 'pipeline' and r['concurrency'] == '32']
+            assert len(group) == 7
+            for metric in ('qps', 'p99_us', 'cpu_us_per_query', 'rss_kib'):
+                print(series, binary, metric, statistics.median(float(r[metric]) for r in group))
+    PY
 
 | Case | Baseline QPS | Candidate QPS | Change | Baseline p99 us | Candidate p99 us | Candidate CPU us/query | Candidate RSS KiB |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
@@ -45,21 +62,26 @@ owns ordering and batches already buffered cache hits.
 
 A closed-loop UDP sender removes the asyncio task and timer cost from the client
 load generator. It is useful for separating daemon work from client scheduling.
-The command is
 
-    python3 scripts/benchmark-local.py \\
-      --binary baseline=/path/to/baseline \\
-      --binary candidate=/path/to/candidate \\
-      --mode window --concurrency 1 32 128 \\
+    python3 scripts/benchmark-local.py \
+      --binary baseline=/path/to/baseline \
+      --binary candidate=/path/to/candidate \
+      --mode window cached --concurrency 1 32 128 \
       --queries 40000 --samples 5 --json window.json
 
 | Held UDP window | Baseline QPS | Candidate QPS | Change | Baseline p99 us | Candidate p99 us |
 | ---: | ---: | ---: | ---: | ---: | ---: |
 | 1 | 53,181 | 56,291 | +5.8% | 25.04 | 24.46 |
 | 32 | 212,908 | 212,514 | -0.2% | 161.08 | 162.25 |
-| 128 | 212,260 | 212,186 | -0.0% | 627.96 | 627.46 |
+| 128 | 212,260 | 212,186 | -0.03% | 627.96 | 627.46 |
 
 ## Memory and admission measurements
+
+Use the same two --binary arguments with each of the following argument lists.
+
+    --mode inflight inflight2 --concurrency 128 512 --samples 5
+    --mode inflight inflight2 --concurrency 128 512 --samples 5 --padding 4050
+    --mode burst --concurrency 32 128 --queries 4096 --samples 5
 
 The inflight mode holds exactly N independent requests at one upstream
 responder. inflight2 configures two eligible legacy upstream entries. Five
@@ -94,16 +116,19 @@ attempts do not duplicate the immutable wire payload. The existing UDP property
 checks IPv4, IPv6, scoped and unscoped sockets, reply order, every padded length
 from the EDNS fixture through 4,096 bytes, and all payload bytes.
 
-A duplicate-wave stress case used 128 clients and 4,096 cold names. The baseline
-sent 4,096 upstream requests. The candidate sent 32 because one bounded fill
-owner serves each duplicate wave. This is an upstream request-count property. It
-is not a claim that every DNS query is 128 times faster.
+A duplicate-wave stress case used 32 cold names in sequence, each requested
+by 128 clients while the responder delayed each reply by 10 ms. The 4,096
+queries generated 4,096 upstream requests on the baseline and 32 on the
+candidate. Throughput rose from 7,624 to 8,236 QPS and daemon CPU fell from
+56.824 to 26.681 µs/query. The 128× reduction applies to upstream traffic
+under this specific load. Filling is best effort with a 50 ms wait bound.
+An uncacheable response or a timeout can lead to independent requests.
 
 The saturated admission microbenchmark held every attempt permit. Seven local
 samples after f8b1ba2 measured the following medians. The same admission code is
 in 7d2fddb. The call returns locally and sends no packet.
 
-| Configured upstreams | Before | After | Change |
+| Configured upstreams | Before (ns) | After (ns) | Change |
 | ---: | ---: | ---: | ---: |
 | 1 | 11.3 | 5.1 | -54.9% |
 | 2 | 90.1 | 4.8 | -94.7% |
@@ -122,8 +147,8 @@ latency.
 
 ## Correctness and formal checks
 
-The complete Rust run passes 289 ordinary main tests, 13 ignored benchmarks,
-7 packaging tests and 9 private integration tests. The verification runner
+At 7d2fddb, 289 unit tests, 7 configuration tests and 9 packaging tests passed.
+The default run skips 12 benchmarks and a read-only live macOS check. The verification runner
 passes 23 production properties. Every property has an independent negative
 control. The full negative run changes one production operation at a time in an
 isolated source copy and all 23 mutations fail. Three Z3 arithmetic properties
@@ -148,9 +173,8 @@ The checks do not prove arbitrary client counts, weak memory, every kernel packe
 schedule, TLS internals, power loss, operating system updates or the clock
 implementation. Z3 proves the arithmetic model and does not automatically
 translate Rust. Rust's compiler and ownership rules provide the separate
-memory-safety guarantee. The network protocol behavior and wire format remain
-unchanged, but this branch does not expose a separate library crate for external
-Rust API compatibility.
+memory-safety guarantee. The CLI, configuration format and listener limits are unchanged.
+The release binary grew from 3,163,760 to 3,180,288 bytes on this host.
 
 ## Rejected experiments
 
