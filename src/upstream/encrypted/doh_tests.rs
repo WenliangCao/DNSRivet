@@ -1,5 +1,5 @@
 //! Exercise the TLS/QUIC clients and the ordinary proxy cache on loopback.
-use super::tests::test_tls_configs;
+use super::tests::{test_tls_configs, test_tls_configs_strict};
 use crate::config::{IpStack, Proto, Upstream};
 use crate::upstream::{Backend, Manager};
 use bytes::{Buf, Bytes};
@@ -71,6 +71,16 @@ fn reply(req: Request<()>, dns: Vec<u8>, port: u16) -> (Response<()>, Bytes) {
         return (
             Response::builder().status(503).body(()).unwrap(),
             Bytes::from_static(b"unavailable"),
+        );
+    }
+    if dns[13] == b'8' {
+        return (
+            Response::builder()
+                .status(401)
+                .header("x-debug-secret", "secret-header-token")
+                .body(())
+                .unwrap(),
+            Bytes::from_static(b"resolver rejected /private-id?token=secret"),
         );
     }
     let (_, age, dns) = reply_dns(dns, true);
@@ -356,6 +366,231 @@ async fn doq_and_dot_loopback_multiplex_small_and_large_answers() {
         assert_eq!(hits.load(Ordering::Relaxed), 4);
         task.abort();
     }
+}
+
+#[tokio::test]
+async fn http_status_is_reported_without_echoing_a_private_response_body() {
+    for proto in [Proto::Doh, Proto::Doh3] {
+        let hits = Arc::new(AtomicUsize::new(0));
+        let (manager, task) = loopback(proto, hits.clone()).await;
+        assert!(manager.forward(&query(b'8'), false).await.is_none());
+        let summary = manager.failure_summary();
+        assert!(summary.contains("HTTP 401"), "{proto:?}: {summary}");
+        assert!(
+            !summary.contains("private-id")
+                && !summary.contains("secret")
+                && !summary.contains("secret-header-token"),
+            "{proto:?} leaked response details: {summary}"
+        );
+        // Per-request HTTP status error must keep the single loopback connection reusable.
+        assert!(manager.forward(&query(b'0'), false).await.is_some());
+        assert_eq!(hits.load(Ordering::Relaxed), 2);
+        task.abort();
+    }
+}
+
+#[tokio::test]
+async fn tls_hostname_mismatch_does_not_leak_certificate_name_in_failure_summary() {
+    for proto in [Proto::Doh, Proto::Doh3, Proto::Dot, Proto::Doq] {
+        let alpn: Option<&[u8]> = match proto {
+            Proto::Doh => Some(b"h2"),
+            Proto::Doh3 => Some(b"h3"),
+            Proto::Doq => Some(b"doq"),
+            Proto::Dot => None,
+            Proto::Legacy => unreachable!(),
+        };
+        let (client, server) = test_tls_configs_strict(alpn);
+        let (addr, task) = match proto {
+            Proto::Doh | Proto::Dot => {
+                let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+                let addr = listener.local_addr().unwrap();
+                let task = tokio::spawn(async move {
+                    if let Ok((socket, _)) = listener.accept().await {
+                        let _ = tokio_rustls::TlsAcceptor::from(server).accept(socket).await;
+                    }
+                });
+                (addr, task)
+            }
+            Proto::Doh3 | Proto::Doq => {
+                let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+                let addr = socket.local_addr().unwrap();
+                let endpoint = quic_server_endpoint(socket, server);
+                let task = tokio::spawn(async move {
+                    if let Some(connecting) = endpoint.accept().await {
+                        let _ = connecting.await;
+                    }
+                    drop(endpoint);
+                });
+                (addr, task)
+            }
+            Proto::Legacy => unreachable!(),
+        };
+        // Server certificate is valid for `resolver.test`; dialing `wrong-host.test`
+        // forces a real rustls NotValidForNameContext error carrying `resolver.test`.
+        let up = Upstream {
+            name: "mismatch".into(),
+            proto,
+            host: "wrong-host.test".into(),
+            port: addr.port(),
+            path: PATH.into(),
+            bootstrap_ip: Some(addr.ip()),
+            timeout_ms: 3000,
+            ip_stack: IpStack::V4,
+        };
+        let mut manager = Manager::new(vec![up], &[], vec![]).unwrap();
+        let Backend::Encrypted(channel) =
+            &mut Arc::get_mut(&mut manager.entries[0]).unwrap().backend
+        else {
+            unreachable!()
+        };
+        channel.tls = client;
+        assert!(manager.forward(&query(b'0'), false).await.is_none());
+        let summary = manager.failure_summary();
+        assert!(
+            summary.contains("certificate rejected"),
+            "{proto:?} expected 'certificate rejected', got: {summary}"
+        );
+        assert!(
+            !summary.contains("resolver.test"),
+            "{proto:?} leaked peer certificate name: {summary}"
+        );
+        task.abort();
+    }
+}
+
+#[tokio::test]
+async fn h3_per_request_stream_reset_preserves_connection() {
+    let (client, server) = test_tls_configs(Some(b"h3"));
+    let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let addr = socket.local_addr().unwrap();
+    let endpoint = quic_server_endpoint(socket, server);
+    let hits = Arc::new(AtomicUsize::new(0));
+    let server_hits = hits.clone();
+    // Accept only one QUIC connection so a torn-down connection cannot succeed on retry.
+    let task = tokio::spawn(async move {
+        let connecting = endpoint.accept().await.unwrap();
+        let quic = connecting.await.unwrap();
+        let mut conn: h3::server::Connection<h3_quinn::Connection, Bytes> =
+            h3::server::Connection::new(h3_quinn::Connection::new(quic))
+                .await
+                .unwrap();
+        while let Ok(Some(resolver)) = conn.accept().await {
+            let (req, mut stream) = resolver.resolve_request().await.unwrap();
+            let mut data = Vec::new();
+            while let Some(mut chunk) = stream.recv_data().await.unwrap() {
+                data.extend_from_slice(&chunk.copy_to_bytes(chunk.remaining()));
+            }
+            if data[13] == b'9' {
+                stream.stop_stream(h3::error::Code::H3_REQUEST_REJECTED);
+                continue;
+            }
+            let (head, body) = reply(req, data, addr.port());
+            server_hits.fetch_add(1, Ordering::Relaxed);
+            stream.send_response(head).await.unwrap();
+            stream.send_data(body).await.unwrap();
+            stream.finish().await.unwrap();
+        }
+        drop(endpoint);
+    });
+    let up = Upstream {
+        name: "h3-reset".into(),
+        proto: Proto::Doh3,
+        host: "resolver.test".into(),
+        port: addr.port(),
+        path: PATH.into(),
+        bootstrap_ip: Some(addr.ip()),
+        timeout_ms: 3000,
+        ip_stack: IpStack::V4,
+    };
+    let mut manager = Manager::new(vec![up], &[], vec![]).unwrap();
+    let Backend::Encrypted(channel) = &mut Arc::get_mut(&mut manager.entries[0]).unwrap().backend
+    else {
+        unreachable!()
+    };
+    channel.tls = client;
+
+    assert!(manager.forward(&query(b'9'), false).await.is_none());
+    let summary = manager.failure_summary();
+    assert!(summary.contains("HTTP/3 stream"), "{summary}");
+    let answer = manager
+        .forward(&query(b'0'), false)
+        .await
+        .expect("subsequent request must reuse the live H3 connection");
+    assert_eq!(ttl(&answer), 600);
+    assert_eq!(hits.load(Ordering::Relaxed), 1);
+    task.abort();
+}
+
+#[tokio::test]
+async fn doq_short_response_stops_receive_stream_and_preserves_connection() {
+    let (client, server) = test_tls_configs(Some(b"doq"));
+    let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let addr = socket.local_addr().unwrap();
+    let endpoint = quic_server_endpoint(socket, server);
+    let hits = Arc::new(AtomicUsize::new(0));
+    let server_hits = hits.clone();
+    // Accept only one QUIC connection so a torn-down connection cannot succeed on retry.
+    let task = tokio::spawn(async move {
+        let connecting = endpoint.accept().await.unwrap();
+        let quic = connecting.await.unwrap();
+        while let Ok((mut send, mut recv)) = quic.accept_bi().await {
+            let server_hits = server_hits.clone();
+            tokio::spawn(async move {
+                let mut len_buf = [0u8; 2];
+                recv.read_exact(&mut len_buf).await.unwrap();
+                let mut data = vec![0u8; usize::from(u16::from_be_bytes(len_buf))];
+                recv.read_exact(&mut data).await.unwrap();
+                if data[13] == b'9' {
+                    // Send an invalid 4-byte length prefix without finishing so recv.stop()
+                    // delivers STOP_SENDING(DOQ_PROTOCOL_ERROR) back to the server.
+                    send.write_all(&4u16.to_be_bytes()).await.unwrap();
+                    assert_eq!(
+                        send.stopped().await.unwrap(),
+                        Some(quinn::VarInt::from_u32(0x2))
+                    );
+                    return;
+                }
+                let (_, _, dns) = reply_dns(data, true);
+                server_hits.fetch_add(1, Ordering::Relaxed);
+                let mut framed = Vec::with_capacity(2 + dns.len());
+                framed.extend_from_slice(&(dns.len() as u16).to_be_bytes());
+                framed.extend_from_slice(&dns);
+                send.write_all(&framed).await.unwrap();
+                send.finish().unwrap();
+            });
+        }
+        drop(endpoint);
+    });
+    let up = Upstream {
+        name: "doq-short".into(),
+        proto: Proto::Doq,
+        host: "resolver.test".into(),
+        port: addr.port(),
+        path: PATH.into(),
+        bootstrap_ip: Some(addr.ip()),
+        timeout_ms: 3000,
+        ip_stack: IpStack::V4,
+    };
+    let mut manager = Manager::new(vec![up], &[], vec![]).unwrap();
+    let Backend::Encrypted(channel) = &mut Arc::get_mut(&mut manager.entries[0]).unwrap().backend
+    else {
+        unreachable!()
+    };
+    channel.tls = client;
+
+    assert!(manager.forward(&query(b'9'), false).await.is_none());
+    let summary = manager.failure_summary();
+    assert!(
+        summary.contains("DoQ response shorter than header"),
+        "{summary}"
+    );
+    let answer = manager
+        .forward(&query(b'0'), false)
+        .await
+        .expect("subsequent request must reuse the live DoQ connection");
+    assert_eq!(ttl(&answer), 600);
+    assert_eq!(hits.load(Ordering::Relaxed), 1);
+    task.abort();
 }
 
 #[tokio::test]

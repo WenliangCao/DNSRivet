@@ -1,6 +1,8 @@
 //! Direct DNS-over-TLS (RFC 7858) multiplexed connection without message parsing.
 
-use super::{AliveGuard, SendFailure};
+use super::{
+    AliveGuard, RequestError, SendFailure, classify_tcp_connect_error, classify_tls_io_error,
+};
 use crate::config::Upstream;
 use crate::upstream::MAX_ATTEMPTS;
 use bytes::Bytes;
@@ -43,10 +45,10 @@ impl Mux {
         tx: oneshot::Sender<Result<Vec<u8>, SendFailure>>,
     ) -> Result<u16, SendFailure> {
         if self.closed {
-            return Err(SendFailure::Transport("connection closed".into()));
+            return Err(SendFailure::Transport("connection closed"));
         }
         if self.pending.len() >= self.max_active {
-            return Err(SendFailure::Request("busy".into()));
+            return Err(SendFailure::Request(RequestError::Static("busy")));
         }
         let mut id = self.next_id;
         for _ in 0..=u16::MAX {
@@ -57,7 +59,7 @@ impl Mux {
             }
             id = id.wrapping_add(1);
         }
-        Err(SendFailure::Request("busy".into()))
+        Err(SendFailure::Request(RequestError::Static("busy")))
     }
 
     pub(super) fn complete(&mut self, id: u16, response: Vec<u8>) -> bool {
@@ -73,13 +75,13 @@ impl Mux {
         self.pending.remove(&id).is_some()
     }
 
-    pub(super) fn close(&mut self, reason: &str) {
+    pub(super) fn close(&mut self, reason: &'static str) {
         if self.closed {
             return;
         }
         self.closed = true;
         for (_, tx) in self.pending.drain() {
-            let _ = tx.send(Err(SendFailure::Transport(reason.to_string())));
+            let _ = tx.send(Err(SendFailure::Transport(reason)));
         }
     }
 }
@@ -102,17 +104,17 @@ pub(super) async fn connect(
     up: &Upstream,
     tls: &Arc<rustls::ClientConfig>,
     addr: SocketAddr,
-) -> Result<(DotClient, Arc<AtomicBool>), String> {
+) -> Result<(DotClient, Arc<AtomicBool>), &'static str> {
     let server_name =
-        rustls::pki_types::ServerName::try_from(up.host.clone()).map_err(|err| err.to_string())?;
+        rustls::pki_types::ServerName::try_from(up.host.clone()).map_err(|_| "invalid DoT host")?;
     let tcp = TcpStream::connect(addr)
         .await
-        .map_err(|err| format!("tcp connect: {err}"))?;
+        .map_err(|err| classify_tcp_connect_error(&err))?;
     let _ = tcp.set_nodelay(true);
     let tls_stream = tokio_rustls::TlsConnector::from(tls.clone())
         .connect(server_name, tcp)
         .await
-        .map_err(|err| format!("tls handshake: {err}"))?;
+        .map_err(|err| classify_tls_io_error(&err))?;
     Ok(spawn_stream(tls_stream))
 }
 
@@ -186,7 +188,9 @@ fn append_dot_frame(dst: &mut Vec<u8>, id: u16, query: &[u8]) {
 impl DotClient {
     pub(super) async fn send(&self, query: &Bytes) -> Result<Vec<u8>, SendFailure> {
         if query.len() < 12 || u16::try_from(query.len()).is_err() {
-            return Err(SendFailure::Request("request too large".into()));
+            return Err(SendFailure::Request(RequestError::Static(
+                "request too large",
+            )));
         }
         let (reply_tx, reply_rx) = oneshot::channel();
         let id = self.mux.lock().unwrap().allocate(reply_tx)?;
@@ -196,14 +200,14 @@ impl DotClient {
             armed: true,
         };
         if self.tx.send((id, query.clone())).await.is_err() {
-            return Err(SendFailure::Transport("connection closed".into()));
+            return Err(SendFailure::Transport("connection closed"));
         }
         match reply_rx.await {
             Ok(result) => {
                 guard.armed = false;
                 result
             }
-            Err(_) => Err(SendFailure::Transport("connection closed".into())),
+            Err(_) => Err(SendFailure::Transport("connection closed")),
         }
     }
 }

@@ -1,6 +1,6 @@
 //! Direct DNS-over-QUIC (RFC 9250) client without DNS message parsing.
 
-use super::{AliveGuard, SendFailure};
+use super::{AliveGuard, RequestError, SendFailure, classify_quic_error};
 use crate::config::Upstream;
 use bytes::Bytes;
 use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr};
@@ -29,11 +29,11 @@ pub(super) async fn connect(
     up: &Upstream,
     tls: &rustls::ClientConfig,
     addr: SocketAddr,
-) -> Result<(DoqClient, Arc<AtomicBool>), String> {
+) -> Result<(DoqClient, Arc<AtomicBool>), &'static str> {
     let mut tls = tls.clone();
     tls.alpn_protocols = vec![b"doq".to_vec()];
     let crypto = quinn::crypto::rustls::QuicClientConfig::try_from(tls)
-        .map_err(|err| format!("quic tls config: {err}"))?;
+        .map_err(|_| "quic tls config failed")?;
     let mut config = quinn::ClientConfig::new(Arc::new(crypto));
     let mut transport = quinn::TransportConfig::default();
     transport
@@ -47,13 +47,11 @@ pub(super) async fn connect(
     } else {
         (Ipv6Addr::UNSPECIFIED, 0).into()
     };
-    let endpoint = quinn::Endpoint::client(local).map_err(|err| format!("quic bind: {err}"))?;
+    let endpoint = quinn::Endpoint::client(local).map_err(|_| "quic bind failed")?;
     let connecting = endpoint
         .connect_with(config, addr, &up.host)
-        .map_err(|err| format!("quic connect: {err}"))?;
-    let conn = connecting
-        .await
-        .map_err(|err| format!("quic handshake: {err}"))?;
+        .map_err(|_| "quic connect failed")?;
+    let conn = connecting.await.map_err(|err| classify_quic_error(&err))?;
     Ok(wrap_connection(endpoint, conn))
 }
 
@@ -80,16 +78,18 @@ fn wrap_connection(
 impl DoqClient {
     pub(super) async fn send(&self, query: &Bytes) -> Result<Vec<u8>, SendFailure> {
         let len = u16::try_from(query.len())
-            .map_err(|_| SendFailure::Request("request too large".into()))?;
+            .map_err(|_| SendFailure::Request(RequestError::Static("request too large")))?;
         if query.len() < 12 {
-            return Err(SendFailure::Request("query shorter than DNS header".into()));
+            return Err(SendFailure::Request(RequestError::Static(
+                "query shorter than DNS header",
+            )));
         }
         let (mut send, mut recv) = self
             .inner
             .conn
             .open_bi()
             .await
-            .map_err(|err| SendFailure::Transport(format!("quic open_bi: {err}")))?;
+            .map_err(|err| SendFailure::Transport(classify_quic_error(&err)))?;
         // RFC 9250 §§4.2, 4.2.1: 2-byte length prefix and DNS Message ID = 0.
         {
             let [l0, l1] = len.to_be_bytes();
@@ -99,8 +99,9 @@ impl DoqClient {
                 .await
                 .map_err(|err| self.classify_write(err))?;
             send.finish()
-                .map_err(|_| SendFailure::Transport("connection closed".into()))?;
+                .map_err(|_| SendFailure::Transport("connection closed"))?;
         }
+        drop(send);
 
         let mut len_buf = [0u8; 2];
         recv.read_exact(&mut len_buf)
@@ -108,18 +109,20 @@ impl DoqClient {
             .map_err(|err| self.classify_read(err))?;
         let resp_len = usize::from(u16::from_be_bytes(len_buf));
         if resp_len < 12 {
-            let _ = send.reset(DOQ_PROTOCOL_ERROR.into());
-            return Err(SendFailure::Request(
-                "DoQ response shorter than header".into(),
-            ));
+            let _ = recv.stop(DOQ_PROTOCOL_ERROR.into());
+            return Err(SendFailure::Request(RequestError::Static(
+                "DoQ response shorter than header",
+            )));
         }
         let mut response = vec![0u8; resp_len];
         recv.read_exact(&mut response)
             .await
             .map_err(|err| self.classify_read(err))?;
         if response[..2] != [0, 0] {
-            let _ = send.reset(DOQ_PROTOCOL_ERROR.into());
-            return Err(SendFailure::Request("DoQ response ID not 0".into()));
+            let _ = recv.stop(DOQ_PROTOCOL_ERROR.into());
+            return Err(SendFailure::Request(RequestError::Static(
+                "DoQ response ID not 0",
+            )));
         }
         Ok(response)
     }
@@ -127,9 +130,9 @@ impl DoqClient {
     fn classify_write(&self, err: quinn::WriteError) -> SendFailure {
         match err {
             quinn::WriteError::Stopped(_) if self.inner.conn.close_reason().is_none() => {
-                SendFailure::Request("DoQ stream stopped".into())
+                SendFailure::Request(RequestError::Static("DoQ stream stopped"))
             }
-            _ => SendFailure::Transport("connection closed".into()),
+            _ => SendFailure::Transport("connection closed"),
         }
     }
 
@@ -138,12 +141,12 @@ impl DoqClient {
             quinn::ReadExactError::ReadError(quinn::ReadError::Reset(_))
                 if self.inner.conn.close_reason().is_none() =>
             {
-                SendFailure::Request("DoQ stream reset".into())
+                SendFailure::Request(RequestError::Static("DoQ stream reset"))
             }
             quinn::ReadExactError::FinishedEarly(_) if self.inner.conn.close_reason().is_none() => {
-                SendFailure::Request("truncated DoQ response".into())
+                SendFailure::Request(RequestError::Static("truncated DoQ response"))
             }
-            _ => SendFailure::Transport("connection closed".into()),
+            _ => SendFailure::Transport("connection closed"),
         }
     }
 }

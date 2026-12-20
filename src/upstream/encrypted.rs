@@ -332,11 +332,101 @@ impl Lease {
     }
 }
 
+#[derive(Debug, Clone, Copy)]
+pub(super) enum RequestError {
+    Static(&'static str),
+    HttpStatus(u16),
+}
+
+impl std::fmt::Display for RequestError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Static(msg) => f.write_str(msg),
+            Self::HttpStatus(code) => write!(f, "HTTP {code}"),
+        }
+    }
+}
+
 #[derive(Debug)]
 pub(super) enum SendFailure {
     Deadline,
-    Transport(String),
-    Request(String),
+    Transport(&'static str),
+    Request(RequestError),
+}
+
+/// Map TCP connect I/O errors to a fixed category without peer or local details.
+pub(super) fn classify_tcp_connect_error(err: &std::io::Error) -> &'static str {
+    use std::io::ErrorKind;
+    match err.kind() {
+        ErrorKind::ConnectionRefused => "connection refused",
+        ErrorKind::ConnectionReset
+        | ErrorKind::BrokenPipe
+        | ErrorKind::ConnectionAborted
+        | ErrorKind::UnexpectedEof => "connection closed",
+        ErrorKind::TimedOut => "connect timeout",
+        ErrorKind::AddrNotAvailable
+        | ErrorKind::NetworkUnreachable
+        | ErrorKind::HostUnreachable => "network unreachable",
+        _ => "tcp connect failed",
+    }
+}
+
+/// Map TLS handshake I/O errors to a fixed category so peer-supplied TLS
+/// names or certificate details can never enter logs or diagnostics.
+pub(super) fn classify_tls_io_error(err: &std::io::Error) -> &'static str {
+    if let Some(tls_err) = err
+        .get_ref()
+        .and_then(|inner| inner.downcast_ref::<rustls::Error>())
+    {
+        return classify_rustls_error(tls_err);
+    }
+    use std::io::ErrorKind;
+    match err.kind() {
+        ErrorKind::UnexpectedEof
+        | ErrorKind::ConnectionReset
+        | ErrorKind::BrokenPipe
+        | ErrorKind::ConnectionAborted => "tls handshake closed",
+        ErrorKind::TimedOut => "tls handshake timeout",
+        _ => "tls handshake failed",
+    }
+}
+
+fn classify_rustls_error(err: &rustls::Error) -> &'static str {
+    match err {
+        rustls::Error::InvalidCertificate(_) => "certificate rejected",
+        rustls::Error::NoApplicationProtocol => "tls alpn mismatch",
+        rustls::Error::AlertReceived(_) => "tls alert received",
+        _ => "tls handshake failed",
+    }
+}
+
+/// Map QUIC connection errors to a fixed category without retaining
+/// peer-supplied close reasons or certificate details from `TransportError`.
+pub(super) fn classify_quic_error(err: &quinn::ConnectionError) -> &'static str {
+    match err {
+        quinn::ConnectionError::TimedOut => "quic handshake timeout",
+        quinn::ConnectionError::VersionMismatch => "quic version mismatch",
+        quinn::ConnectionError::Reset => "quic connection reset",
+        quinn::ConnectionError::LocallyClosed
+        | quinn::ConnectionError::ConnectionClosed(_)
+        | quinn::ConnectionError::ApplicationClosed(_) => "connection closed",
+        quinn::ConnectionError::TransportError(te) => {
+            let code = u64::from(te.code);
+            if (0x0100..=0x01ff).contains(&code) {
+                // RFC 9001 §4.8: CRYPTO_ERROR = 0x0100 + TLS AlertDescription.
+                match code - 0x0100 {
+                    // bad_certificate(42)..=certificate_unknown(46), unknown_ca(48)
+                    42..=46 | 48 => "certificate rejected",
+                    // no_application_protocol(120)
+                    120 => "tls alpn mismatch",
+                    _ => "tls handshake failed",
+                }
+            } else {
+                "quic transport error"
+            }
+        }
+        quinn::ConnectionError::CidsExhausted => "quic connection failed",
+    }
 }
 
 pub struct Channel {
@@ -402,7 +492,7 @@ impl Channel {
                     }
                     return Ok(buffer);
                 }
-                Err(SendFailure::Request(err)) => return Err(err),
+                Err(SendFailure::Request(err)) => return Err(err.to_string()),
                 Err(SendFailure::Deadline) => {
                     let stale = !retried && lease.went_stale();
                     {
@@ -437,7 +527,7 @@ impl Channel {
                     let redial = lease.reused && !retried && budget_allows_redial(deadline);
                     self.state.lock().unwrap().fail(lease.generation, !redial);
                     if !redial {
-                        return Err(err);
+                        return Err(err.into());
                     }
                     // A concurrent query may already have invalidated or
                     // replaced this generation. Share its successor without
@@ -610,7 +700,7 @@ impl Channel {
                 }
                 Err(err) => {
                     log::debug!("upstream {}: dial {addr}: {err}", self.up.name);
-                    last_err = err;
+                    last_err = err.into();
                 }
             }
         }
@@ -675,7 +765,7 @@ async fn connect(
     tls: &Arc<rustls::ClientConfig>,
     addr: SocketAddr,
     deadline: Option<Instant>,
-) -> Result<(Connection, Arc<AtomicBool>), String> {
+) -> Result<(Connection, Arc<AtomicBool>), &'static str> {
     let limit = match deadline {
         Some(at) => CONNECT_TIMEOUT.min(at.saturating_duration_since(Instant::now())),
         None => CONNECT_TIMEOUT,
@@ -703,7 +793,7 @@ async fn connect(
     };
     tokio::time::timeout(limit, future)
         .await
-        .map_err(|_| "connect timeout".to_string())?
+        .map_err(|_| "connect timeout")?
 }
 
 #[cfg(test)]
@@ -740,7 +830,7 @@ mod tests {
         failures: Option<mpsc::UnboundedSender<oneshot::Sender<()>>>,
         silent: bool,
         silent_first: bool,
-        request_error: Option<String>,
+        request_error: Option<RequestError>,
         wrong_question: bool,
         closed: bool,
     }
@@ -770,7 +860,7 @@ mod tests {
                 )
             };
             if closed {
-                return Err(SendFailure::Transport("connection closed".into()));
+                return Err(SendFailure::Transport("connection closed"));
             }
             if silent {
                 return std::future::pending().await;
@@ -782,7 +872,7 @@ mod tests {
                 let (release, pending) = oneshot::channel();
                 failures.send(release).unwrap();
                 let _ = pending.await;
-                return Err(SendFailure::Transport("stale connection".into()));
+                return Err(SendFailure::Transport("stale connection"));
             }
             let mut reply = query.to_vec();
             if wrong_question {
@@ -1733,9 +1823,9 @@ mod tests {
                 .contains("still responsive")
         );
         start_query(&manager, None).await.unwrap().unwrap();
-        for error in ["busy", "HTTP 425 Too Early"] {
+        for error in [RequestError::Static("busy"), RequestError::HttpStatus(425)] {
             let manager = test_manager(MockState {
-                request_error: Some(error.into()),
+                request_error: Some(error),
                 ..MockState::default()
             })
             .await;
@@ -1743,24 +1833,6 @@ mod tests {
             assert!(start_query(&manager, None).await.unwrap().is_err());
             start_query(&manager, None).await.unwrap().unwrap();
         }
-    }
-
-    #[tokio::test]
-    async fn http_status_is_reported_without_echoing_a_private_response_body() {
-        let manager = test_manager(MockState {
-            request_error: Some("HTTP 401 Unauthorized".into()),
-            ..MockState::default()
-        })
-        .await;
-        let err = start_query(&Arc::new(manager), None)
-            .await
-            .unwrap()
-            .unwrap_err();
-        assert!(err.contains("401"), "{err}");
-        assert!(
-            !err.contains("private-id") && !err.contains("secret"),
-            "{err}"
-        );
     }
 
     #[tokio::test]
@@ -2092,6 +2164,35 @@ mod tests {
             .unwrap()
             .dangerous()
             .with_custom_certificate_verifier(Arc::new(TestCertVerifier))
+            .with_no_client_auth();
+        let mut server_cfg = rustls::ServerConfig::builder_with_provider(provider)
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .with_no_client_auth()
+            .with_single_cert(
+                vec![CertificateDer::from(TEST_CERT_DER)],
+                PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(TEST_KEY_DER)),
+            )
+            .unwrap();
+        if let Some(proto) = alpn {
+            server_cfg.alpn_protocols = vec![proto.to_vec()];
+        }
+        (Arc::new(client_cfg), Arc::new(server_cfg))
+    }
+
+    /// Build TLS configs using rustls's real WebPKI verifier trusting `TEST_CERT_DER`
+    /// (whose CN/SAN is `resolver.test`), so hostname mismatches produce real
+    /// `rustls::CertificateError::NotValidForNameContext` errors.
+    pub(super) fn test_tls_configs_strict(
+        alpn: Option<&[u8]>,
+    ) -> (Arc<rustls::ClientConfig>, Arc<rustls::ServerConfig>) {
+        let provider = Arc::new(crypto_provider());
+        let mut roots = rustls::RootCertStore::empty();
+        roots.add(CertificateDer::from(TEST_CERT_DER)).unwrap();
+        let client_cfg = rustls::ClientConfig::builder_with_provider(provider.clone())
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .with_root_certificates(roots)
             .with_no_client_auth();
         let mut server_cfg = rustls::ServerConfig::builder_with_provider(provider)
             .with_safe_default_protocol_versions()
