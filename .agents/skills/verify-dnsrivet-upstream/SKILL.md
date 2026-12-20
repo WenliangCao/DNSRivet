@@ -46,7 +46,7 @@ packet delivery, TLS implementation internals and remote resolvers.
 
 ## Maintenance
 
-Last checked against `f8b1ba2` on macOS with huacnlee/cargo 0.103.0-3.
+Last checked against 57bcf69 on macOS with huacnlee/cargo 0.103.0-3.
 If a check fails, replay the failing trace on unmodified production code.
 Compare the oracle with the protocol and the documented bounds. Preserve a
 real counterexample. If behavior intentionally changes, update the oracle,
