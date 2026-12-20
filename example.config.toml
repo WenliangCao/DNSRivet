@@ -6,6 +6,9 @@ log_level = "info"   # debug | info | warn | error
 log_path = ""        # empty = stderr (launchd redirects it to a file)
 cache_enable = true
 cache_size = 4096 # Maximum 16384 entries; responses larger than 4096 bytes are not cached.
+# Optional local Unix control socket in foreground mode (managed service binds
+# /Library/Application Support/DNSRivet/control.sock with mode 0600).
+# control_socket = "/tmp/dnsrivet.sock"
 
 # Optional split DNS negative TTL cap in seconds (0..600). Omit to preserve TTLs.
 # split_negative_ttl = 5

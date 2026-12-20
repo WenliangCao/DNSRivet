@@ -6,12 +6,15 @@ mod network;
 pub(crate) use network::Route;
 
 use crate::config::{Config, SplitRule, SplitTarget};
+use crate::control::{self, Controller, StatusSnapshot};
+use crate::metrics::Metrics;
 use crate::osdns::ScopedRoute;
 use crate::upstream::Manager;
 use crate::wire;
 use bytes::Bytes;
 use cache::Cache;
 use std::net::{IpAddr, SocketAddr};
+use std::path::PathBuf;
 use std::pin::Pin;
 use std::sync::Arc;
 #[cfg(test)]
@@ -58,7 +61,11 @@ pub(crate) fn scoped_routes(config: &Config) -> Result<Vec<crate::osdns::ScopedR
     )
 }
 
-pub async fn serve(config: Config, managed: bool) -> Result<(), String> {
+pub async fn serve(
+    config: Config,
+    control_socket: Option<PathBuf>,
+    managed: bool,
+) -> Result<(), String> {
     // Take one baseline for both startup lookup and subsequent change detection.
     let route = Route::current();
     let (system_fallback, saved) =
@@ -95,6 +102,9 @@ pub async fn serve(config: Config, managed: bool) -> Result<(), String> {
         rules: config.split_dns,
         rule_index,
         inflight: Arc::new(Semaphore::new(MAX_INFLIGHT)),
+        metrics: Arc::new(Metrics::new()),
+        managed,
+        cache_enabled: config.service.cache_enable,
     });
     let tcp_connections = Arc::new(Semaphore::new(MAX_TCP_CONNECTIONS));
 
@@ -109,6 +119,25 @@ pub async fn serve(config: Config, managed: bool) -> Result<(), String> {
         tokio::spawn(udp_loop(Arc::new(udp), resolver.clone()));
         tokio::spawn(tcp_loop(tcp, resolver.clone(), tcp_connections.clone()));
     }
+
+    let effective_socket = control_socket
+        .or_else(|| config.service.control_socket.map(PathBuf::from))
+        .or_else(|| managed.then(|| PathBuf::from(control::DEFAULT_SOCKET_PATH)));
+    let _socket_guard = if let Some(path) = effective_socket {
+        match control::bind(&path) {
+            Ok((listener, guard)) => {
+                log::info!("control socket listening on {}", path.display());
+                tokio::spawn(control::serve(listener, resolver.clone()));
+                Some(guard)
+            }
+            Err(err) => {
+                log::warn!("control socket disabled: {err}");
+                None
+            }
+        }
+    } else {
+        None
+    };
 
     // The takeover watchdog only makes sense with a loopback:53 listener
     // (service mode). Its gate — backup, marker, root — is re-evaluated on
@@ -272,6 +301,35 @@ struct Resolver {
     rules: Vec<SplitRule>,
     rule_index: wire::SuffixTable,
     inflight: Arc<Semaphore>,
+    metrics: Arc<Metrics>,
+    managed: bool,
+    cache_enabled: bool,
+}
+
+impl Controller for Resolver {
+    fn snapshot(&self) -> StatusSnapshot {
+        let (cache_entries, cache_capacity) = self.cache.len_and_capacity();
+        let scoped_routes = self.manager.scoped.as_ref().map_or(0, |s| s.borrow().len());
+        StatusSnapshot {
+            version: env!("CARGO_PKG_VERSION"),
+            cache_enabled: self.cache_enabled,
+            cache_entries,
+            cache_capacity,
+            fallback_active: self.manager.fallback_active(),
+            split_rules: self.rules.len(),
+            scoped_routes,
+            metrics: self.metrics.snapshot(),
+            upstreams: self.manager.upstream_snapshots(),
+        }
+    }
+
+    fn flush_cache(&self) -> usize {
+        let removed = self.cache.clear();
+        if self.managed {
+            self.flush.notify_one();
+        }
+        removed
+    }
 }
 
 impl Resolver {
@@ -338,6 +396,7 @@ async fn udp_loop(sock: Arc<UdpSocket>, resolver: Arc<Resolver>) {
             if !(12..=MAX_QUERY_SIZE).contains(&n) || buf[2] & 0x80 != 0 {
                 continue;
             }
+            Metrics::inc(&resolver.metrics.queries_udp);
             let query = &buf[..n];
             let Resolver {
                 cache,
@@ -353,6 +412,7 @@ async fn udp_loop(sock: Arc<UdpSocket>, resolver: Arc<Resolver>) {
                 query,
                 false,
                 &mut response,
+                Some(&resolver.metrics),
             );
             // Inline replies need no task or forwarding slot. A blocked send
             // must take the same bounded path as a miss before we spawn it.
@@ -363,6 +423,7 @@ async fn udp_loop(sock: Arc<UdpSocket>, resolver: Arc<Resolver>) {
                 }
             }
             let Ok(permit) = resolver.inflight.clone().try_acquire_owned() else {
+                Metrics::inc(&resolver.metrics.dropped_inflight);
                 if warning_due(&mut last_warning) {
                     log::warn!("dropping query: {MAX_INFLIGHT} already in flight");
                 }
@@ -381,7 +442,13 @@ async fn udp_loop(sock: Arc<UdpSocket>, resolver: Arc<Resolver>) {
             let resolver = resolver.clone();
             tokio::spawn(async move {
                 let response = miss
-                    .forward(&resolver.manager, &resolver.cache, &query, false)
+                    .forward_with_metrics(
+                        &resolver.manager,
+                        &resolver.cache,
+                        &query,
+                        false,
+                        Some(&resolver.metrics),
+                    )
                     .await;
                 let _ = sock.send_to(&response, peer).await;
                 drop(permit);
@@ -535,6 +602,7 @@ async fn serve_tcp(
     let mut frame = Vec::new();
     let mut write_permits = Vec::new();
     let lookup_tcp = |query: &[u8], response: &mut Vec<u8>| {
+        Metrics::inc(&resolver.metrics.queries_tcp);
         lookup_indexed(
             &resolver.manager,
             &resolver.cache,
@@ -543,6 +611,7 @@ async fn serve_tcp(
             query,
             true,
             response,
+            Some(&resolver.metrics),
         )
     };
     let mut reading = true;
@@ -588,7 +657,13 @@ async fn serve_tcp(
                     let resolver = resolver.clone();
                     pending.spawn(async move {
                         let reply = miss
-                            .forward(&resolver.manager, &resolver.cache, &query, true)
+                            .forward_with_metrics(
+                                &resolver.manager,
+                                &resolver.cache,
+                                &query,
+                                true,
+                                Some(&resolver.metrics),
+                            )
                             .await;
                         (tcp_frame(&query, reply), permit)
                     });
@@ -731,9 +806,12 @@ fn lookup(
     client_tcp: bool,
     response: &mut Vec<u8>,
 ) -> Option<Miss> {
-    lookup_indexed(manager, cache, rules, None, query, client_tcp, response)
+    lookup_indexed(
+        manager, cache, rules, None, query, client_tcp, response, None,
+    )
 }
 
+#[allow(clippy::too_many_arguments)]
 fn lookup_indexed(
     manager: &Manager,
     cache: &Cache,
@@ -742,8 +820,12 @@ fn lookup_indexed(
     query: &[u8],
     client_tcp: bool,
     response: &mut Vec<u8>,
+    metrics: Option<&Metrics>,
 ) -> Option<Miss> {
     if wire::is_multi_question_query(query) {
+        if let Some(m) = metrics {
+            Metrics::inc(&m.local_errors);
+        }
         *response = formerr(query);
         return None;
     }
@@ -752,7 +834,15 @@ fn lookup_indexed(
         if let Some(parsed) = &meta
             && cached_reply(cache, parsed, query, client_tcp, response)
         {
+            if let Some(m) = metrics {
+                Metrics::inc(&m.cache_hits);
+            }
             return None;
+        }
+        if meta.is_some()
+            && let Some(m) = metrics
+        {
+            Metrics::inc(&m.cache_misses);
         }
         return Some(Miss {
             generation: cache.generation(),
@@ -769,12 +859,23 @@ fn lookup_indexed(
             || wire::match_qname_suffix(qname, rules),
             |table| table.match_qname(qname),
         ) {
+            if let Some(m) = metrics {
+                Metrics::inc(&m.split_manual);
+            }
             Destination::Manual(rules[i].target)
         } else if let Some(active) = &manager.scoped {
             match scoped_route_for_qname(query, qname, &active.borrow()) {
-                Ok(Some(route)) => Destination::Scoped(Box::new(route.clone())),
+                Ok(Some(route)) => {
+                    if let Some(m) = metrics {
+                        Metrics::inc(&m.split_scoped);
+                    }
+                    Destination::Scoped(Box::new(route.clone()))
+                }
                 Ok(None) => Destination::Default,
                 Err(rcode) => {
+                    if let Some(m) = metrics {
+                        Metrics::inc(&m.local_errors);
+                    }
                     *response = wire::error_response(query, rcode);
                     return None;
                 }
@@ -786,12 +887,23 @@ fn lookup_indexed(
         || wire::match_domain_suffix(query, rules),
         |table| table.match_query(query),
     ) {
+        if let Some(m) = metrics {
+            Metrics::inc(&m.split_manual);
+        }
         Destination::Manual(rules[i].target)
     } else if let Some(active) = &manager.scoped {
         match scoped_route(query, &active.borrow()) {
-            Ok(Some(route)) => Destination::Scoped(Box::new(route.clone())),
+            Ok(Some(route)) => {
+                if let Some(m) = metrics {
+                    Metrics::inc(&m.split_scoped);
+                }
+                Destination::Scoped(Box::new(route.clone()))
+            }
             Ok(None) => Destination::Default,
             Err(rcode) => {
+                if let Some(m) = metrics {
+                    Metrics::inc(&m.local_errors);
+                }
                 *response = wire::error_response(query, rcode);
                 return None;
             }
@@ -806,7 +918,15 @@ fn lookup_indexed(
     if let Some(parsed) = &meta
         && cached_reply(cache, parsed, query, client_tcp, response)
     {
+        if let Some(m) = metrics {
+            Metrics::inc(&m.cache_hits);
+        }
         return None;
+    }
+    if meta.is_some()
+        && let Some(m) = metrics
+    {
+        Metrics::inc(&m.cache_misses);
     }
     Some(Miss {
         generation: cache.generation(),
@@ -863,6 +983,7 @@ async fn resolve_query(
 }
 
 impl Miss {
+    #[cfg(test)]
     async fn forward(
         &self,
         manager: &Manager,
@@ -870,10 +991,23 @@ impl Miss {
         query: &Bytes,
         client_tcp: bool,
     ) -> Vec<u8> {
+        self.forward_with_metrics(manager, cache, query, client_tcp, None)
+            .await
+    }
+
+    async fn forward_with_metrics(
+        &self,
+        manager: &Manager,
+        cache: &Cache,
+        query: &Bytes,
+        client_tcp: bool,
+        metrics: Option<&Metrics>,
+    ) -> Vec<u8> {
         let _fill = match self.meta.as_ref().map(|meta| cache.begin_fill(meta)) {
             Some(Err(wait)) => {
                 if let Some(reply) =
-                    Box::pin(self.wait_for_fill(manager, cache, query, client_tcp, wait)).await
+                    Box::pin(self.wait_for_fill(manager, cache, query, client_tcp, wait, metrics))
+                        .await
                 {
                     return reply;
                 }
@@ -883,11 +1017,21 @@ impl Miss {
         };
         let answer = match &self.target {
             Destination::Default if manager.scoped.is_none() => {
-                manager.forward_answer(query, client_tcp).await
+                let ans = manager.forward_answer(query, client_tcp).await;
+                if ans.as_ref().is_some_and(|a| !a.cacheable)
+                    && manager.fallback_active()
+                    && let Some(m) = metrics
+                {
+                    Metrics::inc(&m.system_fallback);
+                }
+                ans
             }
             _ => Box::pin(self.forward_non_default(manager, cache, query, client_tcp)).await,
         };
         let Some(mut answer) = answer else {
+            if let Some(m) = metrics {
+                Metrics::inc(&m.local_errors);
+            }
             return wire::servfail_response(query);
         };
         if self.target != Destination::Default
@@ -915,6 +1059,7 @@ impl Miss {
         query: &Bytes,
         client_tcp: bool,
         mut wait: tokio::sync::watch::Receiver<()>,
+        metrics: Option<&Metrics>,
     ) -> Option<Vec<u8>> {
         let _ = tokio::time::timeout(FILL_WAIT, wait.changed()).await;
         // A route may have changed while this query was asleep. Only
@@ -934,6 +1079,9 @@ impl Miss {
         if let Some(meta) = &self.meta
             && cached_reply(cache, meta, query, client_tcp, &mut reply)
         {
+            if let Some(m) = metrics {
+                Metrics::inc(&m.cache_coalesced);
+            }
             return Some(reply);
         }
         None
@@ -1045,6 +1193,9 @@ mod tests {
             rules: vec![],
             rule_index: wire::SuffixTable::new(&[] as &[&str]),
             inflight,
+            metrics: Arc::new(Metrics::new()),
+            managed: false,
+            cache_enabled: true,
         })
     }
 
@@ -2260,6 +2411,9 @@ mod tests {
             rules: config.split_dns,
             rule_index,
             inflight: Arc::new(Semaphore::new(1)),
+            metrics: Arc::new(Metrics::new()),
+            managed: false,
+            cache_enabled: true,
         };
         let hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let task = tokio::spawn(counting_responder(server, 0, 60, hits.clone()));

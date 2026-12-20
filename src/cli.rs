@@ -13,6 +13,8 @@ COMMANDS:
     stop         Stop the service and restore system DNS
     restart      Restart the service, optionally installing a new config
     status       Show service and DNS health
+    stats        Show live daemon telemetry (cache, upstreams, routes)
+    cache flush  Flush the running daemon's DNS cache
     doctor       Inspect macOS DNS and probe each upstream (installed config or -c PATH)
     uninstall    Remove the service and restore system DNS
     config init  Write a TOML config from command-line options
@@ -24,6 +26,9 @@ OPTIONS:
     -c, --config <PATH>       Config file (default: ./dnsrivet.toml, then
                               /Library/Application Support/DNSRivet/config.toml)
     -v, --verbose             Debug logging for foreground mode
+        --control-socket <P>  Enable local Unix control socket in `run` mode
+        --socket <PATH>       Control socket path for stats / cache flush
+        --json                JSON output for `stats`
     -h, --help                Show this help
 
 QUICK CONFIG OPTIONS (run, start, restart, config init):
@@ -59,6 +64,7 @@ pub enum Command {
     Run {
         config: Option<PathBuf>,
         verbose: bool,
+        control_socket: Option<PathBuf>,
         quick: QuickArgs,
     },
     Start {
@@ -71,6 +77,13 @@ pub enum Command {
         quick: QuickArgs,
     },
     Status,
+    Stats {
+        socket: Option<PathBuf>,
+        json: bool,
+    },
+    CacheFlush {
+        socket: Option<PathBuf>,
+    },
     Doctor {
         config: Option<PathBuf>,
     },
@@ -106,8 +119,11 @@ where
     let mut positionals = Vec::new();
     let mut config: Option<PathBuf> = None;
     let mut output: Option<PathBuf> = None;
+    let mut socket: Option<PathBuf> = None;
+    let mut control_socket: Option<PathBuf> = None;
     let mut verbose = false;
     let mut force = false;
+    let mut json = false;
     let mut quick = QuickArgs::default();
 
     while let Some(arg) = parser.next()? {
@@ -115,6 +131,8 @@ where
             Value(value) => positionals.push(value.string()?),
             Short('c') | Long("config") => config = Some(PathBuf::from(parser.value()?)),
             Short('o') | Long("output") => output = Some(PathBuf::from(parser.value()?)),
+            Long("socket") => socket = Some(PathBuf::from(parser.value()?)),
+            Long("control-socket") => control_socket = Some(PathBuf::from(parser.value()?)),
             Short('v') | Long("verbose") => verbose = true,
             Short('h') | Long("help") => return Ok(Command::Help),
             Long("listen") => quick.listeners.push(parser.value()?.string()?),
@@ -128,6 +146,7 @@ where
             }
             Long("no-cache") => quick.no_cache = true,
             Long("force") => force = true,
+            Long("json") => json = true,
             _ => return Err(arg.unexpected()),
         }
     }
@@ -141,20 +160,46 @@ where
     }
 
     let no_options = |command| {
-        if config.is_some() || output.is_some() || verbose || force || !quick.is_empty() {
+        if config.is_some()
+            || output.is_some()
+            || socket.is_some()
+            || control_socket.is_some()
+            || verbose
+            || force
+            || json
+            || !quick.is_empty()
+        {
             Err(custom("this command does not accept options"))
         } else {
             Ok(command)
         }
     };
     let check_options = |name: &str| {
-        if output.is_some() || force {
+        if output.is_some() || force || socket.is_some() || json {
             return Err(custom(&format!(
-                "{name} does not accept --output or --force"
+                "{name} does not accept --output, --force, --socket, or --json"
             )));
         }
-        if verbose && name != "run" {
-            return Err(custom(&format!("{name} does not accept --verbose")));
+        if (verbose || control_socket.is_some()) && name != "run" {
+            return Err(custom(&format!(
+                "{name} does not accept --verbose or --control-socket"
+            )));
+        }
+        Ok(())
+    };
+    let check_control_options = |name: &str, allow_json: bool| {
+        if config.is_some()
+            || output.is_some()
+            || control_socket.is_some()
+            || verbose
+            || force
+            || !quick.is_empty()
+            || (json && !allow_json)
+        {
+            return Err(custom(&format!(
+                "{name} only accepts --socket{}",
+                if allow_json { " and --json" } else { "" }
+            )));
         }
         Ok(())
     };
@@ -173,6 +218,7 @@ where
                 "run" => Command::Run {
                     config,
                     verbose,
+                    control_socket,
                     quick,
                 },
                 "start" => Command::Start { config, quick },
@@ -180,8 +226,17 @@ where
                 _ => unreachable!(),
             })
         }
+        (Some("stats"), None) => {
+            check_control_options("stats", true)?;
+            Ok(Command::Stats { socket, json })
+        }
+        (Some("cache"), Some("flush")) => {
+            check_control_options("cache flush", false)?;
+            Ok(Command::CacheFlush { socket })
+        }
+        (Some("cache"), None) => Err(custom("cache requires flush")),
         (Some("config"), Some("init")) => {
-            if config.is_some() || verbose {
+            if config.is_some() || verbose || socket.is_some() || control_socket.is_some() || json {
                 return Err(custom("config init does not accept --config or --verbose"));
             }
             require_upstream_if_quick(&quick)?;
@@ -350,5 +405,33 @@ mod tests {
             quick.split_dns,
             vec!["corp.internal=10.0.0.53", "home.arpa=system"]
         );
+    }
+
+    #[test]
+    fn parses_control_socket_commands() {
+        let cmd = parse_args(["stats", "--json", "--socket", "/tmp/dr.sock"]).unwrap();
+        let Command::Stats { socket, json } = cmd else {
+            panic!("expected stats command");
+        };
+        assert!(json);
+        assert_eq!(socket, Some(PathBuf::from("/tmp/dr.sock")));
+
+        let cmd = parse_args(["cache", "flush", "--socket", "/tmp/dr.sock"]).unwrap();
+        assert!(matches!(cmd, Command::CacheFlush { socket: Some(_) }));
+
+        let cmd = parse_args([
+            "run",
+            "--config",
+            "dnsrivet.toml",
+            "--control-socket",
+            "/tmp/dr.sock",
+        ])
+        .unwrap();
+        let Command::Run { control_socket, .. } = cmd else {
+            panic!("expected run command");
+        };
+        assert_eq!(control_socket, Some(PathBuf::from("/tmp/dr.sock")));
+
+        assert!(parse_args(["reload"]).is_err());
     }
 }

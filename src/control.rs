@@ -1,0 +1,409 @@
+//! Minimal local Unix domain socket control plane (`stats`, `cache flush`).
+//!
+//! - Managed service binds `/Library/Application Support/DNSRivet/control.sock`
+//!   with mode `0600` (root-only, zero non-privileged attack surface).
+//! - Exposes only aggregate counters, upstream health, and route counts — never
+//!   queried domain names or private endpoint URLs.
+//! - Zero external dependencies and zero idle wakeups (kqueue `accept`).
+
+use crate::metrics::Snapshot as MetricsSnapshot;
+use crate::upstream::UpstreamSnapshot;
+use std::io::{BufRead, BufReader, Read, Write};
+use std::os::unix::fs::{FileTypeExt, PermissionsExt};
+use std::os::unix::net::UnixStream as StdUnixStream;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::Duration;
+use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader as TokioBufReader};
+use tokio::net::{UnixListener, UnixStream};
+use tokio::sync::Semaphore;
+
+pub const DEFAULT_SOCKET_PATH: &str = "/Library/Application Support/DNSRivet/control.sock";
+const MAX_CONTROL_CONNS: usize = 8;
+const MAX_CMD_LEN: usize = 256;
+const IO_TIMEOUT: Duration = Duration::from_secs(5);
+const CLIENT_TIMEOUT: Duration = Duration::from_secs(2);
+
+pub struct StatusSnapshot {
+    pub version: &'static str,
+    pub cache_enabled: bool,
+    pub cache_entries: usize,
+    pub cache_capacity: usize,
+    pub fallback_active: bool,
+    pub split_rules: usize,
+    pub scoped_routes: usize,
+    pub metrics: MetricsSnapshot,
+    pub upstreams: Vec<UpstreamSnapshot>,
+}
+
+pub trait Controller: Send + Sync + 'static {
+    fn snapshot(&self) -> StatusSnapshot;
+    fn flush_cache(&self) -> usize;
+}
+
+pub struct SocketGuard {
+    path: PathBuf,
+}
+
+impl Drop for SocketGuard {
+    fn drop(&mut self) {
+        if let Ok(meta) = std::fs::symlink_metadata(&self.path)
+            && meta.file_type().is_socket()
+        {
+            let _ = std::fs::remove_file(&self.path);
+        }
+    }
+}
+
+pub fn bind(path: &Path) -> Result<(UnixListener, SocketGuard), String> {
+    if let Some(parent) = path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        std::fs::create_dir_all(parent)
+            .map_err(|e| format!("create control socket directory {}: {e}", parent.display()))?;
+    }
+    if let Ok(meta) = std::fs::symlink_metadata(path) {
+        if meta.file_type().is_socket() {
+            std::fs::remove_file(path)
+                .map_err(|e| format!("remove stale control socket {}: {e}", path.display()))?;
+        } else {
+            return Err(format!(
+                "refusing to replace non-socket path at {}",
+                path.display()
+            ));
+        }
+    }
+    let listener = UnixListener::bind(path)
+        .map_err(|e| format!("bind control socket {}: {e}", path.display()))?;
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600)).map_err(|e| {
+        let _ = std::fs::remove_file(path);
+        format!("secure control socket {}: {e}", path.display())
+    })?;
+    Ok((
+        listener,
+        SocketGuard {
+            path: path.to_path_buf(),
+        },
+    ))
+}
+
+pub async fn serve(listener: UnixListener, controller: Arc<dyn Controller>) {
+    let permits = Arc::new(Semaphore::new(MAX_CONTROL_CONNS));
+    loop {
+        let Ok((stream, _)) = listener.accept().await else {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            continue;
+        };
+        let Ok(permit) = permits.clone().try_acquire_owned() else {
+            continue;
+        };
+        let controller = controller.clone();
+        tokio::spawn(async move {
+            let _permit = permit;
+            let _ =
+                tokio::time::timeout(IO_TIMEOUT, handle_conn(stream, controller.as_ref())).await;
+        });
+    }
+}
+
+async fn handle_conn(mut stream: UnixStream, controller: &dyn Controller) -> std::io::Result<()> {
+    let (read_half, mut write_half) = stream.split();
+    let mut reader = TokioBufReader::new(read_half);
+    let mut line = String::new();
+    let mut total = 0usize;
+    loop {
+        let mut chunk = Vec::new();
+        let n = reader.read_until(b'\n', &mut chunk).await?;
+        if n == 0 {
+            break;
+        }
+        total += n;
+        if total > MAX_CMD_LEN {
+            write_half.write_all(b"ERR command too long\n").await?;
+            return Ok(());
+        }
+        line.push_str(&String::from_utf8_lossy(&chunk));
+        if line.ends_with('\n') {
+            break;
+        }
+    }
+    let reply = match line.trim() {
+        "STATS" => format!("OK\n{}", format_stats_text(&controller.snapshot())),
+        "STATS JSON" => format!("OK\n{}\n", format_stats_json(&controller.snapshot())),
+        "SUMMARY" => format!("OK\n{}\n", format_summary_line(&controller.snapshot())),
+        "FLUSH" => {
+            let removed = controller.flush_cache();
+            format!("OK flushed {removed} cache entry(ies)\n")
+        }
+        _ => "ERR unknown command\n".into(),
+    };
+    write_half.write_all(reply.as_bytes()).await?;
+    write_half.shutdown().await
+}
+
+fn send_command(socket: &Path, command: &str) -> Result<String, String> {
+    let mut stream = StdUnixStream::connect(socket).map_err(|e| {
+        format!(
+            "cannot connect to control socket {} ({e}); is DNSRivet running?",
+            socket.display()
+        )
+    })?;
+    let _ = stream.set_read_timeout(Some(CLIENT_TIMEOUT));
+    let _ = stream.set_write_timeout(Some(CLIENT_TIMEOUT));
+    stream
+        .write_all(format!("{command}\n").as_bytes())
+        .map_err(|e| format!("write control request: {e}"))?;
+    let mut reader = BufReader::new(stream);
+    let mut header = String::new();
+    reader
+        .read_line(&mut header)
+        .map_err(|e| format!("read control response: {e}"))?;
+    let header = header.trim_end_matches(['\r', '\n']);
+    if let Some(err) = header.strip_prefix("ERR ") {
+        return Err(err.to_owned());
+    }
+    if header == "OK" {
+        let mut body = String::new();
+        reader
+            .take(256 * 1024)
+            .read_to_string(&mut body)
+            .map_err(|e| format!("read control body: {e}"))?;
+        return Ok(body.trim_end_matches('\n').to_owned());
+    }
+    if let Some(rest) = header.strip_prefix("OK ") {
+        return Ok(rest.to_owned());
+    }
+    Err("invalid response from control socket".into())
+}
+
+pub fn request_stats(socket: Option<&Path>, json: bool) -> Result<String, String> {
+    let path = socket.unwrap_or_else(|| Path::new(DEFAULT_SOCKET_PATH));
+    send_command(path, if json { "STATS JSON" } else { "STATS" })
+}
+
+pub fn request_flush(socket: Option<&Path>) -> Result<String, String> {
+    let path = socket.unwrap_or_else(|| Path::new(DEFAULT_SOCKET_PATH));
+    send_command(path, "FLUSH")
+}
+
+pub fn try_summary(socket: Option<&Path>) -> Option<String> {
+    let path = socket.unwrap_or_else(|| Path::new(DEFAULT_SOCKET_PATH));
+    send_command(path, "SUMMARY").ok()
+}
+
+fn format_summary_line(s: &StatusSnapshot) -> String {
+    let m = &s.metrics;
+    format!(
+        "runtime: up {}s, {} queries (cache {:.1}% hit, {}/{} entries)",
+        m.uptime_secs,
+        m.total_queries(),
+        m.cache_hit_rate_pct(),
+        s.cache_entries,
+        s.cache_capacity,
+    )
+}
+
+fn format_stats_text(s: &StatusSnapshot) -> String {
+    let m = &s.metrics;
+    let mut out = String::new();
+    out.push_str(&format!(
+        "DNSRivet {} (uptime {}s)\n",
+        s.version, m.uptime_secs
+    ));
+    out.push_str(&format!(
+        "Queries      {} total ({} UDP, {} TCP, {} local errors, {} dropped)\n",
+        m.total_queries(),
+        m.queries_udp,
+        m.queries_tcp,
+        m.local_errors,
+        m.dropped_inflight,
+    ));
+    if s.cache_enabled {
+        out.push_str(&format!(
+            "Cache        {}/{} entries, {:.1}% hit ({} hits, {} misses, {} coalesced)\n",
+            s.cache_entries,
+            s.cache_capacity,
+            m.cache_hit_rate_pct(),
+            m.cache_hits,
+            m.cache_misses,
+            m.cache_coalesced,
+        ));
+    } else {
+        out.push_str("Cache        disabled\n");
+    }
+    out.push_str(&format!(
+        "Routing      {} manual split rule(s) ({} hits), {} scoped route(s) ({} hits), fallback {} ({} queries)\n",
+        s.split_rules,
+        m.split_manual,
+        s.scoped_routes,
+        m.split_scoped,
+        if s.fallback_active { "active" } else { "standby" },
+        m.system_fallback,
+    ));
+    out.push_str("Upstreams:\n");
+    for up in &s.upstreams {
+        out.push_str(&format!(
+            "  {:<18} {:<6} {:<9} ok={} err={} servfail={}\n",
+            up.name, up.proto, up.state, up.ok, up.err, up.servfail
+        ));
+    }
+    out
+}
+
+fn json_escape(s: &str) -> String {
+    let mut out = String::with_capacity(s.len() + 2);
+    out.push('"');
+    for ch in s.chars() {
+        match ch {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if (c as u32) < 0x20 => out.push_str(&format!("\\u{:04x}", c as u32)),
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+    out
+}
+
+fn format_stats_json(s: &StatusSnapshot) -> String {
+    let m = &s.metrics;
+    let mut ups = String::from("[");
+    for (i, up) in s.upstreams.iter().enumerate() {
+        if i > 0 {
+            ups.push(',');
+        }
+        ups.push_str(&format!(
+            "{{\"name\":{},\"proto\":{},\"state\":{},\"ok\":{},\"err\":{},\"servfail\":{}}}",
+            json_escape(&up.name),
+            json_escape(up.proto),
+            json_escape(up.state),
+            up.ok,
+            up.err,
+            up.servfail,
+        ));
+    }
+    ups.push(']');
+    format!(
+        "{{\"version\":{},\"uptime_secs\":{},\"queries\":{{\"total\":{},\"udp\":{},\"tcp\":{},\"local_errors\":{},\"dropped_inflight\":{}}},\"cache\":{{\"enabled\":{},\"entries\":{},\"capacity\":{},\"hits\":{},\"misses\":{},\"hit_rate_pct\":{:.2},\"coalesced\":{}}},\"routing\":{{\"split_rules\":{},\"split_manual\":{},\"scoped_routes\":{},\"split_scoped\":{},\"fallback_active\":{},\"system_fallback\":{}}},\"upstreams\":{}}}",
+        json_escape(s.version),
+        m.uptime_secs,
+        m.total_queries(),
+        m.queries_udp,
+        m.queries_tcp,
+        m.local_errors,
+        m.dropped_inflight,
+        s.cache_enabled,
+        s.cache_entries,
+        s.cache_capacity,
+        m.cache_hits,
+        m.cache_misses,
+        m.cache_hit_rate_pct(),
+        m.cache_coalesced,
+        s.split_rules,
+        m.split_manual,
+        s.scoped_routes,
+        m.split_scoped,
+        s.fallback_active,
+        m.system_fallback,
+        ups,
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    struct DummyController {
+        flushes: AtomicUsize,
+    }
+
+    impl Controller for DummyController {
+        fn snapshot(&self) -> StatusSnapshot {
+            StatusSnapshot {
+                version: "test",
+                cache_enabled: true,
+                cache_entries: 12,
+                cache_capacity: 4096,
+                fallback_active: false,
+                split_rules: 1,
+                scoped_routes: 0,
+                metrics: crate::metrics::Metrics::new().snapshot(),
+                upstreams: vec![UpstreamSnapshot {
+                    name: "up0".into(),
+                    proto: "doh",
+                    state: "warm",
+                    ok: 7,
+                    err: 1,
+                    servfail: 0,
+                }],
+            }
+        }
+
+        fn flush_cache(&self) -> usize {
+            self.flushes.fetch_add(1, Ordering::Relaxed);
+            12
+        }
+    }
+
+    #[tokio::test]
+    async fn control_socket_uses_0600_and_serves_stats_and_flush() {
+        let stamp = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_micros()
+            % 1_000_000;
+        let sock_path =
+            std::env::temp_dir().join(format!("dr-{}-{stamp}.sock", std::process::id()));
+        let (listener, guard) = bind(&sock_path).unwrap();
+        let mode = std::fs::symlink_metadata(&sock_path)
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(mode, 0o600, "control socket must be strictly 0600");
+
+        let ctrl = Arc::new(DummyController {
+            flushes: AtomicUsize::new(0),
+        });
+        let server = tokio::spawn(serve(listener, ctrl.clone()));
+
+        let path = sock_path.clone();
+        let stats = tokio::task::spawn_blocking(move || request_stats(Some(&path), false))
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(stats.contains("12/4096 entries") && stats.contains("up0"));
+
+        let path = sock_path.clone();
+        let json = tokio::task::spawn_blocking(move || request_stats(Some(&path), true))
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(json.contains("\"entries\":12") && json.contains("\"ok\":7"));
+
+        let path = sock_path.clone();
+        let flushed = tokio::task::spawn_blocking(move || request_flush(Some(&path)))
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(flushed.contains("flushed 12"));
+        assert_eq!(ctrl.flushes.load(Ordering::Relaxed), 1);
+
+        // Unknown command (including removed RELOAD) must return ERR.
+        let path = sock_path.clone();
+        let err = tokio::task::spawn_blocking(move || send_command(&path, "RELOAD"))
+            .await
+            .unwrap()
+            .unwrap_err();
+        assert!(err.contains("unknown command"));
+
+        server.abort();
+        drop(guard);
+        assert!(!sock_path.exists());
+    }
+}

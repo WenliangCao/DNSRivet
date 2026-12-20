@@ -722,6 +722,20 @@ impl Channel {
             taken,
         })
     }
+
+    pub fn status(&self) -> &'static str {
+        let state = self.state.lock().unwrap();
+        if state.exchange.is_some() && state.alive.load(Ordering::Acquire) {
+            "warm"
+        } else if state
+            .cooldown_until
+            .is_some_and(|until| until > Instant::now())
+        {
+            "cooldown"
+        } else {
+            "idle"
+        }
+    }
 }
 
 async fn within<T>(

@@ -7,8 +7,10 @@ use std::process::ExitCode;
 mod atomic_file;
 mod cli;
 mod config;
+mod control;
 mod doctor;
 mod logger;
+mod metrics;
 mod osdns;
 mod probe;
 mod proxy;
@@ -49,8 +51,9 @@ fn main() -> ExitCode {
         cli::Command::Run {
             config,
             verbose,
+            control_socket,
             quick,
-        } => run(config, verbose, quick),
+        } => run(config, verbose, control_socket, quick),
         cli::Command::Start { config, quick } => service_result(
             generated_text(&quick).and_then(|generated| service::start(config, generated)),
         ),
@@ -60,6 +63,12 @@ fn main() -> ExitCode {
         ),
         cli::Command::Doctor { config } => service_result(doctor::run(config)),
         cli::Command::Status => service_result(service::status()),
+        cli::Command::Stats { socket, json } => {
+            service_result(control::request_stats(socket.as_deref(), json))
+        }
+        cli::Command::CacheFlush { socket } => {
+            service_result(control::request_flush(socket.as_deref()))
+        }
         cli::Command::Uninstall => service_result(service::uninstall()),
         cli::Command::ConfigInit {
             output,
@@ -86,7 +95,12 @@ fn service_result(result: Result<String, String>) -> ExitCode {
     }
 }
 
-fn run(config: Option<PathBuf>, verbose: bool, quick: cli::QuickArgs) -> ExitCode {
+fn run(
+    config: Option<PathBuf>,
+    verbose: bool,
+    control_socket: Option<PathBuf>,
+    quick: cli::QuickArgs,
+) -> ExitCode {
     let managed = std::env::var("DNSRIVET_SERVICE").is_ok_and(|value| value == "1");
     if !managed
         && nix::unistd::geteuid().is_root()
@@ -97,7 +111,7 @@ fn run(config: Option<PathBuf>, verbose: bool, quick: cli::QuickArgs) -> ExitCod
         // configuration or configured log file will not open.
         eprintln!("warning: {warning}");
     }
-    let result = run_inner(config, verbose, quick, managed);
+    let result = run_inner(config, verbose, control_socket, quick, managed);
     if managed && result != ExitCode::SUCCESS && nix::unistd::geteuid().is_root() {
         match osdns::release_on_startup_failure() {
             Ok(true) => eprintln!("service startup failed; original system DNS restored"),
@@ -113,6 +127,7 @@ fn run(config: Option<PathBuf>, verbose: bool, quick: cli::QuickArgs) -> ExitCod
 fn run_inner(
     config: Option<PathBuf>,
     verbose: bool,
+    control_socket: Option<PathBuf>,
     quick: cli::QuickArgs,
     managed: bool,
 ) -> ExitCode {
@@ -161,7 +176,7 @@ fn run_inner(
         }
     };
 
-    match runtime.block_on(proxy::serve(loaded.config, managed)) {
+    match runtime.block_on(proxy::serve(loaded.config, control_socket, managed)) {
         Ok(()) => ExitCode::SUCCESS,
         Err(err) => {
             log::error!("{err}");

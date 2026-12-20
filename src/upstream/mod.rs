@@ -7,7 +7,7 @@ use bootstrap::Bootstrap;
 use bytes::Bytes;
 use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 use tokio::sync::{Semaphore, watch};
 use tokio::task::JoinSet;
@@ -51,12 +51,35 @@ pub struct Manager {
     recovery_flush: Option<Arc<tokio::sync::Notify>>,
 }
 
+#[derive(Debug, Clone)]
+pub struct UpstreamSnapshot {
+    pub name: String,
+    pub proto: &'static str,
+    pub state: &'static str,
+    pub ok: u64,
+    pub err: u64,
+    pub servfail: u64,
+}
+
 struct Entry {
     name: String,
+    proto: Proto,
     timeout_ms: u64,
     backend: Backend,
+    ok: AtomicU64,
+    err: AtomicU64,
+    servfail: AtomicU64,
     /// Latest failure, written only on failed attempts, for the fallback warning.
     last_failure: std::sync::Mutex<String>,
+}
+
+impl Entry {
+    fn status(&self) -> &'static str {
+        match &self.backend {
+            Backend::Encrypted(channel) => channel.status(),
+            Backend::Legacy { .. } => "stateless",
+        }
+    }
 }
 
 /// Validate a query before encrypted forwarding; returns a local error answer on rejection.
@@ -125,6 +148,7 @@ impl Manager {
                 ));
             }
             let name = up.name.clone();
+            let proto = up.proto;
             let timeout_ms = up.timeout_ms;
             let backend = match up.proto {
                 Proto::Legacy => Backend::Legacy {
@@ -145,8 +169,12 @@ impl Manager {
             };
             entries.push(Arc::new(Entry {
                 name,
+                proto,
                 timeout_ms,
                 backend,
+                ok: AtomicU64::new(0),
+                err: AtomicU64::new(0),
+                servfail: AtomicU64::new(0),
                 last_failure: std::sync::Mutex::new(String::new()),
             }));
         }
@@ -167,6 +195,24 @@ impl Manager {
     /// Notify the OS cache flush loop when configured upstreams recover from fallback.
     pub fn set_recovery_flush(&mut self, flush: Arc<tokio::sync::Notify>) {
         self.recovery_flush = Some(flush);
+    }
+
+    pub fn fallback_active(&self) -> bool {
+        self.fallback_active.load(Ordering::Relaxed)
+    }
+
+    pub fn upstream_snapshots(&self) -> Vec<UpstreamSnapshot> {
+        self.entries
+            .iter()
+            .map(|entry| UpstreamSnapshot {
+                name: entry.name.clone(),
+                proto: entry.proto.as_str(),
+                state: entry.status(),
+                ok: entry.ok.load(Ordering::Relaxed),
+                err: entry.err.load(Ordering::Relaxed),
+                servfail: entry.servfail.load(Ordering::Relaxed),
+            })
+            .collect()
     }
 
     /// Replacing the list cancels outstanding retries, even on a route loss.
@@ -426,22 +472,28 @@ impl Manager {
             Ok(response) => response,
             Err(err) => {
                 log::debug!("upstream {name}: {err}");
+                entry.err.fetch_add(1, Ordering::Relaxed);
                 *entry.last_failure.lock().unwrap() = err;
                 return None;
             }
         };
         // Every backend validates before returning from Entry::attempt. Do not
         // parse the same question again here; this layer only selects answers.
-        if track_fallback && response[3] & 0x0f != 2 {
-            let fallback_was_active = self.fallback_active.swap(false, Ordering::Relaxed);
-            let fallback_had_failed = self.fallback_failed.swap(false, Ordering::Relaxed);
-            if fallback_was_active {
-                log::info!("configured DNS upstreams recovered; system fallback inactive");
-                if let Some(flush) = &self.recovery_flush {
-                    flush.notify_one();
+        if response[3] & 0x0f == 2 {
+            entry.servfail.fetch_add(1, Ordering::Relaxed);
+        } else {
+            entry.ok.fetch_add(1, Ordering::Relaxed);
+            if track_fallback {
+                let fallback_was_active = self.fallback_active.swap(false, Ordering::Relaxed);
+                let fallback_had_failed = self.fallback_failed.swap(false, Ordering::Relaxed);
+                if fallback_was_active {
+                    log::info!("configured DNS upstreams recovered; system fallback inactive");
+                    if let Some(flush) = &self.recovery_flush {
+                        flush.notify_one();
+                    }
+                } else if fallback_had_failed {
+                    log::info!("configured DNS upstreams recovered after a SERVFAIL episode");
                 }
-            } else if fallback_had_failed {
-                log::info!("configured DNS upstreams recovered after a SERVFAIL episode");
             }
         }
         // Transports may rewrite the DNS ID (DoQ pins it to 0).

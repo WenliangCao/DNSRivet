@@ -22,6 +22,8 @@ struct RawService {
     log_path: String,
     cache_enable: bool,
     cache_size: usize,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    control_socket: String,
     split_negative_ttl: Option<u32>,
     nat64_discovery: bool,
     vpn_split_dns: bool,
@@ -34,6 +36,7 @@ impl Default for RawService {
             log_path: String::new(),
             cache_enable: true,
             cache_size: 4096,
+            control_socket: String::new(),
             split_negative_ttl: None,
             nat64_discovery: false,
             vpn_split_dns: false,
@@ -119,6 +122,7 @@ pub struct Service {
     pub log_path: Option<String>,
     pub cache_enable: bool,
     pub cache_size: usize,
+    pub control_socket: Option<String>,
     pub split_negative_ttl: Option<u32>,
     pub nat64_discovery: bool,
     pub vpn_split_dns: bool,
@@ -490,6 +494,7 @@ fn scan_unknown(root: &toml::Table, warnings: &mut Vec<String>) {
                     | "log_path"
                     | "cache_enable"
                     | "cache_size"
+                    | "control_socket"
                     | "split_negative_ttl"
                     | "nat64_discovery"
                     | "vpn_split_dns"
@@ -571,6 +576,7 @@ fn parse_service(raw: RawService, warnings: &mut Vec<String>) -> Result<Service,
         log_path: (!raw.log_path.is_empty()).then_some(raw.log_path),
         cache_enable,
         cache_size: raw.cache_size.max(1),
+        control_socket: (!raw.control_socket.is_empty()).then_some(raw.control_socket),
         split_negative_ttl: raw.split_negative_ttl,
         nat64_discovery: raw.nat64_discovery,
         vpn_split_dns: raw.vpn_split_dns,
