@@ -21,6 +21,7 @@ output. No privileged networking or system DNS changes are required.
 | [Cache](../.agents/skills/verify-dnsrivet-cache/SKILL.md) | proxy/cache | 720 ownership traces, 576 transitions, 7,986 timing traces |
 | [Proxy](../.agents/skills/verify-dnsrivet-proxy/SKILL.md) | proxy/mod | 65,536 length fields and every cut of selected frames |
 | [DNS](../.agents/skills/verify-dnsrivet-wire/SKILL.md) | wire | 75,776 question comparisons, 4,665 route cases |
+| [Admission](../.agents/skills/verify-dnsrivet-upstream/SKILL.md) | upstream/mod | 768 saturated dispatches |
 | [UDP](../.agents/skills/verify-dnsrivet-upstream/SKILL.md) | upstream/legacy | Two questions, two address families and two binding modes |
 | [Bootstrap](../.agents/skills/verify-dnsrivet-upstream/SKILL.md) | upstream/bootstrap | 21,845 candidate lists and four reset schedules |
 | [Connections](../.agents/skills/verify-dnsrivet-upstream/SKILL.md) | upstream/encrypted | 46,656 slot traces and 46,656 probe traces |
