@@ -19,6 +19,10 @@ CONTROLS = {
             'if (hole.wrapping_sub(ideal) & mask) < (cur.wrapping_sub(ideal) & mask) {',
             'if false {',
         ),
+        'serve_stale': (
+            'if !entry.positive || entry.route_dependent {',
+            'if false {',
+        ),
     },
     'proxy/mod': {
         'duplicate_reuse_requires_a_cacheable_reply': (

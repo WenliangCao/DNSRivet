@@ -9,6 +9,39 @@ use std::time::Duration;
 use tokio::sync::watch;
 
 const NONE: u32 = u32::MAX;
+/// TTL stamped onto serve-stale outage replies, aligned with the 5s system
+/// fallback cap so macOS mDNSResponder never retains stale answers past recovery.
+pub const STALE_REPLY_TTL: u32 = 5;
+
+#[inline]
+fn copy_cached_reply(
+    entry: &Entry,
+    meta: QueryKey<'_>,
+    tcp: bool,
+    stale_ttl: Option<u32>,
+    response: &mut Vec<u8>,
+) {
+    response.clear();
+    let wire = entry.wire();
+    if !tcp && wire.len() > meta.udp_size {
+        // Store accepts a single uncompressed question and normalizes
+        // empty OPTs to the key's DO bit. The whole question and minimal
+        // OPT always fit (12 + 255 + 4 + 11 <= 512). No RR scan needed.
+        response.extend_from_slice(&wire[..12 + meta.qname().len() + 4]);
+        response[2] |= 0x02;
+        response[6..12].fill(0);
+        if meta.edns() {
+            response[11] = 1;
+            let control = if meta.do_bit() { 0x8000 } else { 0 };
+            response.extend_from_slice(&wire::minimal_opt(control));
+        }
+    } else {
+        response.extend_from_slice(wire);
+        if let Some(ttl) = stale_ttl {
+            wire::set_ttl_offsets(response, entry.ttl_offsets_bytes(), ttl);
+        }
+    }
+}
 
 struct Entry {
     /// Wire response `[..resp_len]` followed by native-endian `u16` RR TTL
@@ -19,12 +52,18 @@ struct Entry {
     ttl: u32,
     resp_len: u16,
     route_dependent: bool,
+    positive: bool,
 }
 
 impl Entry {
     #[inline]
     fn wire(&self) -> &[u8] {
         &self.slab[..usize::from(self.resp_len)]
+    }
+
+    #[inline]
+    fn ttl_offsets_bytes(&self) -> &[u8] {
+        &self.slab[usize::from(self.resp_len)..]
     }
 }
 
@@ -265,13 +304,14 @@ impl ArenaLru {
         self.len -= 1;
     }
 
+    #[cfg(test)]
     #[inline]
     fn contains(&self, key: &[u8]) -> bool {
         let hash = self.hash_key(key);
         self.find_bucket(key, hash).is_some()
     }
 
-    #[cfg(test)]
+    #[inline]
     fn peek(&self, key: &[u8]) -> Option<&Entry> {
         let hash = self.hash_key(key);
         let (_, slot) = self.find_bucket(key, hash)?;
@@ -451,6 +491,7 @@ impl Drop for Fill<'_> {
 pub struct Cache {
     pending: Pending,
     pub split_negative_ttl: Option<u32>,
+    pub stale_ttl: u32,
     generation: AtomicU64,
     entries: Option<Mutex<Entries>>,
 }
@@ -467,6 +508,7 @@ impl Cache {
             pending: Pending::default(),
             entries,
             split_negative_ttl: None,
+            stale_ttl: 0,
             generation: AtomicU64::new(0),
         }
     }
@@ -511,14 +553,23 @@ impl Cache {
         (entries.lru.len(), entries.lru.capacity)
     }
 
-    /// On a detected network change retire even default-route failures. Leave
-    /// unrelated positive and RFC 2308 answers in place.
+    /// On a detected network change retire route-dependent entries, cached
+    /// failures, and any expired serve-stale entries. Leave fresh unrelated
+    /// default-route positive and RFC 2308 answers in place.
     pub fn invalidate(&self) {
+        self.invalidate_at(ttl_now());
+    }
+
+    fn invalidate_at(&self, now: Duration) {
         self.generation.fetch_add(1, Ordering::Relaxed);
         if let Some(entries) = &self.entries {
             let mut entries = entries.lock().unwrap();
-            if std::mem::take(&mut entries.may_depend_on_route) {
-                entries.lru.retain(|_, entry| !entry.route_dependent);
+            let check_route = std::mem::take(&mut entries.may_depend_on_route);
+            if check_route || self.stale_ttl > 0 {
+                entries.lru.retain(|_, entry| {
+                    !entry.route_dependent
+                        && now.saturating_sub(entry.aged_at).as_secs() < u64::from(entry.ttl)
+                });
             }
         }
     }
@@ -579,7 +630,13 @@ impl Cache {
         let entry = entries.lru.entry_mut(slot);
         let elapsed = now().saturating_sub(entry.aged_at).as_secs();
         if elapsed >= u64::from(entry.ttl) {
-            entries.lru.remove_at(bpos, slot);
+            let keep_stale = self.stale_ttl > 0
+                && entry.positive
+                && !entry.route_dependent
+                && elapsed < u64::from(entry.ttl) + u64::from(self.stale_ttl);
+            if !keep_stale {
+                entries.lru.remove_at(bpos, slot);
+            }
             return false;
         }
         // Age the canonical entry once per whole second, not every client copy.
@@ -590,24 +647,56 @@ impl Cache {
             entry.ttl -= elapsed as u32; // elapsed < ttl above
             entry.aged_at += Duration::from_secs(elapsed);
         }
-        response.clear();
-        let wire = entry.wire();
-        if !tcp && wire.len() > meta.udp_size {
-            // Store accepts a single uncompressed question and normalizes
-            // empty OPTs to the key's DO bit. The whole question and minimal
-            // OPT always fit (12 + 255 + 4 + 11 <= 512). No RR scan needed.
-            response.extend_from_slice(&wire[..12 + meta.qname().len() + 4]);
-            response[2] |= 0x02;
-            response[6..12].fill(0);
-            if meta.edns() {
-                response[11] = 1;
-                let control = if meta.do_bit() { 0x8000 } else { 0 };
-                response.extend_from_slice(&wire::minimal_opt(control));
-            }
-        } else {
-            response.extend_from_slice(wire);
-        }
+        copy_cached_reply(entry, meta, tcp, None, response);
         entries.lru.move_to_front(slot);
+        drop(entries);
+        response[..2].copy_from_slice(&request_id);
+        true
+    }
+
+    /// Outage-only serve-stale lookup for default-route positive answers within
+    /// `stale_ttl` seconds of expiry. Stamps all non-OPT RR TTLs to
+    /// [`STALE_REPLY_TTL`] (5s) and never promotes the entry in LRU.
+    pub fn get_stale_into<'a>(
+        &self,
+        meta: impl Into<QueryKey<'a>>,
+        request_id: [u8; 2],
+        tcp: bool,
+        response: &mut Vec<u8>,
+    ) -> bool {
+        self.get_stale_into_at(meta.into(), request_id, tcp, response, ttl_now)
+    }
+
+    fn get_stale_into_at<'a>(
+        &self,
+        meta: QueryKey<'a>,
+        request_id: [u8; 2],
+        tcp: bool,
+        response: &mut Vec<u8>,
+        now: impl FnOnce() -> Duration,
+    ) -> bool {
+        if self.stale_ttl == 0 {
+            return false;
+        }
+        let Some(entries) = &self.entries else {
+            return false;
+        };
+        let mut entries = entries.lock().unwrap();
+        let hash = entries.lru.hash_key(meta.key());
+        let Some((bpos, slot)) = entries.lru.find_bucket(meta.key(), hash) else {
+            return false;
+        };
+        let entry = entries.lru.entry_mut(slot);
+        if !entry.positive || entry.route_dependent {
+            return false;
+        }
+        let elapsed = now().saturating_sub(entry.aged_at).as_secs();
+        let stale_limit = u64::from(entry.ttl) + u64::from(self.stale_ttl);
+        if elapsed >= stale_limit {
+            entries.lru.remove_at(bpos, slot);
+            return false;
+        }
+        copy_cached_reply(entry, meta, tcp, Some(STALE_REPLY_TTL), response);
         drop(entries);
         response[..2].copy_from_slice(&request_id);
         true
@@ -630,6 +719,17 @@ impl Cache {
     }
 
     fn store_key(&self, meta: QueryKey<'_>, owned_key: Arc<[u8]>, response: &[u8], split: bool) {
+        self.store_key_at(meta, owned_key, response, split, ttl_now());
+    }
+
+    fn store_key_at(
+        &self,
+        meta: QueryKey<'_>,
+        owned_key: Arc<[u8]>,
+        response: &[u8],
+        split: bool,
+        now: Duration,
+    ) {
         if response.len() > 4096
             || response.get(4..6) != Some(&[0, 1])
             || !response
@@ -669,9 +769,14 @@ impl Cache {
         let slab: Box<[u8]> = stored.into_boxed_slice();
         let mut entries = entries.lock().unwrap();
         // A concurrent miss may already have succeeded. A late failure must
-        // neither replace that result nor refresh another failure's deadline.
+        // neither replace a fresh entry nor refresh another fresh failure's
+        // deadline, but it may overwrite an expired stale entry.
         let failure = slab[3] & 15 == 2;
-        if failure && entries.lru.contains(meta.key()) {
+        if failure
+            && entries.lru.peek(meta.key()).is_some_and(|existing| {
+                now.saturating_sub(existing.aged_at).as_secs() < u64::from(existing.ttl)
+            })
+        {
             return;
         }
         // Manual rules are immutable for the lifetime of a resolver. A
@@ -682,8 +787,9 @@ impl Cache {
             owned_key,
             Entry {
                 route_dependent,
+                positive: policy.positive,
                 slab,
-                aged_at: ttl_now(),
+                aged_at: now,
                 ttl,
                 resp_len: response.len() as u16,
             },
@@ -1550,6 +1656,7 @@ mod tests {
                 ttl: val,
                 resp_len: 4,
                 route_dependent: val & 1 == 1,
+                positive: true,
             }
         }
 
@@ -1728,5 +1835,162 @@ mod tests {
         let meta = wire::parse_query_meta(&query(1)).unwrap();
         cache.insert(&meta, &response_with_records(1, 60, 300));
         assert!(cache.get(&meta, [0, 1]).is_none());
+    }
+    #[test]
+    fn verify_serve_stale() {
+        // Exhaustively verify serve-stale eligibility, 5s TTL stamping, grace
+        // boundary, non-promotion, and route-change eviction across positive,
+        // split-route, negative (NXDOMAIN), and SERVFAIL entries.
+        let q = query(1);
+        let meta = wire::parse_query_meta(&q).unwrap().into_owned();
+        let positive_wire = response(1, 60);
+        let servfail_wire = wire::servfail_response(&q);
+        let mut neg_wire = q.clone();
+        neg_wire[2] = 0x81;
+        neg_wire[3] = 0x83; // NXDOMAIN
+        neg_wire[8..10].copy_from_slice(&1u16.to_be_bytes());
+        // Minimal SOA RR with TTL 60 and MINIMUM 60.
+        neg_wire.extend_from_slice(&[0xc0, 0x0c, 0, 6, 0, 1]);
+        neg_wire.extend_from_slice(&60u32.to_be_bytes());
+        neg_wire.extend_from_slice(&22u16.to_be_bytes());
+        neg_wire.extend_from_slice(&[0, 0]); // mname=., rname=.
+        neg_wire.extend_from_slice(&[0; 16]); // serial/refresh/retry/expire
+        neg_wire.extend_from_slice(&60u32.to_be_bytes()); // MINIMUM
+
+        for (kind, wire, split, expect_stale) in [
+            ("default-positive", &positive_wire, false, true),
+            ("split-positive", &positive_wire, true, false),
+            ("negative", &neg_wire, false, false),
+            ("servfail", &servfail_wire, false, false),
+        ] {
+            let mut cache = Cache::new(true, 4);
+            cache.stale_ttl = 300;
+            cache.store(&meta, wire, split);
+            let start = cache
+                .entries
+                .as_ref()
+                .unwrap()
+                .lock()
+                .unwrap()
+                .lru
+                .peek(meta.as_key().key())
+                .unwrap()
+                .aged_at;
+            let mut out = Vec::new();
+            // Direct stale lookup on an untouched expired entry MUST enforce
+            // eligibility itself (only default-route positive entries qualify).
+            let got_direct = cache.get_stale_into_at(meta.as_key(), [0, 6], true, &mut out, || {
+                start + Duration::from_secs(60)
+            });
+            assert_eq!(
+                got_direct, expect_stale,
+                "{kind}: direct stale lookup eligibility mismatch"
+            );
+            // After fresh expiry (60s), normal lookup MUST miss.
+            assert!(
+                !cache.get_into_at(meta.as_key(), [0, 7], true, &mut out, || {
+                    start + Duration::from_secs(60)
+                }),
+                "{kind}: expired entry must miss fresh lookup"
+            );
+            // Within grace window (60 + 299s), only default positive qualifies.
+            let got = cache.get_stale_into_at(meta.as_key(), [0, 8], true, &mut out, || {
+                start + Duration::from_secs(359)
+            });
+            assert_eq!(got, expect_stale, "{kind}: stale eligibility mismatch");
+            if expect_stale {
+                assert_eq!(&out[..2], &[0, 8]);
+                let ttl_off = q.len() + 6;
+                assert_eq!(
+                    u32::from_be_bytes(out[ttl_off..ttl_off + 4].try_into().unwrap()),
+                    STALE_REPLY_TTL
+                );
+                // Beyond ttl + stale_ttl (360s), stale entry MUST be evicted.
+                assert!(
+                    !cache.get_stale_into_at(meta.as_key(), [0, 9], true, &mut out, || {
+                        start + Duration::from_secs(360)
+                    })
+                );
+            }
+            // Route change MUST purge expired stale entries immediately.
+            let mut cache2 = Cache::new(true, 4);
+            cache2.stale_ttl = 300;
+            cache2.store(&meta, wire, split);
+            let start2 = cache2
+                .entries
+                .as_ref()
+                .unwrap()
+                .lock()
+                .unwrap()
+                .lru
+                .peek(meta.as_key().key())
+                .unwrap()
+                .aged_at;
+            cache2.invalidate_at(start2 + Duration::from_secs(60));
+            assert!(
+                !cache2.get_stale_into_at(meta.as_key(), [0, 10], true, &mut out, || {
+                    start2 + Duration::from_secs(61)
+                }),
+                "{kind}: stale entry must not survive route change"
+            );
+        }
+
+        // Two-route-change regression: an entry still fresh on route change #1
+        // that expires untouched before route change #2 MUST be purged on #2.
+        let mut cache3 = Cache::new(true, 4);
+        cache3.stale_ttl = 300;
+        let t0 = Duration::from_secs(100);
+        cache3.store_key_at(meta.as_key(), meta.shared_key(), &positive_wire, false, t0);
+        cache3.invalidate_at(t0 + Duration::from_secs(10));
+        cache3.invalidate_at(t0 + Duration::from_secs(70));
+        let mut out = Vec::new();
+        assert!(
+            !cache3.get_stale_into_at(meta.as_key(), [0, 11], true, &mut out, || {
+                t0 + Duration::from_secs(71)
+            }),
+            "entry expiring between two route changes must not survive as stale"
+        );
+
+        // Fresh positive entry resists SERVFAIL overwrite, while an expired stale
+        // entry is replaced by the 1s SERVFAIL failure cache.
+        let mut cache4 = Cache::new(true, 4);
+        cache4.stale_ttl = 300;
+        cache4.store_key_at(meta.as_key(), meta.shared_key(), &positive_wire, false, t0);
+        cache4.store_key_at(
+            meta.as_key(),
+            meta.shared_key(),
+            &servfail_wire,
+            false,
+            t0 + Duration::from_secs(10),
+        );
+        assert!(
+            cache4.get_into_at(meta.as_key(), [0, 12], true, &mut out, || {
+                t0 + Duration::from_secs(10)
+            })
+        );
+        assert_eq!(
+            out[3] & 15,
+            0,
+            "fresh positive must not be replaced by SERVFAIL"
+        );
+
+        // After 61s the positive entry is stale; SERVFAIL now enters the 1s failure cache.
+        cache4.store_key_at(
+            meta.as_key(),
+            meta.shared_key(),
+            &servfail_wire,
+            false,
+            t0 + Duration::from_secs(61),
+        );
+        assert!(
+            cache4.get_into_at(meta.as_key(), [0, 13], true, &mut out, || {
+                t0 + Duration::from_secs(61)
+            })
+        );
+        assert_eq!(
+            out[3] & 15,
+            2,
+            "SERVFAIL must overwrite expired stale entry"
+        );
     }
 }
