@@ -3,6 +3,7 @@ use std::io::Write;
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::Path;
 use std::process::{Command, Output};
+use std::time::Duration;
 
 pub const LABEL: &str = "io.github.wenliangcao.dnsrivet";
 pub const PLIST_PATH: &str = "/Library/LaunchDaemons/io.github.wenliangcao.dnsrivet.plist";
@@ -88,8 +89,8 @@ pub fn bootout() -> Result<bool, String> {
     Ok(true)
 }
 
-// Re-kickstarting a pre-0.4.2 job does not add the launchd environment
-// marker. This check is diagnostic only; it must never enable DNS writes.
+// Restarting a pre-0.4.2 job from its old plist does not add the launchd
+// environment marker. This check is diagnostic only; it must never enable DNS writes.
 pub fn migration_warning(daemon_pid: Option<u32>) -> Option<&'static str> {
     let plist = std::fs::read_to_string(PLIST_PATH).ok()?;
     migration_warning_for(&plist, daemon_pid, || {
@@ -131,13 +132,51 @@ fn migration_warning_for(
     )
 }
 
+const BOOTSTRAP_ATTEMPTS: u32 = 20;
+const BOOTSTRAP_RETRY_DELAY: Duration = Duration::from_millis(100);
+
+/// Restart the job by booting it out and back in, as `start` does. launchd
+/// keeps a job's launch constraint from its registration, so after the
+/// executable is replaced (`restart` from another binary, or a package
+/// upgrade) `kickstart -k` spawns the new binary once, the spawn fails with a
+/// Launch Constraint Violation, and KeepAlive throttling defers the next spawn
+/// by 10 seconds while DNS goes unanswered. Re-registering spawns it at once.
+/// Without the plist there is nothing to re-register from, so kickstart.
 pub fn restart() -> Result<(), String> {
-    checked(
-        Command::new(LAUNCHCTL)
-            .args(["kickstart", "-k", &format!("system/{LABEL}")])
-            .output(),
-        "restart launchd service",
+    restart_with(
+        is_installed(),
+        |args, action| checked(Command::new(LAUNCHCTL).args(args).output(), action),
+        std::thread::sleep,
     )
+}
+
+fn restart_with(
+    reregister: bool,
+    mut launchctl: impl FnMut(&[&str], &str) -> Result<(), String>,
+    mut pause: impl FnMut(Duration),
+) -> Result<(), String> {
+    let target = format!("system/{LABEL}");
+    if !reregister {
+        return launchctl(&["kickstart", "-k", &target], "restart launchd service");
+    }
+    launchctl(&["bootout", &target], "stop launchd service")?;
+    // A bootstrap issued right after bootout can race the job's teardown.
+    let mut last = String::new();
+    for attempt in 0..BOOTSTRAP_ATTEMPTS {
+        if attempt > 0 {
+            pause(BOOTSTRAP_RETRY_DELAY);
+        }
+        match launchctl(
+            &["bootstrap", "system", PLIST_PATH],
+            "re-register launchd service",
+        ) {
+            Ok(()) => return Ok(()),
+            Err(err) => last = err,
+        }
+    }
+    Err(format!(
+        "{last}; the service is stopped: run `sudo dnsrivet stop` to restore system DNS, then `sudo dnsrivet start`"
+    ))
 }
 
 pub fn is_loaded() -> Result<bool, String> {
@@ -246,6 +285,85 @@ mod tests {
             assert!(error.contains(LABEL));
             assert!(error.contains("launchctl execution failed"));
         }
+    }
+
+    fn scripted_restart(
+        reregister: bool,
+        mut results: Vec<Result<(), String>>,
+    ) -> (Result<(), String>, Vec<String>, u32) {
+        let mut calls = Vec::new();
+        let mut pauses = 0;
+        results.reverse();
+        let result = restart_with(
+            reregister,
+            |args, action| {
+                calls.push(args.join(" "));
+                results
+                    .pop()
+                    .unwrap_or(Ok(()))
+                    .map_err(|e| format!("{action}: {e}"))
+            },
+            |delay| {
+                assert_eq!(delay, BOOTSTRAP_RETRY_DELAY);
+                pauses += 1;
+            },
+        );
+        (result, calls, pauses)
+    }
+
+    #[test]
+    fn restart_falls_back_to_kickstart_without_a_plist() {
+        let (result, calls, pauses) = scripted_restart(false, vec![]);
+        assert!(result.is_ok());
+        assert_eq!(calls, [format!("kickstart -k system/{LABEL}")]);
+        assert_eq!(pauses, 0);
+    }
+
+    #[test]
+    fn restart_reregisters_the_job_instead_of_kickstarting() {
+        let (result, calls, pauses) = scripted_restart(true, vec![]);
+        assert!(result.is_ok());
+        assert_eq!(
+            calls,
+            [
+                format!("bootout system/{LABEL}"),
+                format!("bootstrap system {PLIST_PATH}"),
+            ]
+        );
+        assert_eq!(pauses, 0);
+    }
+
+    #[test]
+    fn reregistration_retries_a_bootstrap_that_races_the_bootout() {
+        let busy = || Err("Bootstrap failed: 5: Input/output error".to_string());
+        let (result, calls, pauses) = scripted_restart(true, vec![Ok(()), busy(), busy(), Ok(())]);
+        assert!(result.is_ok());
+        assert_eq!(calls.len(), 4);
+        assert!(calls[1..].iter().all(|call| call.starts_with("bootstrap")));
+        assert_eq!(pauses, 2);
+    }
+
+    #[test]
+    fn failed_reregistration_explains_how_to_recover() {
+        let mut results = vec![Ok(())];
+        results.extend((0..BOOTSTRAP_ATTEMPTS).map(|_| Err("Input/output error".to_string())));
+        let (result, calls, pauses) = scripted_restart(true, results);
+        let error = result.unwrap_err();
+        assert!(error.starts_with("re-register launchd service: Input/output error"));
+        assert!(error.contains("sudo dnsrivet stop") && error.contains("sudo dnsrivet start"));
+        assert_eq!(calls.len() as u32, 1 + BOOTSTRAP_ATTEMPTS);
+        assert_eq!(pauses, BOOTSTRAP_ATTEMPTS - 1);
+    }
+
+    #[test]
+    fn failed_bootout_leaves_the_job_alone() {
+        let (result, calls, _) =
+            scripted_restart(true, vec![Err("Operation not permitted".into())]);
+        assert_eq!(
+            result.unwrap_err(),
+            "stop launchd service: Operation not permitted"
+        );
+        assert_eq!(calls.len(), 1);
     }
 
     #[test]
