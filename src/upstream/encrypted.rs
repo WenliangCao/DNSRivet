@@ -49,6 +49,17 @@ const RENEW_AFTER_SLEEP: Duration = Duration::from_secs(5);
 const ROUTE_CHECK_INTERVAL: Duration = Duration::from_secs(1);
 /// Extra time a query gets when the network moved under its connection.
 const STALE_RETRY_BUDGET: Duration = Duration::from_secs(2);
+/// RFC 8305 Happy Eyeballs stagger between candidate IP dials.
+const HAPPY_EYEBALLS_DELAY: Duration = Duration::from_millis(200);
+/// Upper bound on concurrent handshakes during Happy Eyeballs dialing.
+/// Must cover typical dual-stack resolver RRsets (4–6 A+AAAA records) so
+/// multiple blackholed addresses cannot starve later healthy candidates.
+const MAX_CONCURRENT_DIALS: usize = 8;
+/// Conservative idle windows below common peer/NAT timeouts: connections idle
+/// longer than this may need a redial/handshake and stay on the full 300ms
+/// hedge delay instead of shrinking to EWMA-based adaptive hedging.
+const QUIC_WARM_IDLE: Duration = Duration::from_secs(20);
+const TCP_WARM_IDLE: Duration = Duration::from_secs(50);
 
 /// The aws-lc-rs rustls provider. Its default key exchange prefers the
 /// post-quantum hybrid X25519MLKEM768 and falls back to classical groups.
@@ -199,6 +210,9 @@ struct Slot<E> {
     last_used: Option<Stamp>,
     path: Option<RoutePath>,
     last_answer: Option<Instant>,
+    /// Most recent IP that completed a handshake on this network; prioritized
+    /// first on post-idle/post-sleep reconnects and cleared on route change.
+    last_good_ip: Option<IpAddr>,
 }
 
 impl<E> Default for Slot<E> {
@@ -212,6 +226,7 @@ impl<E> Default for Slot<E> {
             last_used: None,
             path: None,
             last_answer: None,
+            last_good_ip: None,
         }
     }
 }
@@ -280,6 +295,7 @@ impl<E: Clone> Slot<E> {
         }
         self.exchange = None;
         self.path = None;
+        self.last_good_ip = None;
         self.connect_failures = 0;
         self.cooldown_until = None;
         Some((from, to))
@@ -462,16 +478,28 @@ impl Channel {
         }
     }
 
-    /// Send one validated wire query within `deadline` (None = no deadline, from
-    /// `timeout = 0`). The channel owns its timeout so invalidation stays
-    /// generation-precise; the manager's outer timeout is a scheduling
-    /// backstop with no side effects here.
+    #[cfg(test)]
     pub async fn query(
+        &self,
+        query: &Bytes,
+        deadline: Option<Instant>,
+        pioneer: Option<&AtomicBool>,
+    ) -> Result<Vec<u8>, String> {
+        self.query_timed(query, deadline, pioneer)
+            .await
+            .map(|(bytes, _)| bytes)
+    }
+
+    /// Send one validated wire query within `deadline` (None = no deadline, from
+    /// `timeout = 0`). Returns the DNS wire reply along with a pure post-handshake
+    /// send RTT sample when no mid-query redial occurred (excluding bootstrap,
+    /// TCP/QUIC connect, and TLS/X25519MLKEM768 handshake time).
+    pub async fn query_timed(
         &self,
         query: &Bytes,
         mut deadline: Option<Instant>,
         pioneer: Option<&AtomicBool>,
-    ) -> Result<Vec<u8>, String> {
+    ) -> Result<(Vec<u8>, Option<Duration>), String> {
         let retry_budget = deadline.map(|at| {
             at.saturating_duration_since(Instant::now())
                 .min(STALE_RETRY_BUDGET)
@@ -490,6 +518,7 @@ impl Channel {
         let mut retried = false;
         loop {
             guard.claim(lease.generation);
+            let send_started = Instant::now();
             let result = if !retried {
                 tokio::select! {
                     biased;
@@ -499,13 +528,14 @@ impl Channel {
             } else {
                 send(&lease.exchange, query, deadline).await
             };
+            let send_rtt = send_started.elapsed();
             match result {
                 Ok(buffer) => {
                     let mut state = self.state.lock().unwrap();
                     if state.generation == lease.generation {
                         state.last_answer = Some(Instant::now());
                     }
-                    return Ok(buffer);
+                    return Ok((buffer, (!retried).then_some(send_rtt)));
                 }
                 Err(SendFailure::Request(err)) => return Err(err.to_string()),
                 Err(SendFailure::RouteChanged) => {
@@ -696,53 +726,186 @@ impl Channel {
         };
 
         let mut last_err = String::from("no candidate addresses");
-        let count = ips.len();
-        for (index, &ip) in ips.iter().enumerate() {
-            let addr = SocketAddr::new(ip, self.up.port);
+        if ips.len() == 1 {
+            let addr = SocketAddr::new(ips[0], self.up.port);
             if super::is_self_address(addr, &self.deny) {
                 last_err = format!("{addr} points back at our own listener");
-                continue;
+            } else {
+                log::debug!(
+                    "upstream {}: dialing {} {addr}",
+                    self.up.name,
+                    self.up.proto.as_str()
+                );
+                let candidate_deadline = dial_deadline(deadline, 1);
+                let source = route_source(addr);
+                self.state.lock().unwrap().record_path(addr, source);
+                match Box::pin(connect(&self.up, &self.tls, addr, Some(candidate_deadline))).await {
+                    Ok((exchange, alive)) => {
+                        return Ok(self.commit_connection(addr, exchange, alive));
+                    }
+                    Err(err) => {
+                        log::debug!("upstream {}: dial {addr}: {err}", self.up.name);
+                        last_err = err.into();
+                    }
+                }
             }
-            log::debug!(
-                "upstream {}: dialing {} {addr}",
-                self.up.name,
-                self.up.proto.as_str()
-            );
-            // Connection setup carries large TLS/QUIC futures. Allocate only
-            // when dialing, so every forwarded query has a smaller future.
-            let candidate_deadline = dial_deadline(deadline, count - index);
-            let source = route_source(addr);
-            self.state.lock().unwrap().record_path(addr, source);
-            match Box::pin(connect(&self.up, &self.tls, addr, Some(candidate_deadline))).await {
-                Ok((exchange, alive)) => {
-                    log::debug!(
-                        "upstream {}: connected {} to {addr}",
-                        self.up.name,
-                        self.up.proto.as_str()
-                    );
-                    let source = route_source(addr);
-                    let mut state = self.state.lock().unwrap();
-                    let generation = state.store(exchange.clone(), alive);
-                    state.record_path(addr, source);
-                    return Ok(Lease {
-                        exchange,
-                        generation,
-                        reused: false,
-                        path: state.path,
-                        taken: Stamp::now(),
-                    });
-                }
-                Err(err) => {
-                    log::debug!("upstream {}: dial {addr}: {err}", self.up.name);
-                    last_err = err.into();
-                }
+        } else {
+            // RFC 8305 Happy Eyeballs: prioritize the last working IP on this
+            // network, interleave IPv4/IPv6 families, and stagger concurrent
+            // handshakes so a blackholed first IP adds ~200 ms instead of
+            // burning a full `deadline / N` slice sequentially.
+            let last_good = self.state.lock().unwrap().last_good_ip;
+            let ordered = order_dial_candidates(ips, last_good);
+            let candidates: Vec<SocketAddr> = ordered
+                .into_iter()
+                .filter_map(|ip| {
+                    let addr = SocketAddr::new(ip, self.up.port);
+                    if super::is_self_address(addr, &self.deny) {
+                        last_err = format!("{addr} points back at our own listener");
+                        None
+                    } else {
+                        Some(addr)
+                    }
+                })
+                .collect();
+            if let Some((addr, exchange, alive)) = self
+                .dial_happy_eyeballs(&candidates, deadline, &mut last_err)
+                .await
+            {
+                return Ok(self.commit_connection(addr, exchange, alive));
             }
         }
 
-        let backoff = self.state.lock().unwrap().backoff();
+        let backoff = {
+            let mut state = self.state.lock().unwrap();
+            state.last_good_ip = None;
+            state.backoff()
+        };
         Err(format!(
             "connect failed ({last_err}); backing off {backoff:?}"
         ))
+    }
+
+    fn commit_connection(
+        &self,
+        addr: SocketAddr,
+        exchange: Connection,
+        alive: Arc<AtomicBool>,
+    ) -> Lease {
+        log::debug!(
+            "upstream {}: connected {} to {addr}",
+            self.up.name,
+            self.up.proto.as_str()
+        );
+        let source = route_source(addr);
+        let mut state = self.state.lock().unwrap();
+        let generation = state.store(exchange.clone(), alive);
+        state.record_path(addr, source);
+        state.last_good_ip = Some(addr.ip());
+        Lease {
+            exchange,
+            generation,
+            reused: false,
+            path: state.path,
+            taken: Stamp::now(),
+        }
+    }
+
+    async fn dial_happy_eyeballs(
+        &self,
+        candidates: &[SocketAddr],
+        deadline: Option<Instant>,
+        last_err: &mut String,
+    ) -> Option<(SocketAddr, Connection, Arc<AtomicBool>)> {
+        let mut set = tokio::task::JoinSet::new();
+        let mut next = 0usize;
+        let mut stagger_at: Option<Instant> = None;
+
+        loop {
+            let due = stagger_at.is_some_and(|at| Instant::now() >= at);
+            if next < candidates.len()
+                && set.len() < MAX_CONCURRENT_DIALS
+                && (set.is_empty() || due)
+            {
+                stagger_at = None;
+                let addr = candidates[next];
+                let remaining = candidates.len() - next;
+                next += 1;
+                log::debug!(
+                    "upstream {}: dialing {} {addr}",
+                    self.up.name,
+                    self.up.proto.as_str()
+                );
+                let source = route_source(addr);
+                self.state.lock().unwrap().record_path(addr, source);
+                let overall_limit = match deadline {
+                    Some(at) => at.min(Instant::now() + CONNECT_TIMEOUT),
+                    None => Instant::now() + CONNECT_TIMEOUT,
+                };
+                if next < candidates.len() {
+                    let budget = overall_limit.saturating_duration_since(Instant::now());
+                    let step = HAPPY_EYEBALLS_DELAY
+                        .min(budget / u32::try_from(remaining).unwrap_or(u32::MAX).max(1));
+                    stagger_at = Some(Instant::now() + step);
+                }
+                let up = self.up.clone();
+                let tls = self.tls.clone();
+                set.spawn(async move {
+                    let res = connect(&up, &tls, addr, Some(overall_limit)).await;
+                    (addr, res)
+                });
+                continue;
+            }
+            if set.is_empty() {
+                break;
+            }
+            let finished = tokio::select! {
+                biased;
+                joined = set.join_next() => joined,
+                () = async {
+                    match stagger_at {
+                        Some(at) => tokio::time::sleep_until(at.into()).await,
+                        None => std::future::pending().await,
+                    }
+                } => continue,
+            };
+            match finished {
+                Some(Ok((addr, Ok((exchange, alive))))) => {
+                    // Dropping `set` aborts all losing handshakes immediately.
+                    return Some((addr, exchange, alive));
+                }
+                Some(Ok((addr, Err(err)))) => {
+                    log::debug!("upstream {}: dial {addr}: {err}", self.up.name);
+                    *last_err = err.into();
+                    if set.is_empty() {
+                        stagger_at = None;
+                    }
+                }
+                Some(Err(_)) | None => {}
+            }
+        }
+        None
+    }
+
+    /// True only when an active connection was used recently enough that it is
+    /// unlikely to need a TCP/QUIC/TLS handshake on the next query.
+    pub fn is_warm(&self) -> bool {
+        let state = self.state.lock().unwrap();
+        if state.exchange.is_none() || !state.alive.load(Ordering::Acquire) {
+            return false;
+        }
+        let Some(last_used) = state.last_used else {
+            return false;
+        };
+        let now = Stamp::now();
+        if now.slept_since(last_used) > RENEW_AFTER_SLEEP {
+            return false;
+        }
+        let idle_limit = match self.up.proto {
+            Proto::Doh3 | Proto::Doq => QUIC_WARM_IDLE,
+            Proto::Doh | Proto::Dot | Proto::Legacy => TCP_WARM_IDLE,
+        };
+        now.mono.saturating_duration_since(last_used.mono) < idle_limit
     }
 
     fn reuse(&self, taken: Stamp) -> Option<Lease> {
@@ -782,6 +945,32 @@ async fn within<T>(
             .map_err(|_| "no answer within the deadline".into()),
         None => Ok(future.await),
     }
+}
+
+/// Order dial candidates with RFC 8305 family interleaving and optional
+/// promotion of the most recently successful IP on this network.
+fn order_dial_candidates(ips: &[IpAddr], last_good: Option<IpAddr>) -> Vec<IpAddr> {
+    let mut v4 = ips.iter().copied().filter(IpAddr::is_ipv4);
+    let mut v6 = ips.iter().copied().filter(IpAddr::is_ipv6);
+    let mut out = Vec::with_capacity(ips.len());
+    loop {
+        match (v4.next(), v6.next()) {
+            (Some(a), Some(b)) => {
+                out.push(a);
+                out.push(b);
+            }
+            (Some(a), None) => out.push(a),
+            (None, Some(b)) => out.push(b),
+            (None, None) => break,
+        }
+    }
+    if let Some(ip) = last_good
+        && let Some(pos) = out.iter().position(|&cand| cand == ip)
+        && pos > 0
+    {
+        out[..=pos].rotate_right(1);
+    }
+    out
 }
 
 pub(super) fn dial_deadline(deadline: Option<Instant>, remaining: usize) -> Instant {
@@ -2705,5 +2894,141 @@ mod tests {
         );
         // No backoff penalty after a route-change retry.
         assert!(channel.state.lock().unwrap().cooldown_until.is_none());
+    }
+
+    #[test]
+    fn happy_eyeballs_prefers_last_good_ip_and_interleaves_families() {
+        let ips: Vec<IpAddr> = ["192.0.2.1", "198.51.100.1", "2001:db8::1", "2001:db8::2"]
+            .iter()
+            .map(|s| s.parse().unwrap())
+            .collect();
+        // Cold: interleaves IPv4 and IPv6.
+        let cold = order_dial_candidates(&ips, None);
+        assert_eq!(
+            cold,
+            vec![
+                "192.0.2.1".parse::<IpAddr>().unwrap(),
+                "2001:db8::1".parse().unwrap(),
+                "198.51.100.1".parse().unwrap(),
+                "2001:db8::2".parse().unwrap(),
+            ]
+        );
+        // Warm history: promotes the known-good IPv6 address to index 0 (0ms stagger).
+        let warm = order_dial_candidates(&ips, Some("2001:db8::1".parse().unwrap()));
+        assert_eq!(warm[0], "2001:db8::1".parse::<IpAddr>().unwrap());
+        assert_eq!(warm.len(), 4);
+    }
+
+    #[tokio::test]
+    async fn happy_eyeballs_recovers_fast_when_first_ip_blackholes_and_remembers_winner() {
+        // Model the AliDNS-like wake scenario: 4 candidates where the first IP
+        // blackholes (unresponsive SYN/UDP) and the working loopback TLS server
+        // is behind it. Happy Eyeballs connects in ~200ms (vs 1,250ms sequential),
+        // then remembers `last_good_ip` so post-idle redial connects immediately.
+        let (client_tls, server_tls) = test_tls_configs(None);
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let good_addr = listener.local_addr().unwrap();
+
+        let accept_count = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let accept_srv = accept_count.clone();
+        let server_task = tokio::spawn(async move {
+            for _ in 0..2 {
+                let (tcp, _) = listener.accept().await.unwrap();
+                accept_srv.fetch_add(1, Ordering::Relaxed);
+                let mut conn = TestTlsConn::handshake(tcp, server_tls.clone())
+                    .await
+                    .unwrap();
+                let mut buf = Vec::new();
+                while buf.len() < 2 {
+                    if conn.read_plaintext(&mut buf).await.unwrap() == 0 {
+                        break;
+                    }
+                }
+                let qlen = usize::from(u16::from_be_bytes([buf[0], buf[1]]));
+                while buf.len() < 2 + qlen {
+                    assert!(conn.read_plaintext(&mut buf).await.unwrap() > 0);
+                }
+                let mut reply = buf[2..2 + qlen].to_vec();
+                reply[2] |= 0x80;
+                let mut framed = Vec::with_capacity(2 + reply.len());
+                framed.extend_from_slice(&(reply.len() as u16).to_be_bytes());
+                framed.extend_from_slice(&reply);
+                conn.write_plaintext(&framed).await.unwrap();
+            }
+        });
+
+        let boot = Arc::new(Bootstrap::new());
+        // Seed 3 blackhole TEST-NET IPs before the real loopback server.
+        boot.seed_test_ips(
+            "alidns.test",
+            IpStack::Both,
+            &[
+                "192.0.2.1".parse().unwrap(),
+                "2001:db8::1".parse().unwrap(),
+                "198.51.100.1".parse().unwrap(),
+                good_addr.ip(),
+            ],
+        );
+        let up = Upstream {
+            name: "happy-dot".into(),
+            proto: Proto::Dot,
+            host: "alidns.test".into(),
+            port: good_addr.port(),
+            path: String::new(),
+            bootstrap_ip: None,
+            timeout_ms: 5000,
+            ip_stack: IpStack::Both,
+        };
+        let channel = Channel::new(
+            up,
+            client_tls,
+            boot,
+            Arc::new(Vec::new()),
+            tokio::sync::watch::channel(0).1,
+        );
+
+        let q = encrypted_test_query(0);
+        // 1) Cold dial: Happy Eyeballs staggers through blackhole candidates far
+        // faster than sequential 5000/4 = 1250ms per blackholed IP.
+        let t0 = Instant::now();
+        let (r1, send_rtt) = channel
+            .query_timed(&q, Some(Instant::now() + Duration::from_secs(5)), None)
+            .await
+            .unwrap();
+        let cold_elapsed = t0.elapsed();
+        crate::wire::validate_response(&q, &r1).unwrap();
+        assert_eq!(
+            channel.state.lock().unwrap().last_good_ip,
+            Some(good_addr.ip())
+        );
+        assert!(
+            cold_elapsed < Duration::from_millis(1000),
+            "Happy Eyeballs should beat sequential 1250ms+ blackhole wait; took {cold_elapsed:?}"
+        );
+        // Pure post-handshake send RTT must exclude the ~400ms+ dial stagger.
+        assert!(
+            send_rtt.unwrap() < Duration::from_millis(150),
+            "send_rtt should exclude dial/handshake time; got {send_rtt:?}"
+        );
+
+        // 2) Simulate idle close / sleep on the same network: `last_good_ip`
+        // survives and redials immediately without hitting blackhole IPs first.
+        {
+            let mut state = channel.state.lock().unwrap();
+            state.exchange = None;
+        }
+        let t1 = Instant::now();
+        let (r2, _) = channel
+            .query_timed(&q, Some(Instant::now() + Duration::from_secs(5)), None)
+            .await
+            .unwrap();
+        let warm_redial = t1.elapsed();
+        crate::wire::validate_response(&q, &r2).unwrap();
+        assert!(
+            warm_redial < Duration::from_millis(150),
+            "last_good_ip redial must connect immediately without blackhole stagger; took {warm_redial:?}"
+        );
+        assert_eq!(accept_count.load(Ordering::Relaxed), 2);
+        server_task.await.unwrap();
     }
 }
