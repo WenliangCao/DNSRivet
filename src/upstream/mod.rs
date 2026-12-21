@@ -46,6 +46,7 @@ pub struct Manager {
     /// when it recovers a lost takeover. Never persisted to the backup.
     system_fallback: watch::Sender<Vec<SocketAddr>>,
     pub scoped: Option<watch::Sender<Vec<crate::osdns::ScopedRoute>>>,
+    route_epoch: watch::Sender<u64>,
     fallback_active: AtomicBool,
     fallback_failed: AtomicBool,
     system_fallback_queries: AtomicU64,
@@ -136,6 +137,7 @@ impl Manager {
         let deny = Arc::new(listeners.to_vec());
         let needs_tls = all.iter().any(|up| up.proto != Proto::Legacy);
         let tls = needs_tls.then(|| Arc::new(encrypted::base_tls_config()));
+        let route_epoch = watch::Sender::new(0u64);
 
         let mut entries = Vec::new();
         for up in all {
@@ -166,6 +168,7 @@ impl Manager {
                         .expect("tls config built when encrypted upstreams exist"),
                     boot.clone(),
                     deny.clone(),
+                    route_epoch.subscribe(),
                 ))),
             };
             entries.push(Arc::new(Entry {
@@ -187,11 +190,19 @@ impl Manager {
             system_attempts: Semaphore::new(MAX_SYSTEM_ATTEMPTS),
             system_fallback: watch::Sender::new(system_fallback),
             scoped: None,
+            route_epoch,
             fallback_active: AtomicBool::new(false),
             fallback_failed: AtomicBool::new(false),
             system_fallback_queries: AtomicU64::new(0),
             recovery_flush: None,
         })
+    }
+
+    /// Wake in-flight encrypted queries running on a stale route so they redial
+    /// immediately instead of waiting out their full upstream timeout.
+    pub fn notify_route_change(&self) {
+        self.route_epoch
+            .send_modify(|epoch| *epoch = epoch.wrapping_add(1));
     }
 
     /// Notify the OS cache flush loop when configured upstreams recover from fallback.

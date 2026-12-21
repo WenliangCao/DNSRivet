@@ -37,7 +37,7 @@ log = { version = "0.4", features = ["std"] }
 lexopt = "0.3"
 # Already in Tokio's dependency graph. Safe access to Darwin IP[V6]_BOUND_IF.
 socket2 = { version = "0.6", features = ["all"] }
-nix = { version = "0.32", default-features = false, features = ["user", "net", "fs", "time"] }
+nix = { version = "0.32", default-features = false, features = ["user", "net", "fs", "time", "event"] }
 
 # Read stable network location and service IDs via SystemConfiguration.
 objc2-core-foundation = { version = "0.3.2", default-features = false, features = ["std", "CFString"] }

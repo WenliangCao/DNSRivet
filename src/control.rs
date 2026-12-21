@@ -266,6 +266,10 @@ fn format_stats_text(s: &StatusSnapshot) -> String {
         if s.fallback_active { "active" } else { "standby" },
         s.system_fallback_queries,
     ));
+    out.push_str(&format!(
+        "Events       {} route events, {} vnode events\n",
+        m.kernel_route_events, m.kernel_vnode_events,
+    ));
     out.push_str("Upstreams:\n");
     for up in &s.upstreams {
         out.push_str(&format!(
@@ -313,7 +317,7 @@ fn format_stats_json(s: &StatusSnapshot) -> String {
     }
     ups.push(']');
     format!(
-        "{{\"version\":{},\"uptime_secs\":{},\"queries\":{{\"total\":{},\"udp\":{},\"tcp\":{},\"servfail_sent\":{},\"local_errors\":{},\"dropped_inflight\":{}}},\"cache\":{{\"enabled\":{},\"entries\":{},\"capacity\":{},\"hits\":{},\"misses\":{},\"hit_rate_pct\":{:.2},\"coalesced\":{}}},\"routing\":{{\"split_rules\":{},\"split_manual\":{},\"scoped_routes\":{},\"split_scoped\":{},\"fallback_active\":{},\"system_fallback\":{}}},\"upstreams\":{}}}",
+        "{{\"version\":{},\"uptime_secs\":{},\"queries\":{{\"total\":{},\"udp\":{},\"tcp\":{},\"servfail_sent\":{},\"local_errors\":{},\"dropped_inflight\":{}}},\"cache\":{{\"enabled\":{},\"entries\":{},\"capacity\":{},\"hits\":{},\"misses\":{},\"hit_rate_pct\":{:.2},\"coalesced\":{}}},\"routing\":{{\"split_rules\":{},\"split_manual\":{},\"scoped_routes\":{},\"split_scoped\":{},\"fallback_active\":{},\"system_fallback\":{}}},\"events\":{{\"route\":{},\"vnode\":{}}},\"upstreams\":{}}}",
         json_escape(s.version),
         m.uptime_secs,
         m.total_queries(),
@@ -335,6 +339,8 @@ fn format_stats_json(s: &StatusSnapshot) -> String {
         m.split_scoped,
         s.fallback_active,
         s.system_fallback_queries,
+        m.kernel_route_events,
+        m.kernel_vnode_events,
         ups,
     )
 }
