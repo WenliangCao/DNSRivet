@@ -91,9 +91,19 @@ impl ArenaLru {
         h.finish()
     }
 
-    #[cfg(test)]
     fn len(&self) -> usize {
         self.len
+    }
+
+    fn clear(&mut self) -> usize {
+        let removed = self.len;
+        self.nodes.clear();
+        self.table.clear();
+        self.len = 0;
+        self.head = NONE;
+        self.tail = NONE;
+        self.free_head = NONE;
+        removed
     }
 
     #[cfg(test)]
@@ -481,6 +491,24 @@ impl Cache {
 
     pub fn generation(&self) -> u64 {
         self.generation.load(Ordering::Relaxed)
+    }
+
+    pub fn clear(&self) -> usize {
+        self.generation.fetch_add(1, Ordering::Relaxed);
+        let Some(entries) = &self.entries else {
+            return 0;
+        };
+        let mut entries = entries.lock().unwrap();
+        entries.may_depend_on_route = false;
+        entries.lru.clear()
+    }
+
+    pub fn len_and_capacity(&self) -> (usize, usize) {
+        let Some(entries) = &self.entries else {
+            return (0, 0);
+        };
+        let entries = entries.lock().unwrap();
+        (entries.lru.len(), entries.lru.capacity)
     }
 
     /// On a detected network change retire even default-route failures. Leave

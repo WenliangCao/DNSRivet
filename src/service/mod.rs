@@ -262,9 +262,13 @@ pub fn status() -> Result<String, String> {
     for addr in addresses {
         match wait_for_dns(addr, Duration::from_secs(2)) {
             Ok(()) => {
-                return Ok(format!(
-                    "service: loaded; DNS probe at {addr}: healthy\n{takeover}"
-                ));
+                let mut report =
+                    format!("service: loaded; DNS probe at {addr}: healthy\n{takeover}");
+                if let Some(summary) = crate::control::try_summary(None) {
+                    report.push('\n');
+                    report.push_str(&summary);
+                }
+                return Ok(report);
             }
             Err(err) => failures.push(format!("{addr}: {err}")),
         }
