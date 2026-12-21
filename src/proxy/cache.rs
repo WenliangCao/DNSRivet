@@ -304,13 +304,14 @@ impl ArenaLru {
         self.len -= 1;
     }
 
+    #[cfg(test)]
     #[inline]
     fn contains(&self, key: &[u8]) -> bool {
         let hash = self.hash_key(key);
         self.find_bucket(key, hash).is_some()
     }
 
-    #[cfg(test)]
+    #[inline]
     fn peek(&self, key: &[u8]) -> Option<&Entry> {
         let hash = self.hash_key(key);
         let (_, slot) = self.find_bucket(key, hash)?;
@@ -469,9 +470,6 @@ struct Entries {
     // Conservative after replacement, expiry or scoped eviction. False
     // means no entry depends on the route, so a scan would do nothing.
     may_depend_on_route: bool,
-    // Conservative flag indicating expired entries may be retained for serve-stale
-    // and must be purged on a network route change.
-    may_have_stale: bool,
 }
 
 // A leader never publishes wire data to waiters. Dropping its guard closes
@@ -504,7 +502,6 @@ impl Cache {
             Mutex::new(Entries {
                 lru: ArenaLru::new(capacity),
                 may_depend_on_route: false,
-                may_have_stale: false,
             })
         });
         Self {
@@ -545,7 +542,6 @@ impl Cache {
         };
         let mut entries = entries.lock().unwrap();
         entries.may_depend_on_route = false;
-        entries.may_have_stale = false;
         entries.lru.clear()
     }
 
@@ -569,8 +565,7 @@ impl Cache {
         if let Some(entries) = &self.entries {
             let mut entries = entries.lock().unwrap();
             let check_route = std::mem::take(&mut entries.may_depend_on_route);
-            let check_stale = std::mem::take(&mut entries.may_have_stale);
-            if check_route || check_stale {
+            if check_route || self.stale_ttl > 0 {
                 entries.lru.retain(|_, entry| {
                     !entry.route_dependent
                         && now.saturating_sub(entry.aged_at).as_secs() < u64::from(entry.ttl)
@@ -639,9 +634,7 @@ impl Cache {
                 && entry.positive
                 && !entry.route_dependent
                 && elapsed < u64::from(entry.ttl) + u64::from(self.stale_ttl);
-            if keep_stale {
-                entries.may_have_stale = true;
-            } else {
+            if !keep_stale {
                 entries.lru.remove_at(bpos, slot);
             }
             return false;
@@ -726,6 +719,17 @@ impl Cache {
     }
 
     fn store_key(&self, meta: QueryKey<'_>, owned_key: Arc<[u8]>, response: &[u8], split: bool) {
+        self.store_key_at(meta, owned_key, response, split, ttl_now());
+    }
+
+    fn store_key_at(
+        &self,
+        meta: QueryKey<'_>,
+        owned_key: Arc<[u8]>,
+        response: &[u8],
+        split: bool,
+        now: Duration,
+    ) {
         if response.len() > 4096
             || response.get(4..6) != Some(&[0, 1])
             || !response
@@ -765,23 +769,27 @@ impl Cache {
         let slab: Box<[u8]> = stored.into_boxed_slice();
         let mut entries = entries.lock().unwrap();
         // A concurrent miss may already have succeeded. A late failure must
-        // neither replace that result nor refresh another failure's deadline.
+        // neither replace a fresh entry nor refresh another fresh failure's
+        // deadline, but it may overwrite an expired stale entry.
         let failure = slab[3] & 15 == 2;
-        if failure && entries.lru.contains(meta.key()) {
+        if failure
+            && entries.lru.peek(meta.key()).is_some_and(|existing| {
+                now.saturating_sub(existing.aged_at).as_secs() < u64::from(existing.ttl)
+            })
+        {
             return;
         }
         // Manual rules are immutable for the lifetime of a resolver. A
         // configured split answer or a cached failure dies with this route.
         let route_dependent = split || failure;
         entries.may_depend_on_route |= route_dependent;
-        entries.may_have_stale |= self.stale_ttl > 0 && policy.positive && !route_dependent;
         entries.lru.put(
             owned_key,
             Entry {
                 route_dependent,
                 positive: policy.positive,
                 slab,
-                aged_at: ttl_now(),
+                aged_at: now,
                 ttl,
                 resp_len: response.len() as u16,
             },
@@ -1869,6 +1877,15 @@ mod tests {
                 .unwrap()
                 .aged_at;
             let mut out = Vec::new();
+            // Direct stale lookup on an untouched expired entry MUST enforce
+            // eligibility itself (only default-route positive entries qualify).
+            let got_direct = cache.get_stale_into_at(meta.as_key(), [0, 6], true, &mut out, || {
+                start + Duration::from_secs(60)
+            });
+            assert_eq!(
+                got_direct, expect_stale,
+                "{kind}: direct stale lookup eligibility mismatch"
+            );
             // After fresh expiry (60s), normal lookup MUST miss.
             assert!(
                 !cache.get_into_at(meta.as_key(), [0, 7], true, &mut out, || {
@@ -1917,5 +1934,63 @@ mod tests {
                 "{kind}: stale entry must not survive route change"
             );
         }
+
+        // Two-route-change regression: an entry still fresh on route change #1
+        // that expires untouched before route change #2 MUST be purged on #2.
+        let mut cache3 = Cache::new(true, 4);
+        cache3.stale_ttl = 300;
+        let t0 = Duration::from_secs(100);
+        cache3.store_key_at(meta.as_key(), meta.shared_key(), &positive_wire, false, t0);
+        cache3.invalidate_at(t0 + Duration::from_secs(10));
+        cache3.invalidate_at(t0 + Duration::from_secs(70));
+        let mut out = Vec::new();
+        assert!(
+            !cache3.get_stale_into_at(meta.as_key(), [0, 11], true, &mut out, || {
+                t0 + Duration::from_secs(71)
+            }),
+            "entry expiring between two route changes must not survive as stale"
+        );
+
+        // Fresh positive entry resists SERVFAIL overwrite, while an expired stale
+        // entry is replaced by the 1s SERVFAIL failure cache.
+        let mut cache4 = Cache::new(true, 4);
+        cache4.stale_ttl = 300;
+        cache4.store_key_at(meta.as_key(), meta.shared_key(), &positive_wire, false, t0);
+        cache4.store_key_at(
+            meta.as_key(),
+            meta.shared_key(),
+            &servfail_wire,
+            false,
+            t0 + Duration::from_secs(10),
+        );
+        assert!(
+            cache4.get_into_at(meta.as_key(), [0, 12], true, &mut out, || {
+                t0 + Duration::from_secs(10)
+            })
+        );
+        assert_eq!(
+            out[3] & 15,
+            0,
+            "fresh positive must not be replaced by SERVFAIL"
+        );
+
+        // After 61s the positive entry is stale; SERVFAIL now enters the 1s failure cache.
+        cache4.store_key_at(
+            meta.as_key(),
+            meta.shared_key(),
+            &servfail_wire,
+            false,
+            t0 + Duration::from_secs(61),
+        );
+        assert!(
+            cache4.get_into_at(meta.as_key(), [0, 13], true, &mut out, || {
+                t0 + Duration::from_secs(61)
+            })
+        );
+        assert_eq!(
+            out[3] & 15,
+            2,
+            "SERVFAIL must overwrite expired stale entry"
+        );
     }
 }

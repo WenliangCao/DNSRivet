@@ -1110,23 +1110,8 @@ impl Miss {
         };
         let answer = match &self.target {
             Destination::Default if manager.scoped.is_none() => {
-                match manager.forward_configured(query, client_tcp).await {
-                    ForwardDecision::Answered(answer) => Some(answer),
-                    ForwardDecision::Failed => None,
-                    ForwardDecision::FallbackNeeded => {
-                        if let Some(meta) = &self.meta {
-                            let mut stale = Vec::new();
-                            if stale_reply(cache, meta, query, client_tcp, &mut stale) {
-                                manager.mark_fallback_active();
-                                if let Some(m) = metrics {
-                                    Metrics::inc(&m.cache_stale_hits);
-                                }
-                                return stale;
-                            }
-                        }
-                        manager.forward_system_fallback(query, client_tcp).await
-                    }
-                }
+                self.forward_default_with_stale(manager, cache, query, client_tcp, metrics)
+                    .await
             }
             _ => {
                 Box::pin(self.forward_non_default(manager, cache, query, client_tcp, metrics)).await
@@ -1194,6 +1179,36 @@ impl Miss {
         None
     }
 
+    async fn forward_default_with_stale(
+        &self,
+        manager: &Manager,
+        cache: &Cache,
+        query: &Bytes,
+        client_tcp: bool,
+        metrics: Option<&Metrics>,
+    ) -> Option<crate::upstream::Answer> {
+        match manager.forward_configured(query, client_tcp).await {
+            ForwardDecision::Answered(answer) => Some(answer),
+            ForwardDecision::Failed => None,
+            ForwardDecision::FallbackNeeded => {
+                if let Some(meta) = &self.meta {
+                    let mut stale = Vec::new();
+                    if stale_reply(cache, meta, query, client_tcp, &mut stale) {
+                        manager.mark_fallback_active();
+                        if let Some(m) = metrics {
+                            Metrics::inc(&m.cache_stale_hits);
+                        }
+                        return Some(crate::upstream::Answer {
+                            bytes: stale,
+                            cacheable: false,
+                        });
+                    }
+                }
+                manager.forward_system_fallback(query, client_tcp).await
+            }
+        }
+    }
+
     async fn forward_non_default(
         &self,
         manager: &Manager,
@@ -1221,26 +1236,12 @@ impl Miss {
                 let request = async {
                     match selected {
                         Some(route) => manager.forward_scoped(query, client_tcp, route).await,
-                        None => match manager.forward_configured(query, client_tcp).await {
-                            ForwardDecision::Answered(answer) => Some(answer),
-                            ForwardDecision::Failed => None,
-                            ForwardDecision::FallbackNeeded => {
-                                if let Some(meta) = &self.meta {
-                                    let mut stale = Vec::new();
-                                    if stale_reply(cache, meta, query, client_tcp, &mut stale) {
-                                        manager.mark_fallback_active();
-                                        if let Some(m) = metrics {
-                                            Metrics::inc(&m.cache_stale_hits);
-                                        }
-                                        return Some(crate::upstream::Answer {
-                                            bytes: stale,
-                                            cacheable: false,
-                                        });
-                                    }
-                                }
-                                manager.forward_system_fallback(query, client_tcp).await
-                            }
-                        },
+                        None => {
+                            self.forward_default_with_stale(
+                                manager, cache, query, client_tcp, metrics,
+                            )
+                            .await
+                        }
                     }
                 };
                 if let Some(active) = &manager.scoped {
