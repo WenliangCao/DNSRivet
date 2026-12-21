@@ -510,7 +510,7 @@ impl Channel {
                 Err(SendFailure::Request(err)) => return Err(err.to_string()),
                 Err(SendFailure::RouteChanged) => {
                     self.state.lock().unwrap().fail(lease.generation, false);
-                    log::info!(
+                    log::debug!(
                         "upstream {}: route changed during an in-flight query; retrying immediately on a fresh connection",
                         self.up.name
                     );

@@ -192,7 +192,7 @@ pub(super) async fn refresh_loop(
         due: retry.then_some(Duration::ZERO),
         ..Discovery::default()
     };
-    let route_watcher = match events::RouteWatcher::open() {
+    let mut route_watcher = match events::RouteWatcher::open() {
         Ok(w) => {
             log::debug!("route monitor: event-driven AF_ROUTE active (60s safety backstop)");
             Some(w)
@@ -202,7 +202,7 @@ pub(super) async fn refresh_loop(
             None
         }
     };
-    let dns_vnode = if options.vpn || options.nat64 {
+    let mut dns_vnode = if options.vpn || options.nat64 {
         match events::VnodeWatcher::watch(Path::new(RESOLV_CONF_DIR)) {
             Ok(w) => {
                 log::debug!("scoped DNS monitor: event-driven kqueue VNODE on resolv.conf active");
@@ -216,6 +216,8 @@ pub(super) async fn refresh_loop(
     } else {
         None
     };
+    let mut route_errors = events::ErrorLimiter::new();
+    let mut vnode_errors = events::ErrorLimiter::new();
     let mut last_resolv = events::file_fingerprint(Path::new(RESOLV_CONF_PATH));
 
     let mut probes = JoinSet::new();
@@ -240,7 +242,7 @@ pub(super) async fn refresh_loop(
         None
     };
     let mut debounce_until: Option<Instant> = None;
-    let check_cadence = if route_watcher.is_some() {
+    let mut check_cadence = if route_watcher.is_some() {
         SAFETY_CHECK_INTERVAL
     } else {
         FALLBACK_POLL_INTERVAL
@@ -282,9 +284,21 @@ pub(super) async fn refresh_loop(
                     None => std::future::pending().await,
                 }
             } => {
-                if ev.is_ok() {
-                    Metrics::inc(&resolver.metrics.kernel_route_events);
-                    kernel_event = true;
+                match events::handle_watcher_result(&mut route_watcher, &mut route_errors, ev, Instant::now()) {
+                    events::WatchStep::Event => {
+                        Metrics::inc(&resolver.metrics.kernel_route_events);
+                        kernel_event = true;
+                    }
+                    events::WatchStep::TransientError => {
+                        // Treat transient errors (e.g. ENOBUFS) as a possible route change.
+                        kernel_event = true;
+                    }
+                    events::WatchStep::Disabled(err) => {
+                        log::warn!("AF_ROUTE watcher failed repeatedly ({err}); falling back to 1s route polling");
+                        check_cadence = FALLBACK_POLL_INTERVAL;
+                        safety_tick = Instant::now() + check_cadence;
+                        kernel_event = true;
+                    }
                 }
             }
             ev = async {
@@ -293,19 +307,36 @@ pub(super) async fn refresh_loop(
                     None => std::future::pending().await,
                 }
             } => {
-                if ev.is_ok() {
-                    // Filter unrelated `/private/var/run` churn (pid/sock files):
-                    // only react when `resolv.conf` actually changed.
-                    let current = events::file_fingerprint(Path::new(RESOLV_CONF_PATH));
-                    if current != last_resolv {
-                        last_resolv = current;
-                        Metrics::inc(&resolver.metrics.kernel_vnode_events);
+                match events::handle_watcher_result(&mut dns_vnode, &mut vnode_errors, ev, Instant::now()) {
+                    events::WatchStep::Event => {
+                        // Filter unrelated `/private/var/run` churn (pid/sock files):
+                        // only react when `resolv.conf` actually changed.
+                        let current = events::file_fingerprint(Path::new(RESOLV_CONF_PATH));
+                        if current != last_resolv {
+                            last_resolv = current;
+                            Metrics::inc(&resolver.metrics.kernel_vnode_events);
+                            if options.vpn || options.nat64 {
+                                next_scan = Some(Duration::ZERO);
+                            }
+                            kernel_event = true;
+                        } else {
+                            continue;
+                        }
+                    }
+                    events::WatchStep::TransientError => {
                         if options.vpn || options.nat64 {
                             next_scan = Some(Duration::ZERO);
                         }
                         kernel_event = true;
-                    } else {
-                        continue;
+                    }
+                    events::WatchStep::Disabled(err) => {
+                        log::warn!(
+                            "kqueue VNODE watcher on {RESOLV_CONF_DIR} failed repeatedly ({err}); falling back to 15s scoped DNS polling"
+                        );
+                        if options.vpn || options.nat64 {
+                            next_scan = Some(Duration::ZERO);
+                        }
+                        kernel_event = true;
                     }
                 }
             }

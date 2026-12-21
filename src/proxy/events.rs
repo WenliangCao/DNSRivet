@@ -16,9 +16,86 @@ use std::io::{self, ErrorKind};
 use std::os::fd::{AsFd, AsRawFd, RawFd};
 use std::os::unix::fs::MetadataExt;
 use std::path::Path;
-use std::time::SystemTime;
+use std::time::{Duration, Instant, SystemTime};
 use tokio::io::Interest;
 use tokio::io::unix::AsyncFd;
+
+/// Sliding window for detecting persistent kernel-watcher errors (e.g. closed/invalid fd).
+const WATCHER_ERROR_WINDOW: Duration = Duration::from_secs(1);
+const WATCHER_MAX_ERRORS: u32 = 3;
+
+/// Distinguishes transient watcher errors (e.g. `ENOBUFS` on an `AF_ROUTE` socket)
+/// from persistent failure (3 errors within 1 second) so event loops degrade cleanly
+/// to periodic polling instead of busy-spinning CPU.
+#[derive(Default)]
+pub(crate) struct ErrorLimiter {
+    window_start: Option<Instant>,
+    count: u32,
+}
+
+impl ErrorLimiter {
+    pub const fn new() -> Self {
+        Self {
+            window_start: None,
+            count: 0,
+        }
+    }
+
+    pub fn record_ok(&mut self) {
+        self.window_start = None;
+        self.count = 0;
+    }
+
+    /// Record an error at `now`. Returns `true` when persistent errors exceed
+    /// the threshold and the caller should drop the watcher and fall back to polling.
+    pub fn record_error(&mut self, now: Instant) -> bool {
+        match self.window_start {
+            Some(start) if now.saturating_duration_since(start) <= WATCHER_ERROR_WINDOW => {
+                self.count += 1;
+            }
+            _ => {
+                self.window_start = Some(now);
+                self.count = 1;
+            }
+        }
+        self.count >= WATCHER_MAX_ERRORS
+    }
+}
+
+/// Outcome of polling an optional kernel event watcher with automatic fallback.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum WatchStep {
+    /// Healthy notification from the kernel watcher.
+    Event,
+    /// Transient error (e.g. `ENOBUFS`): re-check state, keep watcher alive.
+    TransientError,
+    /// Persistent error (3 within 1s): watcher has been dropped; caller must fall back to polling.
+    Disabled(String),
+}
+
+/// Classify a watcher result, resetting error tracking on success and disabling
+/// the watcher on persistent failure.
+pub(crate) fn handle_watcher_result<W>(
+    watcher: &mut Option<W>,
+    limiter: &mut ErrorLimiter,
+    result: io::Result<usize>,
+    now: Instant,
+) -> WatchStep {
+    match result {
+        Ok(_) => {
+            limiter.record_ok();
+            WatchStep::Event
+        }
+        Err(err) => {
+            if limiter.record_error(now) {
+                *watcher = None;
+                WatchStep::Disabled(err.to_string())
+            } else {
+                WatchStep::TransientError
+            }
+        }
+    }
+}
 
 /// Metadata identity of a file used to filter unrelated directory vnode events.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -46,7 +123,11 @@ pub(crate) struct RouteWatcher {
 
 impl RouteWatcher {
     /// Open an `AF_ROUTE` raw socket. Succeeds without root on macOS.
-    #[allow(deprecated)] // Crate uses #![forbid(unsafe_code)]; `Socket` owns a valid fd for AsyncFd's lifetime.
+    // `tokio::io::unix::AsyncFd::with_interest` is deprecated in favor of `unsafe fn
+    // AsyncFd::register_with_interest` (tokio#8587). Under `#![forbid(unsafe_code)]`,
+    // `with_interest` is the only safe constructor; `Socket` owns a valid open fd for
+    // the full lifetime of `AsyncFd`.
+    #[allow(deprecated)]
     pub fn open() -> io::Result<Self> {
         let sock = Socket::new(Domain::from(nix::libc::AF_ROUTE), Type::RAW, None)?;
         sock.set_nonblocking(true)?;
@@ -105,7 +186,11 @@ pub(crate) struct VnodeWatcher {
 }
 
 impl VnodeWatcher {
-    #[allow(deprecated)] // Crate uses #![forbid(unsafe_code)]; `Kqueue` owns a valid fd for AsyncFd's lifetime.
+    // `tokio::io::unix::AsyncFd::with_interest` is deprecated in favor of `unsafe fn
+    // AsyncFd::register_with_interest` (tokio#8587). Under `#![forbid(unsafe_code)]`,
+    // `with_interest` is the only safe constructor; `KqHandle(Kqueue)` owns a valid
+    // open fd for the full lifetime of `AsyncFd`.
+    #[allow(deprecated)]
     pub fn watch(path: &Path) -> io::Result<Self> {
         let target = File::open(path)?;
         let kq = Kqueue::new().map_err(io::Error::from)?;
@@ -239,5 +324,75 @@ mod tests {
         assert_ne!(file_fingerprint(&target), Some(initial));
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn persistent_watcher_errors_disable_watcher_and_fall_back_without_spinning() {
+        let mut watcher = Some(());
+        let mut limiter = ErrorLimiter::new();
+        let mut watcher_calls = 0usize;
+        let mut poll_ticks = 0usize;
+        let mut cadence = Duration::from_secs(60);
+        let fallback_cadence = Duration::from_millis(20);
+        let mut next_tick = Instant::now() + cadence;
+
+        // Drive the exact select pattern used by refresh_loop / watchdog_loop with
+        // an injected always-failing watcher. After 3 errors within 1s, the watcher
+        // must be dropped and the loop must fall back to periodic polling cleanly.
+        let started = Instant::now();
+        while poll_ticks < 2 {
+            tokio::select! {
+                res = async {
+                    if watcher.is_some() {
+                        watcher_calls += 1;
+                        Err::<usize, io::Error>(io::Error::from_raw_os_error(nix::libc::EBADF))
+                    } else {
+                        std::future::pending().await
+                    }
+                } => {
+                    match handle_watcher_result(&mut watcher, &mut limiter, res, Instant::now()) {
+                        WatchStep::Event | WatchStep::TransientError => {}
+                        WatchStep::Disabled(_) => {
+                            cadence = fallback_cadence;
+                            next_tick = Instant::now() + cadence;
+                        }
+                    }
+                }
+                () = tokio::time::sleep_until(next_tick.into()) => {
+                    poll_ticks += 1;
+                    next_tick = Instant::now() + cadence;
+                }
+            }
+            assert!(
+                started.elapsed() < Duration::from_secs(1),
+                "fallback polling loop stalled"
+            );
+        }
+
+        assert!(watcher.is_none(), "broken watcher must be dropped");
+        assert_eq!(
+            watcher_calls, WATCHER_MAX_ERRORS as usize,
+            "broken watcher must not spin past threshold"
+        );
+        assert_eq!(poll_ticks, 2);
+        assert!(
+            started.elapsed() >= fallback_cadence * 2 - Duration::from_millis(5),
+            "fallback loop must pace by polling interval instead of spinning"
+        );
+
+        // Also verify transient errors spaced >1s apart do not trip the limiter.
+        let mut transient_watcher = Some(());
+        let mut transient_limiter = ErrorLimiter::new();
+        let t0 = Instant::now();
+        for step in 0..5 {
+            let step_out = handle_watcher_result(
+                &mut transient_watcher,
+                &mut transient_limiter,
+                Err(io::Error::from_raw_os_error(nix::libc::ENOBUFS)),
+                t0 + Duration::from_secs(step * 2),
+            );
+            assert_eq!(step_out, WatchStep::TransientError);
+        }
+        assert!(transient_watcher.is_some());
     }
 }

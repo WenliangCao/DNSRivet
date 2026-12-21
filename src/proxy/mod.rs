@@ -43,9 +43,12 @@ const WATCHDOG_INTERVAL: Duration = Duration::from_secs(120);
 const WATCHDOG_SLOW_INTERVAL: Duration = Duration::from_secs(1800);
 /// Coalesce macOS atomic `preferences.plist` writes before reading back.
 const WATCHDOG_VNODE_DEBOUNCE: Duration = Duration::from_millis(150);
-/// A reassert followed by renewed drift within this many ticks counts as one
-/// flap strike; this many strikes switch to the slow cadence.
-const FLAP_WINDOW_TICKS: u32 = 3;
+/// A reassert followed by renewed drift within this window counts as a flap
+/// strike (matching the original 3 × 120s window, independent of how many
+/// vnode events fire in between); `FLAP_STRIKES` strikes switch to slow mode.
+const FLAP_WINDOW: Duration = Duration::from_secs(360);
+/// Sustained stability required before leaving slow mode (3 × 30 min).
+const SLOW_MODE_RECOVERY: Duration = Duration::from_secs(3 * 1800);
 const FLAP_STRIKES: u32 = 3;
 
 fn watchdog_address(managed: bool, listeners: &[SocketAddr]) -> Option<IpAddr> {
@@ -174,16 +177,15 @@ async fn watchdog_loop(server: IpAddr, resolver: Arc<Resolver>) {
         log::info!("takeover watchdog inactive: not running as root");
         return;
     }
-    let prefs_watcher =
+    let mut prefs_watcher =
         events::VnodeWatcher::watch(Path::new("/Library/Preferences/SystemConfiguration")).ok();
     if prefs_watcher.is_some() {
         log::debug!("takeover watchdog: kqueue VNODE active on SystemConfiguration");
     }
+    let mut vnode_errors = events::ErrorLimiter::new();
     let mut interval = tokio::time::interval(WATCHDOG_INTERVAL);
     interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-    let mut ticks_since_reassert: Option<u32> = None;
-    let mut flap_strikes = 0u32;
-    let mut slow_mode = false;
+    let mut flap = WatchdogFlap::default();
     let mut last_stamp = None;
     let mut first = true;
     loop {
@@ -191,23 +193,40 @@ async fn watchdog_loop(server: IpAddr, resolver: Arc<Resolver>) {
             first = false;
             interval.tick().await;
         } else {
-            let vnode_triggered = tokio::select! {
-                _ = interval.tick() => false,
+            let vnode_event = tokio::select! {
+                _ = interval.tick() => None,
                 ev = async {
                     match &prefs_watcher {
-                        Some(w) if !slow_mode => w.wait_change().await,
+                        Some(w) if !flap.slow_mode => w.wait_change().await,
                         _ => std::future::pending().await,
                     }
-                } => ev.is_ok(),
+                } => Some(ev),
             };
-            if vnode_triggered {
-                Metrics::inc(&resolver.metrics.kernel_vnode_events);
-                tokio::time::sleep(WATCHDOG_VNODE_DEBOUNCE).await;
+            if let Some(ev) = vnode_event {
+                match events::handle_watcher_result(
+                    &mut prefs_watcher,
+                    &mut vnode_errors,
+                    ev,
+                    Instant::now(),
+                ) {
+                    events::WatchStep::Event => {
+                        Metrics::inc(&resolver.metrics.kernel_vnode_events);
+                        tokio::time::sleep(WATCHDOG_VNODE_DEBOUNCE).await;
+                    }
+                    events::WatchStep::TransientError => {
+                        tokio::time::sleep(WATCHDOG_VNODE_DEBOUNCE).await;
+                    }
+                    events::WatchStep::Disabled(err) => {
+                        log::warn!(
+                            "takeover watchdog kqueue VNODE failed repeatedly ({err}); falling back to periodic checks"
+                        );
+                    }
+                }
             }
         }
         let stamp = crate::osdns::watchdog_stamp();
         if stamp.is_some() && stamp == last_stamp {
-            if record_stable_tick(&mut ticks_since_reassert, &mut flap_strikes, &mut slow_mode) {
+            if flap.record_stable(Instant::now()) {
                 set_watchdog_interval(&mut interval, WATCHDOG_INTERVAL);
                 log::info!("DNS settings stable again; watchdog back to normal cadence");
             }
@@ -248,8 +267,7 @@ async fn watchdog_loop(server: IpAddr, resolver: Arc<Resolver>) {
                 } else if let Some(reason) = capture_error {
                     log::debug!("runtime system DNS fallback not refreshed: {reason}");
                 }
-                if record_stable_tick(&mut ticks_since_reassert, &mut flap_strikes, &mut slow_mode)
-                {
+                if flap.record_stable(Instant::now()) {
                     set_watchdog_interval(&mut interval, WATCHDOG_INTERVAL);
                     log::info!("DNS settings stable again; watchdog back to normal cadence");
                 }
@@ -273,14 +291,7 @@ async fn watchdog_loop(server: IpAddr, resolver: Arc<Resolver>) {
                     log::info!("runtime system DNS fallback refreshed: {captured:?}");
                     resolver.update_system(captured);
                 }
-                flap_strikes = if ticks_since_reassert.is_some() {
-                    flap_strikes + 1
-                } else {
-                    1
-                };
-                ticks_since_reassert = Some(0);
-                if flap_strikes >= FLAP_STRIKES && !slow_mode {
-                    slow_mode = true;
+                if flap.record_reassert(Instant::now()) {
                     set_watchdog_interval(&mut interval, WATCHDOG_SLOW_INTERVAL);
                     log::warn!(
                         "DNS settings keep being rewritten externally; another DNS manager may be active — checking every {}s from now on",
@@ -299,23 +310,59 @@ fn set_watchdog_interval(interval: &mut tokio::time::Interval, period: Duration)
     interval.reset();
 }
 
-fn record_stable_tick(
-    ticks_since_reassert: &mut Option<u32>,
-    flap_strikes: &mut u32,
-    slow_mode: &mut bool,
-) -> bool {
-    if let Some(ticks) = ticks_since_reassert {
-        *ticks += 1;
-        if *ticks >= FLAP_WINDOW_TICKS {
-            *ticks_since_reassert = None;
-            *flap_strikes = 0;
-            if *slow_mode {
-                *slow_mode = false;
+/// Time-windowed flap detector for event-driven watchdog checks.
+///
+/// Counting checks instead of elapsed time breaks when kqueue vnode events fire
+/// on watchdog self-writes or unrelated `SystemConfiguration` plist churn; using
+/// monotonic elapsed time keeps the 6-minute flap window and 90-minute recovery
+/// window invariant regardless of event frequency.
+#[derive(Default)]
+struct WatchdogFlap {
+    last_reassert: Option<Instant>,
+    strikes: u32,
+    slow_mode: bool,
+}
+
+impl WatchdogFlap {
+    /// Record a takeover reassertion. Returns `true` when entering slow mode.
+    fn record_reassert(&mut self, now: Instant) -> bool {
+        let within_window = self
+            .last_reassert
+            .is_some_and(|at| now.saturating_duration_since(at) <= FLAP_WINDOW);
+        self.strikes = if self.slow_mode || within_window {
+            self.strikes.saturating_add(1)
+        } else {
+            1
+        };
+        self.last_reassert = Some(now);
+        if self.strikes >= FLAP_STRIKES && !self.slow_mode {
+            self.slow_mode = true;
+            return true;
+        }
+        false
+    }
+
+    /// Record a clean/unchanged observation. Returns `true` when exiting slow mode.
+    fn record_stable(&mut self, now: Instant) -> bool {
+        let Some(at) = self.last_reassert else {
+            return false;
+        };
+        let elapsed = now.saturating_duration_since(at);
+        if self.slow_mode {
+            if elapsed >= SLOW_MODE_RECOVERY {
+                self.last_reassert = None;
+                self.strikes = 0;
+                self.slow_mode = false;
                 return true;
             }
+            return false;
         }
+        if elapsed >= FLAP_WINDOW {
+            self.last_reassert = None;
+            self.strikes = 0;
+        }
+        false
     }
-    false
 }
 
 /// The listeners and in-flight requests share one immutable routing table
@@ -1935,31 +1982,59 @@ mod tests {
     }
 
     #[test]
-    fn record_stable_tick_exits_slow_mode_after_flap_window() {
-        let mut ticks_since = Some(0);
-        let mut strikes = FLAP_STRIKES;
-        let mut slow_mode = true;
+    fn watchdog_flap_enters_slow_mode_under_external_rewrites_and_ignores_self_writes() {
+        let t0 = Instant::now();
+        let mut flap = WatchdogFlap::default();
+        let mut last_stamp = Some(1u64);
+        let mut current_stamp = 1u64;
+        let mut reasserts = 0u32;
 
-        assert!(!record_stable_tick(
-            &mut ticks_since,
-            &mut strikes,
-            &mut slow_mode
-        ));
-        assert!(slow_mode);
-        assert!(!record_stable_tick(
-            &mut ticks_since,
-            &mut strikes,
-            &mut slow_mode
-        ));
-        assert!(slow_mode);
-        assert!(record_stable_tick(
-            &mut ticks_since,
-            &mut strikes,
-            &mut slow_mode
-        ));
-        assert!(!slow_mode);
-        assert_eq!(strikes, 0);
-        assert!(ticks_since.is_none());
+        // Simulate an external DNS manager overwriting preferences every 10s,
+        // with each watchdog reassert triggering its own vnode echo 150ms later
+        // plus bursts of unrelated SystemConfiguration vnode events.
+        for round in 0..10u64 {
+            let now = t0 + Duration::from_secs(round * 10);
+            if flap.slow_mode {
+                // Slow mode pauses vnode reactions until slow interval elapses.
+                break;
+            }
+            // External write changes preferences stamp -> drift detected -> reassert.
+            current_stamp += 1;
+            assert_ne!(Some(current_stamp), last_stamp);
+            reasserts += 1;
+            // Watchdog writes preferences.plist and records the post-write stamp.
+            current_stamp += 1;
+            last_stamp = Some(current_stamp);
+            let entered_slow = flap.record_reassert(now);
+            assert_eq!(entered_slow, reasserts == FLAP_STRIKES);
+
+            // 150ms later: vnode event from watchdog's OWN write arrives.
+            // Stamp matches `last_stamp` -> NOT misclassified as drift, and does
+            // NOT reset flap strikes despite rapid vnode firing.
+            let self_echo = now + WATCHDOG_VNODE_DEBOUNCE;
+            assert_eq!(Some(current_stamp), last_stamp);
+            assert!(!flap.record_stable(self_echo));
+            for burst in 1..=5 {
+                assert!(!flap.record_stable(self_echo + Duration::from_millis(burst * 50)));
+            }
+        }
+
+        // Reassertions are strictly bounded at FLAP_STRIKES (3) before slow mode engages.
+        assert_eq!(reasserts, FLAP_STRIKES);
+        assert!(flap.slow_mode);
+
+        // Stable checks before SLOW_MODE_RECOVERY (90m) keep slow mode active.
+        let last_at = flap.last_reassert.unwrap();
+        assert!(!flap.record_stable(last_at + WATCHDOG_SLOW_INTERVAL));
+        assert!(flap.slow_mode);
+        assert!(!flap.record_stable(last_at + WATCHDOG_SLOW_INTERVAL * 2));
+        assert!(flap.slow_mode);
+
+        // Once sustained stability reaches SLOW_MODE_RECOVERY, slow mode exits cleanly.
+        assert!(flap.record_stable(last_at + SLOW_MODE_RECOVERY));
+        assert!(!flap.slow_mode);
+        assert_eq!(flap.strikes, 0);
+        assert!(flap.last_reassert.is_none());
     }
 
     fn named_a_query(id: u16, labels: &[&[u8]]) -> Vec<u8> {
