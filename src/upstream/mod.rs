@@ -48,6 +48,7 @@ pub struct Manager {
     pub scoped: Option<watch::Sender<Vec<crate::osdns::ScopedRoute>>>,
     fallback_active: AtomicBool,
     fallback_failed: AtomicBool,
+    system_fallback_queries: AtomicU64,
     recovery_flush: Option<Arc<tokio::sync::Notify>>,
 }
 
@@ -188,6 +189,7 @@ impl Manager {
             scoped: None,
             fallback_active: AtomicBool::new(false),
             fallback_failed: AtomicBool::new(false),
+            system_fallback_queries: AtomicU64::new(0),
             recovery_flush: None,
         })
     }
@@ -199,6 +201,10 @@ impl Manager {
 
     pub fn fallback_active(&self) -> bool {
         self.fallback_active.load(Ordering::Relaxed)
+    }
+
+    pub fn system_fallback_queries(&self) -> u64 {
+        self.system_fallback_queries.load(Ordering::Relaxed)
     }
 
     pub fn upstream_snapshots(&self) -> Vec<UpstreamSnapshot> {
@@ -555,11 +561,14 @@ impl Manager {
             }
             return None;
         }
-        if track_fallback && !self.fallback_active.swap(true, Ordering::Relaxed) {
-            log::warn!(
-                "all configured upstreams failed ({}); using pre-takeover system DNS directly",
-                self.failure_summary()
-            );
+        if track_fallback {
+            self.system_fallback_queries.fetch_add(1, Ordering::Relaxed);
+            if !self.fallback_active.swap(true, Ordering::Relaxed) {
+                log::warn!(
+                    "all configured upstreams failed ({}); using pre-takeover system DNS directly",
+                    self.failure_summary()
+                );
+            }
         }
         for server in &system_fallback {
             let attempt = legacy::query(*server, query, client_tcp);

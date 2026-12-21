@@ -13,7 +13,7 @@ pub struct Metrics {
     pub cache_coalesced: AtomicU64,
     pub split_manual: AtomicU64,
     pub split_scoped: AtomicU64,
-    pub system_fallback: AtomicU64,
+    pub servfail_sent: AtomicU64,
     pub local_errors: AtomicU64,
     pub dropped_inflight: AtomicU64,
 }
@@ -35,7 +35,7 @@ impl Metrics {
             cache_coalesced: AtomicU64::new(0),
             split_manual: AtomicU64::new(0),
             split_scoped: AtomicU64::new(0),
-            system_fallback: AtomicU64::new(0),
+            servfail_sent: AtomicU64::new(0),
             local_errors: AtomicU64::new(0),
             dropped_inflight: AtomicU64::new(0),
         }
@@ -61,7 +61,7 @@ impl Metrics {
             cache_coalesced: load(&self.cache_coalesced),
             split_manual: load(&self.split_manual),
             split_scoped: load(&self.split_scoped),
-            system_fallback: load(&self.system_fallback),
+            servfail_sent: load(&self.servfail_sent),
             local_errors: load(&self.local_errors),
             dropped_inflight: load(&self.dropped_inflight),
         }
@@ -78,7 +78,7 @@ pub struct Snapshot {
     pub cache_coalesced: u64,
     pub split_manual: u64,
     pub split_scoped: u64,
-    pub system_fallback: u64,
+    pub servfail_sent: u64,
     pub local_errors: u64,
     pub dropped_inflight: u64,
 }

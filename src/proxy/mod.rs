@@ -316,6 +316,7 @@ impl Controller for Resolver {
             cache_entries,
             cache_capacity,
             fallback_active: self.manager.fallback_active(),
+            system_fallback_queries: self.manager.system_fallback_queries(),
             split_rules: self.rules.len(),
             scoped_routes,
             metrics: self.metrics.snapshot(),
@@ -1017,20 +1018,13 @@ impl Miss {
         };
         let answer = match &self.target {
             Destination::Default if manager.scoped.is_none() => {
-                let ans = manager.forward_answer(query, client_tcp).await;
-                if ans.as_ref().is_some_and(|a| !a.cacheable)
-                    && manager.fallback_active()
-                    && let Some(m) = metrics
-                {
-                    Metrics::inc(&m.system_fallback);
-                }
-                ans
+                manager.forward_answer(query, client_tcp).await
             }
             _ => Box::pin(self.forward_non_default(manager, cache, query, client_tcp)).await,
         };
         let Some(mut answer) = answer else {
             if let Some(m) = metrics {
-                Metrics::inc(&m.local_errors);
+                Metrics::inc(&m.servfail_sent);
             }
             return wire::servfail_response(query);
         };
@@ -1073,6 +1067,9 @@ impl Miss {
             Destination::Scoped(_) => false,
         };
         if !current {
+            if let Some(m) = metrics {
+                Metrics::inc(&m.servfail_sent);
+            }
             return Some(wire::servfail_response(query));
         }
         let mut reply = Vec::new();

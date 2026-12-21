@@ -8,13 +8,13 @@
 
 use crate::metrics::Snapshot as MetricsSnapshot;
 use crate::upstream::UpstreamSnapshot;
-use std::io::{BufRead, BufReader, Read, Write};
-use std::os::unix::fs::{FileTypeExt, PermissionsExt};
+use std::io::{BufRead, BufReader, ErrorKind, Read, Write};
+use std::os::unix::fs::{FileTypeExt, MetadataExt, PermissionsExt};
 use std::os::unix::net::UnixStream as StdUnixStream;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader as TokioBufReader};
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader as TokioBufReader};
 use tokio::net::{UnixListener, UnixStream};
 use tokio::sync::Semaphore;
 
@@ -30,6 +30,7 @@ pub struct StatusSnapshot {
     pub cache_entries: usize,
     pub cache_capacity: usize,
     pub fallback_active: bool,
+    pub system_fallback_queries: u64,
     pub split_rules: usize,
     pub scoped_routes: usize,
     pub metrics: MetricsSnapshot,
@@ -43,12 +44,16 @@ pub trait Controller: Send + Sync + 'static {
 
 pub struct SocketGuard {
     path: PathBuf,
+    dev: u64,
+    ino: u64,
 }
 
 impl Drop for SocketGuard {
     fn drop(&mut self) {
         if let Ok(meta) = std::fs::symlink_metadata(&self.path)
             && meta.file_type().is_socket()
+            && meta.dev() == self.dev
+            && meta.ino() == self.ino
         {
             let _ = std::fs::remove_file(&self.path);
         }
@@ -63,14 +68,35 @@ pub fn bind(path: &Path) -> Result<(UnixListener, SocketGuard), String> {
             .map_err(|e| format!("create control socket directory {}: {e}", parent.display()))?;
     }
     if let Ok(meta) = std::fs::symlink_metadata(path) {
-        if meta.file_type().is_socket() {
-            std::fs::remove_file(path)
-                .map_err(|e| format!("remove stale control socket {}: {e}", path.display()))?;
-        } else {
+        if !meta.file_type().is_socket() {
             return Err(format!(
                 "refusing to replace non-socket path at {}",
                 path.display()
             ));
+        }
+        // Probe before unlinking so a second instance never steals an active socket.
+        match StdUnixStream::connect(path) {
+            Ok(_) => {
+                return Err(format!(
+                    "control socket {} is already in use by another DNSRivet instance",
+                    path.display()
+                ));
+            }
+            Err(err)
+                if matches!(
+                    err.kind(),
+                    ErrorKind::ConnectionRefused | ErrorKind::NotFound
+                ) =>
+            {
+                std::fs::remove_file(path)
+                    .map_err(|e| format!("remove stale control socket {}: {e}", path.display()))?;
+            }
+            Err(err) => {
+                return Err(format!(
+                    "control socket {} already exists and cannot be probed ({err})",
+                    path.display()
+                ));
+            }
         }
     }
     let listener = UnixListener::bind(path)
@@ -79,10 +105,16 @@ pub fn bind(path: &Path) -> Result<(UnixListener, SocketGuard), String> {
         let _ = std::fs::remove_file(path);
         format!("secure control socket {}: {e}", path.display())
     })?;
+    let meta = std::fs::symlink_metadata(path).map_err(|e| {
+        let _ = std::fs::remove_file(path);
+        format!("stat control socket {}: {e}", path.display())
+    })?;
     Ok((
         listener,
         SocketGuard {
             path: path.to_path_buf(),
+            dev: meta.dev(),
+            ino: meta.ino(),
         },
     ))
 }
@@ -108,25 +140,14 @@ pub async fn serve(listener: UnixListener, controller: Arc<dyn Controller>) {
 
 async fn handle_conn(mut stream: UnixStream, controller: &dyn Controller) -> std::io::Result<()> {
     let (read_half, mut write_half) = stream.split();
-    let mut reader = TokioBufReader::new(read_half);
-    let mut line = String::new();
-    let mut total = 0usize;
-    loop {
-        let mut chunk = Vec::new();
-        let n = reader.read_until(b'\n', &mut chunk).await?;
-        if n == 0 {
-            break;
-        }
-        total += n;
-        if total > MAX_CMD_LEN {
-            write_half.write_all(b"ERR command too long\n").await?;
-            return Ok(());
-        }
-        line.push_str(&String::from_utf8_lossy(&chunk));
-        if line.ends_with('\n') {
-            break;
-        }
+    let mut reader = TokioBufReader::new(read_half.take((MAX_CMD_LEN + 1) as u64));
+    let mut buf = Vec::with_capacity(64);
+    reader.read_until(b'\n', &mut buf).await?;
+    if buf.len() > MAX_CMD_LEN {
+        write_half.write_all(b"ERR command too long\n").await?;
+        return write_half.shutdown().await;
     }
+    let line = String::from_utf8_lossy(&buf);
     let reply = match line.trim() {
         "STATS" => format!("OK\n{}", format_stats_text(&controller.snapshot())),
         "STATS JSON" => format!("OK\n{}\n", format_stats_json(&controller.snapshot())),
@@ -142,11 +163,15 @@ async fn handle_conn(mut stream: UnixStream, controller: &dyn Controller) -> std
 }
 
 fn send_command(socket: &Path, command: &str) -> Result<String, String> {
-    let mut stream = StdUnixStream::connect(socket).map_err(|e| {
-        format!(
+    let mut stream = StdUnixStream::connect(socket).map_err(|e| match e.kind() {
+        ErrorKind::PermissionDenied => format!(
+            "permission denied connecting to {} (run with sudo)",
+            socket.display()
+        ),
+        _ => format!(
             "cannot connect to control socket {} ({e}); is DNSRivet running?",
             socket.display()
-        )
+        ),
     })?;
     let _ = stream.set_read_timeout(Some(CLIENT_TIMEOUT));
     let _ = stream.set_write_timeout(Some(CLIENT_TIMEOUT));
@@ -211,10 +236,11 @@ fn format_stats_text(s: &StatusSnapshot) -> String {
         s.version, m.uptime_secs
     ));
     out.push_str(&format!(
-        "Queries      {} total ({} UDP, {} TCP, {} local errors, {} dropped)\n",
+        "Queries      {} total ({} UDP, {} TCP, {} SERVFAIL, {} local errors, {} dropped)\n",
         m.total_queries(),
         m.queries_udp,
         m.queries_tcp,
+        m.servfail_sent,
         m.local_errors,
         m.dropped_inflight,
     ));
@@ -238,7 +264,7 @@ fn format_stats_text(s: &StatusSnapshot) -> String {
         s.scoped_routes,
         m.split_scoped,
         if s.fallback_active { "active" } else { "standby" },
-        m.system_fallback,
+        s.system_fallback_queries,
     ));
     out.push_str("Upstreams:\n");
     for up in &s.upstreams {
@@ -287,12 +313,13 @@ fn format_stats_json(s: &StatusSnapshot) -> String {
     }
     ups.push(']');
     format!(
-        "{{\"version\":{},\"uptime_secs\":{},\"queries\":{{\"total\":{},\"udp\":{},\"tcp\":{},\"local_errors\":{},\"dropped_inflight\":{}}},\"cache\":{{\"enabled\":{},\"entries\":{},\"capacity\":{},\"hits\":{},\"misses\":{},\"hit_rate_pct\":{:.2},\"coalesced\":{}}},\"routing\":{{\"split_rules\":{},\"split_manual\":{},\"scoped_routes\":{},\"split_scoped\":{},\"fallback_active\":{},\"system_fallback\":{}}},\"upstreams\":{}}}",
+        "{{\"version\":{},\"uptime_secs\":{},\"queries\":{{\"total\":{},\"udp\":{},\"tcp\":{},\"servfail_sent\":{},\"local_errors\":{},\"dropped_inflight\":{}}},\"cache\":{{\"enabled\":{},\"entries\":{},\"capacity\":{},\"hits\":{},\"misses\":{},\"hit_rate_pct\":{:.2},\"coalesced\":{}}},\"routing\":{{\"split_rules\":{},\"split_manual\":{},\"scoped_routes\":{},\"split_scoped\":{},\"fallback_active\":{},\"system_fallback\":{}}},\"upstreams\":{}}}",
         json_escape(s.version),
         m.uptime_secs,
         m.total_queries(),
         m.queries_udp,
         m.queries_tcp,
+        m.servfail_sent,
         m.local_errors,
         m.dropped_inflight,
         s.cache_enabled,
@@ -307,7 +334,7 @@ fn format_stats_json(s: &StatusSnapshot) -> String {
         s.scoped_routes,
         m.split_scoped,
         s.fallback_active,
-        m.system_fallback,
+        s.system_fallback_queries,
         ups,
     )
 }
@@ -330,6 +357,7 @@ mod tests {
                 cache_entries: 12,
                 cache_capacity: 4096,
                 fallback_active: false,
+                system_fallback_queries: 0,
                 split_rules: 1,
                 scoped_routes: 0,
                 metrics: crate::metrics::Metrics::new().snapshot(),
@@ -402,8 +430,51 @@ mod tests {
             .unwrap_err();
         assert!(err.contains("unknown command"));
 
+        // Oversized command must be rejected cleanly without unbounded buffering.
+        let path = sock_path.clone();
+        let long_cmd = "A".repeat(MAX_CMD_LEN + 64);
+        let err = tokio::task::spawn_blocking(move || send_command(&path, &long_cmd))
+            .await
+            .unwrap()
+            .unwrap_err();
+        assert!(err.contains("command too long"));
+
         server.abort();
         drop(guard);
+        assert!(!sock_path.exists());
+    }
+
+    #[tokio::test]
+    async fn second_instance_cannot_steal_active_control_socket() {
+        let stamp = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_micros()
+            % 1_000_000;
+        let sock_path =
+            std::env::temp_dir().join(format!("dr2-{}-{stamp}.sock", std::process::id()));
+        let (listener1, guard1) = bind(&sock_path).unwrap();
+        let ctrl = Arc::new(DummyController {
+            flushes: AtomicUsize::new(0),
+        });
+        let server = tokio::spawn(serve(listener1, ctrl));
+
+        // Second instance binding the same live path must fail without unlinking it.
+        let err = bind(&sock_path)
+            .err()
+            .expect("second bind on active socket must fail");
+        assert!(err.contains("already in use"), "got: {err}");
+
+        // First instance's control socket remains fully functional.
+        let path = sock_path.clone();
+        let stats = tokio::task::spawn_blocking(move || request_stats(Some(&path), false))
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(stats.contains("12/4096 entries"));
+
+        server.abort();
+        drop(guard1);
         assert!(!sock_path.exists());
     }
 }
