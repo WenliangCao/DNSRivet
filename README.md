@@ -398,9 +398,11 @@ marker have not changed. A new service already using a takeover address is
 skipped with a warning, allowing other services to be repaired without inventing
 its original DNS settings.
 
-A route-source check runs once per second for both IPv4 and IPv6. A change or
-loss retires the previous runtime resolver list and cancels outstanding system
-DNS retries. Until fresh discovery succeeds, system queries fail with SERVFAIL.
+A route-source check uses event-driven `AF_ROUTE` notifications with a 60-second
+safety backstop. If the watcher cannot open or repeatedly fails, DNSRivet polls
+IPv4 and IPv6 routes at a 1-second interval. A change or loss retires the previous
+runtime resolver list and cancels outstanding system DNS retries. Until fresh
+discovery succeeds, system queries fail with SERVFAIL.
 Discovery retries after 1, 2, 5 and then every 30 seconds. DNSRivet checks
 the selected interface. During takeover it uses the saved manual
 DNS only for the same location and service. Otherwise it reads the current
@@ -491,9 +493,10 @@ Set `vpn_split_dns = true` in `[service]` to discover VPN suffixes in
 on verified numbered utun, ipsec, ppp, tun, tap and wg interfaces. It ignores
 catch-alls and mDNS. Your explicit split rules always win. Otherwise the longest
 VPN suffix uses only that tunnel's resolvers, without shared caching or public
-fallback. DNSRivet checks for link changes every second and refreshes the
-snapshot every 15 seconds. This option requires a readable DNS snapshot at
-startup. If a refresh fails, known VPN suffixes return SERVFAIL. A suffix
+fallback. Scoped DNS snapshots refresh on `resolv.conf` changes through a
+kqueue VNODE watcher. If the watcher cannot open or repeatedly fails, DNSRivet
+polls the snapshot every 15 seconds. This option requires a readable DNS
+snapshot at startup. If a refresh fails, known VPN suffixes return SERVFAIL. A suffix
 still advertised without a verifiable interface stays unavailable until the
 tunnel is verified or a valid snapshot withdraws that suffix. If only a
 verified non-tunnel interface such as Wi-Fi still advertises the suffix,
@@ -808,8 +811,9 @@ DNS。监听器必须为 `example.com A` 返回完整应答，且查询名或 CN
 
 如果 macOS 报告了启动后新出现的启用网络服务，看门狗会先记录该服务原有的 DNS，
 再将它指向 DNSRivet；执行 `stop` 时会连同原有服务一起恢复。每次看门狗检查时，
-DNSRivet 还会尝试从非 loopback 全局 resolver 刷新运行时回退列表。另有每秒一次的
-IPv4/IPv6 路由源地址检查。地址变化或路由消失时，立即停用旧列表并取消在途系统 DNS 重试。
+DNSRivet 还会尝试从非 loopback 全局 resolver 刷新运行时回退列表。IPv4/IPv6 路由源地址
+通过 AF_ROUTE 事件驱动监视，每 60 秒做一次安全检查。监听器无法启用或持续失败时，
+每 1 秒轮询路由。地址变化或路由消失时，立即停用旧列表并取消在途系统 DNS 重试。
 发现失败则依次间隔 1、2、5 秒重试，之后每 30 秒重试，期间无可用系统 DNS 时返回 SERVFAIL。
 接管中的服务仅对同一网络位置、同一服务沿用备份中的
 手动 DNS；否则先读取当前服务的手动 DNS，再尝试 DHCP。只读探测会过滤回环地址，
@@ -926,8 +930,9 @@ IP 目标冲突的名称时才报错。请改名或选用无歧义的 `upstream.
 在 `[service]` 中启用 `vpn_split_dns = true` 后，从 `scutil --dns` 读取已核对
 接口编号的 utun、ipsec、ppp、tun、tap、wg 隧道域名或 scoped 搜索后缀，跳过
 全匹配和 mDNS。手写规则优先，否则最长匹配的 VPN 后缀只走对应隧道，不共享缓存，
-失败不转公共上游。启用该选项后，启动时必须能读取 DNS 快照。每秒检查接口变化，
-每 15 秒刷新一次快照。刷新失败时，已知的 VPN 后缀返回 SERVFAIL。若后缀仍在通告
+失败不转公共上游。启用该选项后，启动时必须能读取 DNS 快照。kqueue VNODE 监听
+`resolv.conf` 变化并触发快照刷新。监听器无法启用或持续失败时，每 15 秒轮询快照。
+刷新失败时，已知的 VPN 后缀返回 SERVFAIL。若后缀仍在通告
 但无法核实接口，继续暂停转发，直到验证通过或有效快照确认移除该后缀。
 如果仅有已核实的 Wi-Fi 等非隧道接口仍在通告该后缀，则恢复正常路由。
 始终需要保密的域名请设置显式分流，以覆盖断连及发现延迟。
