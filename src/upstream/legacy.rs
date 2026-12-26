@@ -185,8 +185,7 @@ fn try_recv_matching(
             let mut buf = buf[..n].to_vec();
             if n > MAX_UDP_RESPONSE {
                 crate::wire::truncate_to(&mut buf, MAX_UDP_RESPONSE, query);
-                // A compressed question can refer into bytes truncation removes
-                // or rewrites. Keep the post-mutation guarantee at this boundary.
+                // Keep the post-mutation response guarantee at this boundary.
                 crate::wire::validate_response(query, &buf)
                     .map_err(|err| format!("truncated udp response rejected: {err}"))?;
             }
@@ -542,7 +541,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn clipping_rejects_a_question_pointing_into_removed_bytes() {
+    async fn forward_question_pointer_is_ignored_before_accepting_a_valid_reply() {
         let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
         let addr = socket.local_addr().unwrap();
         let request = query_bytes(0x1234);
@@ -550,26 +549,27 @@ mod tests {
         let responder = tokio::spawn(async move {
             let mut received = [0; 512];
             let (_, peer) = socket.recv_from(&mut received).await.unwrap();
-            let mut response = sent[..12].to_vec();
-            response[2] |= 0x80;
-            response[..2].copy_from_slice(&received[..2]);
-            response[7] = 1;
-            // The question is valid before clipping but references NULL RDATA.
-            response.extend_from_slice(&[0xc0, 29, 0, 1, 0, 1]);
-            response.extend_from_slice(&[0, 0, 10, 0, 1, 0, 0, 0, 60, 0x0f, 0xe4, 1, b'a', 0]);
-            response.resize(4097, 0);
-            crate::wire::validate_response(&sent, &response).unwrap();
-            socket.send_to(&response, peer).await.unwrap();
+            let mut invalid = sent[..12].to_vec();
+            invalid[2] |= 0x80;
+            invalid[..2].copy_from_slice(&received[..2]);
+            invalid[7] = 1;
+            invalid.extend_from_slice(&[0xc0, 18, 0, 1, 0, 1]);
+            invalid.extend_from_slice(&[1, b'a', 0, 0, 1, 0, 1, 0, 0, 0, 60, 0, 4, 192, 0, 2, 1]);
+            socket.send_to(&invalid, peer).await.unwrap();
+
+            let mut valid = sent[..12].to_vec();
+            valid[2] |= 0x80;
+            valid[..2].copy_from_slice(&received[..2]);
+            valid[7] = 1;
+            valid.extend_from_slice(&sent[12..]);
+            valid.extend_from_slice(&[0xc0, 12, 0, 1, 0, 1, 0, 0, 0, 60, 0, 4, 192, 0, 2, 1]);
+            socket.send_to(&valid, peer).await.unwrap();
         });
         let result =
             tokio::time::timeout(std::time::Duration::from_secs(1), query_udp(addr, &request))
                 .await
                 .unwrap();
-        assert!(
-            result
-                .unwrap_err()
-                .contains("truncated udp response rejected")
-        );
+        assert!(result.unwrap().len() > request.len());
         responder.await.unwrap();
     }
 
