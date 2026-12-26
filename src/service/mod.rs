@@ -578,13 +578,16 @@ fn remove_installed_binary() -> Result<(), String> {
 pub(crate) fn takeover_address(listeners: &[SocketAddr]) -> Result<IpAddr, String> {
     listeners
         .iter()
-        .find(|addr| addr.port() == 53 && addr.ip().is_loopback() && addr.is_ipv4())
+        .find(|addr| {
+            let ip = addr.ip().to_canonical();
+            addr.port() == 53 && ip.is_loopback() && ip.is_ipv4()
+        })
         .or_else(|| {
             listeners
                 .iter()
-                .find(|addr| addr.port() == 53 && addr.ip().is_loopback())
+                .find(|addr| addr.port() == 53 && addr.ip().to_canonical().is_loopback())
         })
-        .map(SocketAddr::ip)
+        .map(|addr| addr.ip().to_canonical())
         .ok_or_else(|| {
             "service mode requires a loopback listener on port 53 (normally 127.0.0.1:53)".into()
         })
@@ -1101,7 +1104,10 @@ mod tests {
 
     #[test]
     fn chooses_ipv4_loopback_listener_on_port_53() {
-        let listeners = ["[::1]:53".parse().unwrap(), "127.0.0.1:53".parse().unwrap()];
+        let listeners = [
+            "[::ffff:127.0.0.1]:53".parse().unwrap(),
+            "[::1]:53".parse().unwrap(),
+        ];
         assert_eq!(
             takeover_address(&listeners).unwrap().to_string(),
             "127.0.0.1"
