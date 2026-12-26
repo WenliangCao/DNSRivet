@@ -21,6 +21,7 @@ use tokio::sync::Semaphore;
 pub const DEFAULT_SOCKET_PATH: &str = "/Library/Application Support/DNSRivet/control.sock";
 const MAX_CONTROL_CONNS: usize = 8;
 const MAX_CMD_LEN: usize = 256;
+const MAX_CONTROL_RESPONSE: usize = 256 * 1024;
 const IO_TIMEOUT: Duration = Duration::from_secs(5);
 const CLIENT_TIMEOUT: Duration = Duration::from_secs(2);
 
@@ -189,17 +190,27 @@ fn send_command(socket: &Path, command: &str) -> Result<String, String> {
         return Err(err.to_owned());
     }
     if header == "OK" {
-        let mut body = String::new();
-        reader
-            .take(256 * 1024)
-            .read_to_string(&mut body)
-            .map_err(|e| format!("read control body: {e}"))?;
-        return Ok(body.trim_end_matches('\n').to_owned());
+        return read_control_body(&mut reader);
     }
     if let Some(rest) = header.strip_prefix("OK ") {
         return Ok(rest.to_owned());
     }
     Err("invalid response from control socket".into())
+}
+
+fn read_control_body(reader: &mut impl Read) -> Result<String, String> {
+    let mut body = String::new();
+    reader
+        .take((MAX_CONTROL_RESPONSE + 1) as u64)
+        .read_to_string(&mut body)
+        .map_err(|e| format!("read control body: {e}"))?;
+    if body.len() > MAX_CONTROL_RESPONSE {
+        return Err(format!(
+            "control response exceeds {} bytes",
+            MAX_CONTROL_RESPONSE
+        ));
+    }
+    Ok(body.trim_end_matches('\n').to_owned())
 }
 
 pub fn request_stats(socket: Option<&Path>, json: bool) -> Result<String, String> {
@@ -367,11 +378,19 @@ fn format_stats_json(s: &StatusSnapshot) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::io::Cursor;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::time::{SystemTime, UNIX_EPOCH};
 
     struct DummyController {
         flushes: AtomicUsize,
+    }
+
+    #[test]
+    fn rejects_control_responses_larger_than_the_client_bound() {
+        let body = vec![b'x'; MAX_CONTROL_RESPONSE + 1];
+        let error = read_control_body(&mut Cursor::new(body)).unwrap_err();
+        assert!(error.contains("exceeds"), "{error}");
     }
 
     impl Controller for DummyController {
