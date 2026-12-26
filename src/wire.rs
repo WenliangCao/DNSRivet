@@ -779,7 +779,7 @@ pub fn encode_query(host: &str, qtype: u16) -> Result<Vec<u8>, String> {
     Ok(message)
 }
 
-/// Extract IN A and AAAA addresses and minimum RFC 2181 TTL from a DNS response.
+/// Extract requested IN A or AAAA addresses and their minimum RFC 2181 TTL.
 pub fn parse_bootstrap_ips(response: &[u8]) -> Result<(Vec<std::net::IpAddr>, u32), String> {
     if response.len() < HEADER_LEN {
         return Err("response shorter than DNS header".into());
@@ -788,7 +788,21 @@ pub fn parse_bootstrap_ips(response: &[u8]) -> Result<(Vec<std::net::IpAddr>, u3
     let answers = usize::from(u16::from_be_bytes([response[6], response[7]]));
     let authorities = usize::from(u16::from_be_bytes([response[8], response[9]]));
     let additionals = usize::from(u16::from_be_bytes([response[10], response[11]]));
-    let mut offset = questions_end(response).ok_or_else(|| "malformed DNS question".to_string())?;
+    if read_u16(response, 4) != Some(1) {
+        return Err("bootstrap response must have one question".into());
+    }
+    let question_end =
+        questions_end(response).ok_or_else(|| "malformed DNS question".to_string())?;
+    let question_fields = question_end
+        .checked_sub(4)
+        .ok_or_else(|| "malformed DNS question".to_string())?;
+    let query_type = read_u16(response, question_fields)
+        .filter(|kind| matches!(*kind, 1 | 28))
+        .ok_or_else(|| "unsupported bootstrap query type".to_string())?;
+    if read_u16(response, question_fields + 2) != Some(1) {
+        return Err("bootstrap question class must be IN".into());
+    }
+    let mut offset = question_end;
     let query_name = read_name(response, HEADER_LEN)
         .ok_or_else(|| "malformed DNS question".to_string())?
         .0;
@@ -799,7 +813,7 @@ pub fn parse_bootstrap_ips(response: &[u8]) -> Result<(Vec<std::net::IpAddr>, u3
         let rr = parse_rr(response, offset).ok_or_else(|| "malformed DNS answer".to_string())?;
         if rr.class == 1 {
             match rr.kind {
-                1 => {
+                kind if kind == query_type && kind == 1 => {
                     if rr.rdlen != 4 {
                         return Err("invalid A record length".into());
                     }
@@ -813,7 +827,7 @@ pub fn parse_bootstrap_ips(response: &[u8]) -> Result<(Vec<std::net::IpAddr>, u3
                         rfc2181_ttl(rr.ttl),
                     ));
                 }
-                28 => {
+                kind if kind == query_type && kind == 28 => {
                     if rr.rdlen != 16 {
                         return Err("invalid AAAA record length".into());
                     }
