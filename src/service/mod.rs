@@ -758,6 +758,26 @@ mod tests {
         server.join().unwrap();
     }
 
+    #[test]
+    #[ignore = "audit finding: service readiness accepts uncounted trailing DNS bytes"]
+    fn dns_probe_rejects_trailing_bytes_after_all_declared_sections() {
+        let socket = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let addr = socket.local_addr().unwrap();
+        let server = std::thread::spawn(move || {
+            let mut query = [0; 512];
+            let (n, peer) = socket.recv_from(&mut query).unwrap();
+            let mut reply = probe_answer(&query[..n], 1, false);
+            reply.push(0xff);
+            socket.send_to(&reply, peer).unwrap();
+        });
+        let result = wait_for_dns(addr, Duration::from_secs(1));
+        assert!(
+            result.is_err(),
+            "accepted response with trailing data: {result:?}"
+        );
+        server.join().unwrap();
+    }
+
     fn probe_answer(query: &[u8], count: u8, truncated: bool) -> Vec<u8> {
         let mut reply = query.to_vec();
         reply[2] |= 0x80 | if truncated { 0x02 } else { 0 };
