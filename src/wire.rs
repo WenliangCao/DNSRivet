@@ -789,9 +789,13 @@ pub fn parse_bootstrap_ips(response: &[u8]) -> Result<(Vec<std::net::IpAddr>, u3
     let authorities = usize::from(u16::from_be_bytes([response[8], response[9]]));
     let additionals = usize::from(u16::from_be_bytes([response[10], response[11]]));
     let mut offset = questions_end(response).ok_or_else(|| "malformed DNS question".to_string())?;
-    let mut ips = Vec::new();
-    let mut ttl = u32::MAX;
+    let query_name = read_name(response, HEADER_LEN)
+        .ok_or_else(|| "malformed DNS question".to_string())?
+        .0;
+    let mut records = Vec::new();
     for _ in 0..answers {
+        let (owner, _) =
+            read_name(response, offset).ok_or_else(|| "malformed DNS answer".to_string())?;
         let rr = parse_rr(response, offset).ok_or_else(|| "malformed DNS answer".to_string())?;
         if rr.class == 1 {
             match rr.kind {
@@ -802,8 +806,12 @@ pub fn parse_bootstrap_ips(response: &[u8]) -> Result<(Vec<std::net::IpAddr>, u3
                     let octets: [u8; 4] = response[rr.rdata_offset..rr.rdata_offset + 4]
                         .try_into()
                         .unwrap();
-                    ips.push(std::net::IpAddr::V4(std::net::Ipv4Addr::from(octets)));
-                    ttl = ttl.min(rfc2181_ttl(rr.ttl));
+                    records.push((
+                        owner,
+                        None,
+                        std::net::IpAddr::V4(std::net::Ipv4Addr::from(octets)),
+                        rfc2181_ttl(rr.ttl),
+                    ));
                 }
                 28 => {
                     if rr.rdlen != 16 {
@@ -812,13 +820,52 @@ pub fn parse_bootstrap_ips(response: &[u8]) -> Result<(Vec<std::net::IpAddr>, u3
                     let octets: [u8; 16] = response[rr.rdata_offset..rr.rdata_offset + 16]
                         .try_into()
                         .unwrap();
-                    ips.push(std::net::IpAddr::V6(std::net::Ipv6Addr::from(octets)));
-                    ttl = ttl.min(rfc2181_ttl(rr.ttl));
+                    records.push((
+                        owner,
+                        None,
+                        std::net::IpAddr::V6(std::net::Ipv6Addr::from(octets)),
+                        rfc2181_ttl(rr.ttl),
+                    ));
+                }
+                5 => {
+                    let (target, end) = read_name(response, rr.rdata_offset)
+                        .ok_or_else(|| "malformed DNS CNAME".to_string())?;
+                    if end != rr.end {
+                        return Err("malformed DNS CNAME".into());
+                    }
+                    records.push((
+                        owner,
+                        Some(target),
+                        std::net::IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED),
+                        0,
+                    ));
                 }
                 _ => {}
             }
         }
         offset = rr.end;
+    }
+    let mut reachable = vec![query_name];
+    let mut changed = true;
+    while changed {
+        changed = false;
+        for (owner, target, _, _) in &records {
+            if reachable.iter().any(|name| name == owner)
+                && let Some(target) = target
+                && !reachable.iter().any(|name| name == target)
+            {
+                reachable.push(target.clone());
+                changed = true;
+            }
+        }
+    }
+    let mut ips = Vec::new();
+    let mut ttl = u32::MAX;
+    for (owner, target, ip, record_ttl) in records {
+        if target.is_none() && reachable.iter().any(|name| name == &owner) {
+            ips.push(ip);
+            ttl = ttl.min(record_ttl);
+        }
     }
     for _ in 0..authorities {
         offset = parse_rr(response, offset)
@@ -2297,6 +2344,18 @@ mod tests {
         let opt = parse_rr(&badvers, opt_offset).unwrap();
         badvers[opt.ttl_offset] = 1;
         assert_eq!(cache_ttl(&badvers, 1), None);
+    }
+
+    #[test]
+    fn bootstrap_ips_ignore_answers_owned_by_an_unrelated_name() {
+        let response = vec![
+            0, 1, 0x81, 0x80, 0, 1, 0, 1, 0, 0, 0, 0, 3, b'd', b'n', b's', 7, b'e', b'x', b'a',
+            b'm', b'p', b'l', b'e', 0, 0, 1, 0, 1, 9, b'u', b'n', b'r', b'e', b'l', b'a', b't',
+            b'e', b'd', 7, b'e', b'x', b'a', b'm', b'p', b'l', b'e', 0, 0, 1, 0, 1, 0, 0, 1, 0x2c,
+            0, 4, 192, 0, 2, 53,
+        ];
+        let (ips, _) = parse_bootstrap_ips(&response).unwrap();
+        assert!(ips.is_empty());
     }
 
     #[test]
