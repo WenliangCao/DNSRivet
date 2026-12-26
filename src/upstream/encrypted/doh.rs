@@ -9,7 +9,7 @@ use crate::config::{Proto, Upstream};
 use crate::wire;
 use bytes::{Buf, Bytes};
 use http::header::HeaderValue;
-use http::{HeaderMap, Request, Uri, Version, header, response::Parts};
+use http::{HeaderMap, Request, StatusCode, Uri, Version, header, response::Parts};
 use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
@@ -280,7 +280,7 @@ fn classify_h2_error(err: h2::Error) -> SendFailure {
 }
 
 fn check_response_headers(parts: &Parts) -> Result<(Option<usize>, u64), SendFailure> {
-    if !parts.status.is_success() {
+    if parts.status != StatusCode::OK {
         return Err(SendFailure::Request(RequestError::HttpStatus(
             parts.status.as_u16(),
         )));
@@ -288,7 +288,7 @@ fn check_response_headers(parts: &Parts) -> Result<(Option<usize>, u64), SendFai
     let headers = &parts.headers;
     if headers
         .get(header::CONTENT_TYPE)
-        .is_some_and(|value| value != DNS)
+        .is_none_or(|value| value != &DNS_HEADER)
     {
         return Err(SendFailure::Request(RequestError::Static(
             "invalid content-type",
@@ -402,7 +402,11 @@ mod tests {
             for time in &mut times {
                 let start = Instant::now();
                 for _ in 0..iterations {
-                    let (parts, _) = http::Response::new(()).into_parts();
+                    let (parts, _) = http::Response::builder()
+                        .header(header::CONTENT_TYPE, DNS)
+                        .body(())
+                        .unwrap()
+                        .into_parts();
                     let answer = collect_response(&parts, &[black_box(&frame)]).unwrap();
                     black_box(answer);
                 }
@@ -472,6 +476,7 @@ mod tests {
                         let (parts, _) = http::Response::builder()
                             .header(header::AGE, format!("{age}, 123"))
                             .header(header::AGE, "888")
+                            .header(header::CONTENT_TYPE, DNS)
                             .header(header::CONTENT_LENGTH, dns.len())
                             .body(())
                             .unwrap()
@@ -528,6 +533,30 @@ mod tests {
     }
 
     #[test]
+    fn requires_status_ok_and_dns_message_content_type() {
+        let (missing, _) = http::Response::builder()
+            .status(200)
+            .body(())
+            .unwrap()
+            .into_parts();
+        assert!(check_response_headers(&missing).is_err());
+        let (partial, _) = http::Response::builder()
+            .status(206)
+            .header(header::CONTENT_TYPE, DNS)
+            .body(())
+            .unwrap()
+            .into_parts();
+        assert!(check_response_headers(&partial).is_err());
+        let (valid, _) = http::Response::builder()
+            .status(200)
+            .header(header::CONTENT_TYPE, DNS)
+            .body(())
+            .unwrap()
+            .into_parts();
+        assert!(check_response_headers(&valid).is_ok());
+    }
+
+    #[test]
     fn body_collection_enforces_size_and_content_length_bounds() {
         let (parts, _) = http::Response::builder()
             .header(header::CONTENT_LENGTH, MAX_DNS_MESSAGE + 1)
@@ -536,7 +565,11 @@ mod tests {
             .into_parts();
         assert!(collect_response(&parts, &[]).is_err());
 
-        let (parts, _) = http::Response::new(()).into_parts();
+        let (parts, _) = http::Response::builder()
+            .header(header::CONTENT_TYPE, DNS)
+            .body(())
+            .unwrap()
+            .into_parts();
         let exact = vec![0u8; MAX_DNS_MESSAGE];
         assert_eq!(
             collect_response(&parts, &[&exact]).unwrap().len(),
@@ -546,6 +579,7 @@ mod tests {
         assert!(collect_response(&parts, &[&[0; 11]]).is_err());
 
         let (parts, _) = http::Response::builder()
+            .header(header::CONTENT_TYPE, DNS)
             .header(header::CONTENT_LENGTH, 13)
             .body(())
             .unwrap()
