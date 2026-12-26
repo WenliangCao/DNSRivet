@@ -37,7 +37,11 @@ def main() -> int:
                 connection, _ = listener.accept()
                 with connection:
                     connection.recv(128)
-                    connection.sendall(b"X" * header_size + b"\n")
+                    try:
+                        connection.sendall(b"X" * header_size + b"\n")
+                    except (BrokenPipeError, ConnectionResetError):
+                        # The bounded client closes after the first 257 bytes.
+                        pass
 
             server = threading.Thread(target=serve_once, daemon=True)
             server.start()
