@@ -288,7 +288,7 @@ fn check_response_headers(parts: &Parts) -> Result<(Option<usize>, u64), SendFai
     let headers = &parts.headers;
     if headers
         .get(header::CONTENT_TYPE)
-        .is_some_and(|value| value != DNS)
+        .is_some_and(|value| !value.as_bytes().eq_ignore_ascii_case(DNS.as_bytes()))
     {
         return Err(SendFailure::Request(RequestError::Static(
             "invalid content-type",
@@ -551,5 +551,22 @@ mod tests {
             .unwrap()
             .into_parts();
         assert!(collect_response(&parts, &[&[0; 12]]).is_err());
+    }
+
+    #[test]
+    fn accepts_dns_message_content_type_case_insensitively() {
+        let (parts, _) = http::Response::builder()
+            .header(header::CONTENT_TYPE, "Application/Dns-Message")
+            .body(())
+            .unwrap()
+            .into_parts();
+        assert!(check_response_headers(&parts).is_ok());
+
+        let (parts, _) = http::Response::builder()
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(())
+            .unwrap()
+            .into_parts();
+        assert!(check_response_headers(&parts).is_err());
     }
 }
