@@ -52,8 +52,7 @@ async fn one_run(n: usize, budget_ms: u64) -> (usize, usize, u128, u128) {
     let mut error = String::new();
     let mut polls = 0;
     let deadline = start + Duration::from_millis(budget_ms);
-    let f = ch.dial_happy_eyeballs(&addresses, Some(deadline), &mut error);
-    tokio::pin!(f);
+    let mut f = Box::pin(ch.dial_happy_eyeballs(&addresses, Some(deadline), &mut error));
     // Observe a fixed prefix. At 375ms all eight slots should be occupied
     // for both loads; after 400ms the expired deadline affects launch order.
     let result = tokio::time::timeout(
