@@ -873,6 +873,37 @@ mod tests {
     }
 
     #[test]
+    fn malformed_a_rdata_length_answers_are_not_cached() {
+        let cache = Cache::new(true, 2);
+        let q = query(1);
+        let meta = wire::parse_query_meta(&q).unwrap();
+        let mut malformed = response(1, 300);
+        let rdlength = q.len() + 10;
+        malformed[rdlength..rdlength + 2].copy_from_slice(&3u16.to_be_bytes());
+        malformed.pop();
+
+        cache.insert(&meta, &malformed);
+        assert!(cache.get(&meta, [0, 2]).is_none());
+    }
+
+    #[test]
+    fn malformed_aaaa_rdata_length_answers_are_not_cached() {
+        let cache = Cache::new(true, 2);
+        let mut q = query(1);
+        q[15..17].copy_from_slice(&28u16.to_be_bytes());
+        let meta = wire::parse_query_meta(&q).unwrap();
+        let mut malformed = response(1, 300);
+        let record_type = q.len() + 2;
+        malformed[record_type..record_type + 2].copy_from_slice(&28u16.to_be_bytes());
+        let rdlength = q.len() + 10;
+        malformed[rdlength..rdlength + 2].copy_from_slice(&15u16.to_be_bytes());
+        malformed.extend_from_slice(&[0; 11]);
+
+        cache.insert(&meta, &malformed);
+        assert!(cache.get(&meta, [0, 2]).is_none());
+    }
+
+    #[test]
     fn verify_fill_lifetimes() {
         // All orderings of enter/drop for three clients, each on one of
         // two keys. Re-entering a freed key must never reopen old waiters.
