@@ -464,6 +464,12 @@ fn response_ttls(message: &[u8], query_type: u16, collect_ttls: bool) -> Option<
                 packet_ttl = 0;
             }
         } else {
+            // Cache only IN records. OPT uses its own UDP payload class and is
+            // handled above, while CH/HS and other classes must never enter an
+            // IN query's cache entry.
+            if rr.class != 1 {
+                return None;
+            }
             packet_ttl = packet_ttl.min(rr.ttl);
             if collect_ttls && let Ok(off) = u16::try_from(rr.ttl_offset) {
                 ttl_offsets.push(off);
@@ -2297,6 +2303,14 @@ mod tests {
         let opt = parse_rr(&badvers, opt_offset).unwrap();
         badvers[opt.ttl_offset] = 1;
         assert_eq!(cache_ttl(&badvers, 1), None);
+    }
+
+    #[test]
+    fn cache_ttl_rejects_answers_from_a_different_rr_class() {
+        let mut other_class = positive_response(1, 300, false);
+        let answer_class = question(1, false).len() + 4;
+        other_class[answer_class..answer_class + 2].copy_from_slice(&3u16.to_be_bytes());
+        assert_eq!(cache_ttl(&other_class, 1), None);
     }
 
     #[test]
