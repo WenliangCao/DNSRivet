@@ -29,6 +29,32 @@ pub fn write(
     Ok(())
 }
 
+/// Write a new file and fail atomically if the destination already exists.
+pub fn write_new(
+    destination: &Path,
+    mode: u32,
+    contents: impl FnOnce(&mut File, &Path) -> io::Result<()>,
+) -> io::Result<()> {
+    let mut temporary = TemporaryFile::new(destination)?;
+    contents(&mut temporary.file, &temporary.path)?;
+    temporary
+        .file
+        .set_permissions(std::fs::Permissions::from_mode(mode))?;
+    temporary.file.sync_all()?;
+
+    // The temporary file is in the destination directory, so this publishes
+    // the complete inode atomically without replacing a concurrent winner.
+    let parent = temporary.path.parent().map(Path::to_path_buf);
+    std::fs::hard_link(&temporary.path, destination)?;
+    drop(temporary);
+    if let Some(parent) = parent
+        && let Err(err) = File::open(&parent).and_then(|dir| dir.sync_all())
+    {
+        log::warn!("sync parent directory {}: {err}", parent.display());
+    }
+    Ok(())
+}
+
 struct TemporaryFile {
     file: File,
     path: PathBuf,
@@ -60,10 +86,7 @@ impl TemporaryFile {
                 Err(err) => return Err(err),
             }
         }
-        Err(io::Error::new(
-            io::ErrorKind::AlreadyExists,
-            "could not create a unique temporary file",
-        ))
+        Err(io::Error::other("could not create a unique temporary file"))
     }
 }
 
@@ -216,6 +239,40 @@ mod tests {
         assert_eq!(bytes.len(), 16384);
         assert!(bytes[0] < 8);
         assert!(bytes.iter().all(|byte| *byte == bytes[0]));
+        directory.assert_no_temporary_files();
+    }
+
+    #[test]
+    fn concurrent_new_writers_have_one_winner_and_never_replace_it() {
+        let directory = TestDirectory::new();
+        let destination = directory.0.join("config");
+        let barrier = Arc::new(Barrier::new(3));
+        let results = std::thread::scope(|scope| {
+            let workers = [b"first config".as_slice(), b"second config".as_slice()]
+                .into_iter()
+                .map(|contents| {
+                    let barrier = Arc::clone(&barrier);
+                    let destination = &destination;
+                    scope.spawn(move || {
+                        write_new(destination, 0o600, |file, _| {
+                            file.write_all(contents)?;
+                            barrier.wait();
+                            Ok(())
+                        })
+                    })
+                })
+                .collect::<Vec<_>>();
+            barrier.wait();
+            workers
+                .into_iter()
+                .map(|worker| worker.join().unwrap())
+                .collect::<Vec<_>>()
+        });
+
+        assert_eq!(results.iter().filter(|result| result.is_ok()).count(), 1);
+        let installed = std::fs::read(&destination).unwrap();
+        assert!(installed == b"first config" || installed == b"second config");
+        assert_eq!(std::fs::read_dir(&directory.0).unwrap().count(), 1);
         directory.assert_no_temporary_files();
     }
 }
