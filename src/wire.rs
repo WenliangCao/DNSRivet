@@ -491,6 +491,13 @@ fn response_ttls(message: &[u8], query_type: u16, collect_ttls: bool) -> Option<
         return None;
     }
 
+    // A NOERROR response with answer records must include the requested type.
+    // Otherwise an unrelated RR (for example AAAA for an A query) would be
+    // stored under the request key and replayed as if it answered the query.
+    if rcode == 0 && !has_requested_answer && soa_min.is_none() {
+        return None;
+    }
+
     let negative = if rcode == 3 || (soa_min.is_some() && !has_requested_answer) {
         Some(soa_min?)
     } else {
@@ -2297,6 +2304,14 @@ mod tests {
         let opt = parse_rr(&badvers, opt_offset).unwrap();
         badvers[opt.ttl_offset] = 1;
         assert_eq!(cache_ttl(&badvers, 1), None);
+    }
+
+    #[test]
+    fn cache_ttl_rejects_noerror_answers_without_the_requested_type() {
+        let mut unrelated = positive_response(1, 300, false);
+        let answer_type = question(1, false).len() + 2;
+        unrelated[answer_type..answer_type + 2].copy_from_slice(&28u16.to_be_bytes());
+        assert_eq!(cache_ttl(&unrelated, 1), None);
     }
 
     #[test]
