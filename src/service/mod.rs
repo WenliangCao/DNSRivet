@@ -759,7 +759,6 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "audit finding: service readiness accepts uncounted trailing DNS bytes"]
     fn dns_probe_rejects_trailing_bytes_after_all_declared_sections() {
         let socket = UdpSocket::bind("127.0.0.1:0").unwrap();
         let addr = socket.local_addr().unwrap();

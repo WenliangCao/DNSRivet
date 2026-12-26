@@ -999,6 +999,18 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn bootstrap_rejects_trailing_bytes_after_all_declared_sections() {
+        let server = mock_udp_dns(|_, request| {
+            let mut reply = answer(request);
+            reply.push(0xff);
+            reply
+        })
+        .await;
+        let boot = Arc::new(Bootstrap::with_servers(vec![server]));
+        assert!(boot.resolve("dns.example", IpStack::V4).await.is_err());
+    }
+
+    #[tokio::test]
     async fn dual_stack_partial_failure_recovers_missing_family_from_next_server() {
         let srv0 = mock_udp_dns(|rtype, req| match rtype {
             TYPE_A => answer(req),

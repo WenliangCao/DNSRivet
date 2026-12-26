@@ -833,6 +833,9 @@ pub fn parse_bootstrap_ips(response: &[u8]) -> Result<(Vec<std::net::IpAddr>, u3
         }
         offset = rr.end;
     }
+    if offset != response.len() {
+        return Err("trailing data after declared DNS sections".into());
+    }
     if rcode != 0 {
         let name = match rcode {
             1 => "FormErr",
