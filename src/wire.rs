@@ -10,6 +10,7 @@ use std::hash::{BuildHasher, Hasher};
 
 const HEADER_LEN: usize = 12;
 const TYPE_SOA: u16 = 6;
+const TYPE_CNAME: u16 = 5;
 const TYPE_OPT: u16 = 41;
 // Bound negative caching to ten minutes, even for long-lived zone SOAs.
 pub const MAX_NEGATIVE_TTL: u32 = 600;
@@ -446,8 +447,16 @@ fn response_ttls(message: &[u8], query_type: u16, collect_ttls: bool) -> Option<
     let mut soa_offsets = Vec::new();
     let mut ttl_offsets = TtlOffsets::new();
     let mut has_requested_answer = false;
+    let query_name = read_name(message, HEADER_LEN)?.0;
+    let mut answer_names = Vec::with_capacity(answers);
 
     for index in 0..answers + authorities + additionals {
+        let in_answer = index < answers;
+        let owner = if in_answer {
+            Some(read_name(message, offset)?.0)
+        } else {
+            None
+        };
         let rr = parse_rr(message, offset)?;
         if rr.kind == TYPE_OPT {
             if index < answers + authorities
@@ -473,11 +482,18 @@ fn response_ttls(message: &[u8], query_type: u16, collect_ttls: bool) -> Option<
         if index >= answers + authorities && matches!(rr.kind, 24 | 250) {
             return None;
         }
-        let in_answer = index < answers;
         let in_authority = index >= answers && index < answers + authorities;
 
         if in_answer {
             has_requested_answer |= rr.kind == query_type;
+            let cname_target = if rr.kind == TYPE_CNAME {
+                let rdata_end = rr.rdata_offset.checked_add(rr.rdlen)?;
+                let (target, end) = read_name(message, rr.rdata_offset)?;
+                Some((end == rdata_end).then_some(target)?)
+            } else {
+                None
+            };
+            answer_names.push((owner?, cname_target));
         }
         if in_authority && rr.kind == TYPE_SOA {
             let minimum = soa_minimum(message, &rr)?;
@@ -488,6 +504,9 @@ fn response_ttls(message: &[u8], query_type: u16, collect_ttls: bool) -> Option<
         offset = rr.end;
     }
     if offset != message.len() {
+        return None;
+    }
+    if !answer_owners_reachable(&query_name, &answer_names) {
         return None;
     }
 
@@ -507,6 +526,26 @@ fn response_ttls(message: &[u8], query_type: u16, collect_ttls: bool) -> Option<
         opt_offset,
         ttl_offsets,
     })
+}
+
+fn answer_owners_reachable(query_name: &[u8], answers: &[(Vec<u8>, Option<Vec<u8>>)]) -> bool {
+    let mut reachable = vec![query_name.to_vec()];
+    let mut changed = true;
+    while changed {
+        changed = false;
+        for (owner, target) in answers {
+            if reachable.iter().any(|name| name == owner)
+                && let Some(target) = target
+                && !reachable.iter().any(|name| name == target)
+            {
+                reachable.push(target.clone());
+                changed = true;
+            }
+        }
+    }
+    answers
+        .iter()
+        .all(|(owner, _)| reachable.iter().any(|name| name == owner))
 }
 
 /// Cap the first split reply as well as future cache hits, preserving SOA.MINIMUM.
@@ -2297,6 +2336,16 @@ mod tests {
         let opt = parse_rr(&badvers, opt_offset).unwrap();
         badvers[opt.ttl_offset] = 1;
         assert_eq!(cache_ttl(&badvers, 1), None);
+    }
+
+    #[test]
+    fn cache_ttl_rejects_answers_owned_by_an_unrelated_name() {
+        let response = vec![
+            0, 1, 0x81, 0x80, 0, 1, 0, 1, 0, 0, 0, 0, 3, b'f', b'o', b'o', 4, b't', b'e', b's',
+            b't', 0, 0, 1, 0, 1, 3, b'b', b'a', b'r', 4, b't', b'e', b's', b't', 0, 0, 1, 0, 1, 0,
+            0, 1, 0x2c, 0, 4, 192, 0, 2, 1,
+        ];
+        assert_eq!(cache_ttl(&response, 1), None);
     }
 
     #[test]
