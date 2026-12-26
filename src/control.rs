@@ -68,6 +68,9 @@ pub fn bind(path: &Path) -> Result<(UnixListener, SocketGuard), String> {
         std::fs::create_dir_all(parent)
             .map_err(|e| format!("create control socket directory {}: {e}", parent.display()))?;
     }
+    // Serialize stale-socket cleanup and binding across processes. The lock
+    // file must remain in place so every binder locks the same inode.
+    let _bind_lock = crate::osdns::lock::FsLock::acquire(&bind_lock_path(path))?;
     if let Ok(meta) = std::fs::symlink_metadata(path) {
         if !meta.file_type().is_socket() {
             return Err(format!(
@@ -118,6 +121,12 @@ pub fn bind(path: &Path) -> Result<(UnixListener, SocketGuard), String> {
             ino: meta.ino(),
         },
     ))
+}
+
+fn bind_lock_path(path: &Path) -> PathBuf {
+    let mut lock_path = path.as_os_str().to_os_string();
+    lock_path.push(".lock");
+    PathBuf::from(lock_path)
 }
 
 pub async fn serve(listener: UnixListener, controller: Arc<dyn Controller>) {
@@ -367,7 +376,9 @@ fn format_stats_json(s: &StatusSnapshot) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::os::unix::net::UnixListener as StdUnixListener;
     use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::{Arc, Barrier};
     use std::time::{SystemTime, UNIX_EPOCH};
 
     struct DummyController {
@@ -505,5 +516,47 @@ mod tests {
         server.abort();
         drop(guard1);
         assert!(!sock_path.exists());
+    }
+
+    #[test]
+    fn concurrent_stale_socket_binders_never_both_succeed() {
+        for attempt in 0..32 {
+            let stamp = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos();
+            let sock_path = std::env::temp_dir().join(format!(
+                "dr-race-{}-{stamp}-{attempt}.sock",
+                std::process::id()
+            ));
+            let stale = StdUnixListener::bind(&sock_path).unwrap();
+            drop(stale);
+
+            let barrier = Arc::new(Barrier::new(2));
+            let binders = (0..2)
+                .map(|_| {
+                    let path = sock_path.clone();
+                    let barrier = barrier.clone();
+                    std::thread::spawn(move || {
+                        barrier.wait();
+                        tokio::runtime::Builder::new_current_thread()
+                            .enable_all()
+                            .build()
+                            .unwrap()
+                            .block_on(async { bind(&path) })
+                    })
+                })
+                .collect::<Vec<_>>();
+            let results = binders
+                .into_iter()
+                .map(|binder| binder.join().unwrap())
+                .collect::<Vec<_>>();
+            let successes = results.iter().filter(|result| result.is_ok()).count();
+            assert_eq!(successes, 1, "attempt {attempt}");
+            drop(results);
+            assert!(!sock_path.exists(), "attempt {attempt}");
+            let lock_path = bind_lock_path(&sock_path);
+            std::fs::remove_file(lock_path).unwrap();
+        }
     }
 }
