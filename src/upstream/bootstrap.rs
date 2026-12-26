@@ -28,7 +28,6 @@ const UDP_TIMEOUT: Duration = Duration::from_secs(1);
 /// Covers the TCP handshake plus one exchange. Together with [`UDP_TIMEOUT`]
 /// this bounds one server to 3s and a full failed lookup to 12s.
 const TCP_TIMEOUT: Duration = Duration::from_secs(2);
-const MIN_TTL_SECS: u64 = 60;
 const PARTIAL_TTL_SECS: u64 = 60;
 const MAX_TTL_SECS: u64 = 86_400;
 /// How long expired addresses remain a fallback when every bootstrap server
@@ -117,7 +116,7 @@ impl Slot {
             Ok((ips, ttl)) => {
                 let ips: Arc<[IpAddr]> = ips.into();
                 self.failure = None;
-                self.entry = Some(Entry {
+                self.entry = (ttl != 0).then(|| Entry {
                     ips: ips.clone(),
                     expires: now + Duration::from_secs(ttl),
                 });
@@ -320,7 +319,7 @@ impl Bootstrap {
             } else {
                 MAX_TTL_SECS
             };
-            let ttl = min_ttl.clamp(MIN_TTL_SECS, max_ttl);
+            let ttl = min_ttl.min(max_ttl);
             log::debug!("bootstrap: {ips:?} (ttl {ttl}s)");
             return Ok((ips, ttl));
         }
@@ -474,6 +473,13 @@ mod tests {
             reply.extend_from_slice(&16u16.to_be_bytes());
             reply.extend_from_slice(&V6.octets());
         }
+        reply
+    }
+
+    fn answer_with_ipv4_ttl(request: &[u8], ttl: u32, address: Ipv4Addr) -> Vec<u8> {
+        let mut reply = answer_with_ttl(request, ttl);
+        let start = reply.len() - 4;
+        reply[start..].copy_from_slice(&address.octets());
         reply
     }
 
@@ -1035,7 +1041,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn sign_bit_ttl_uses_the_minimum_lifetime() {
+    async fn sign_bit_ttl_is_not_cached() {
         let srv = mock_udp_dns(|_, req| answer_with_ttl(req, 0x8000_0000)).await;
         let boot = Arc::new(Bootstrap::with_servers(vec![srv]));
         assert_eq!(
@@ -1046,13 +1052,53 @@ mod tests {
             [IpAddr::V4(V4)]
         );
         let slots = boot.slots.lock().unwrap();
-        let ttl = slots[&("dns.example".into(), IpStack::V4)]
+        assert!(slots[&("dns.example".into(), IpStack::V4)].entry.is_none());
+    }
+
+    #[tokio::test]
+    async fn zero_ttl_addresses_are_returned_once_and_requeried() {
+        let requests = Arc::new(AtomicUsize::new(0));
+        let count = requests.clone();
+        let srv = mock_udp_dns(move |_, req| {
+            let index = count.fetch_add(1, Ordering::Relaxed) as u8 + 1;
+            answer_with_ipv4_ttl(req, 0, Ipv4Addr::new(192, 0, 2, index))
+        })
+        .await;
+        let boot = Arc::new(Bootstrap::with_servers(vec![srv]));
+        assert_eq!(
+            boot.resolve("dns.example", IpStack::V4)
+                .await
+                .unwrap()
+                .as_ref(),
+            [IpAddr::V4(Ipv4Addr::new(192, 0, 2, 1))]
+        );
+        assert_eq!(
+            boot.resolve("dns.example", IpStack::V4)
+                .await
+                .unwrap()
+                .as_ref(),
+            [IpAddr::V4(Ipv4Addr::new(192, 0, 2, 2))]
+        );
+        assert_eq!(requests.load(Ordering::Relaxed), 2);
+        assert!(
+            boot.slots.lock().unwrap()[&("dns.example".into(), IpStack::V4)]
+                .entry
+                .is_none()
+        );
+    }
+
+    #[tokio::test]
+    async fn positive_bootstrap_ttls_below_sixty_seconds_are_preserved() {
+        let srv = mock_udp_dns(|_, req| answer_with_ttl(req, 1)).await;
+        let boot = Arc::new(Bootstrap::with_servers(vec![srv]));
+        boot.resolve("dns.example", IpStack::V4).await.unwrap();
+        let slots = boot.slots.lock().unwrap();
+        let expires = slots[&("dns.example".into(), IpStack::V4)]
             .entry
             .as_ref()
             .unwrap()
-            .expires
-            .saturating_sub(ttl_now());
-        assert!(ttl <= Duration::from_secs(MIN_TTL_SECS), "{ttl:?}");
+            .expires;
+        assert!(expires.saturating_sub(ttl_now()) <= Duration::from_secs(1));
     }
 
     #[tokio::test]
