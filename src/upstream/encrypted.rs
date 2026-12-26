@@ -859,11 +859,14 @@ impl Channel {
             if set.is_empty() {
                 break;
             }
+            // An expired stagger cannot start a dial while the pool is full.
+            // Keep its original deadline, and listen again when a slot opens.
+            let wake_at = stagger_at.filter(|_| set.len() < MAX_CONCURRENT_DIALS);
             let finished = tokio::select! {
                 biased;
                 joined = set.join_next() => joined,
                 () = async {
-                    match stagger_at {
+                    match wake_at {
                         Some(at) => tokio::time::sleep_until(at.into()).await,
                         None => std::future::pending().await,
                     }
@@ -3032,3 +3035,6 @@ mod tests {
         server_task.await.unwrap();
     }
 }
+
+#[cfg(test)]
+mod dial_lab;
