@@ -1,0 +1,36 @@
+name: Check
+
+# The same script a contributor runs. It touches no system DNS setting.
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+  schedule:
+    - cron: "0 5 * * 1"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: check-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  check:
+    runs-on: macos-latest
+    timeout-minutes: 45
+    env:
+      CARGO_FORK_AUTO_UPDATE: "0"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Install the pinned Cargo
+        run: |
+          rustup toolchain install stable --profile minimal --component clippy,rustfmt
+          curl -fsSL https://huacnlee.github.io/cargo/install.sh | sh -s -- --version 0.103.0-6 --no-guard
+      - run: scripts/check.sh --negative
+      # A new advisory or a lost regression test should not wait for a change.
+      - if: github.event_name == 'schedule'
+        run: |
+          scripts/check.sh --history
+          cargo install cargo-audit --locked && cargo audit
