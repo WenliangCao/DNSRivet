@@ -30,7 +30,7 @@ if ! command -v python3 >/dev/null 2>&1; then
     echo "python3 is required to read Cargo artifact metadata" >&2
     exit 1
 fi
-if [ ! -x "$rustup" ]; then
+if ! command -v "$rustup" >/dev/null 2>&1; then
     echo "rustup not found: $rustup" >&2
     exit 1
 fi
