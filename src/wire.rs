@@ -6,11 +6,16 @@
 //! validation without allocating a full DNS message tree.
 
 use std::collections::hash_map::RandomState;
+use std::collections::{HashMap, HashSet};
 use std::hash::{BuildHasher, Hasher};
 
 const HEADER_LEN: usize = 12;
+const TYPE_CNAME: u16 = 5;
 const TYPE_SOA: u16 = 6;
+const TYPE_DNAME: u16 = 39;
 const TYPE_OPT: u16 = 41;
+const TYPE_RRSIG: u16 = 46;
+const TYPE_ANY: u16 = 255;
 // Bound negative caching to ten minutes, even for long-lived zone SOAs.
 pub const MAX_NEGATIVE_TTL: u32 = 600;
 
@@ -404,6 +409,11 @@ pub fn cache_policy(message: &[u8], query_type: u16) -> Option<CachePolicy> {
         return servfail_policy(message);
     }
     let records = response_ttls(message, query_type, message.len() <= 4096)?;
+    // Admission only. A rejected reply still goes to the client, so the TTL
+    // caps built on response_ttls must keep working for it.
+    if !answers_question(message, query_type, records.negative.is_some())? {
+        return None;
+    }
     let limit = records
         .negative
         .map_or(86_400, |soa| soa.min(MAX_NEGATIVE_TTL));
@@ -414,6 +424,114 @@ pub fn cache_policy(message: &[u8], query_type: u16) -> Option<CachePolicy> {
         negative_soa_ttls: records.soa_offsets,
         opt_offset: records.opt_offset,
         ttl_offsets: records.ttl_offsets,
+    })
+}
+
+/// Whether every record supports storing this reply under its question: the
+/// class and type fit, each owner has consistent data and is reachable from
+/// QNAME, and a negative answer carries the SOA of a zone involved.
+fn answers_question(message: &[u8], query_type: u16, negative: bool) -> Option<bool> {
+    // DNSSEC records may share the owner of a CNAME: SIG, KEY and NXT
+    // (RFC 2535), then RRSIG and NSEC (RFC 4034).
+    const DNSSEC: [u16; 5] = [24, 25, 30, TYPE_RRSIG, 47];
+    let answers = usize::from(read_u16(message, 6)?);
+    let authorities = usize::from(read_u16(message, 8)?);
+    let mut offset = questions_end(message)?;
+    let query_class = read_u16(message, offset - 2)?;
+    let qname = read_name(message, HEADER_LEN)?.0;
+    let mut has_requested_answer = false;
+    // The CNAME target of each answer owner, or None for other data.
+    let mut targets = HashMap::new();
+    let mut owners = HashSet::new();
+    let mut dnames = HashSet::new();
+    let mut zones = Vec::new();
+
+    for index in 0..total_rr_count(message)? {
+        let owner = read_name(message, offset)?.0;
+        let rr = parse_rr(message, offset)?;
+        offset = rr.end;
+        if rr.kind == TYPE_OPT {
+            continue; // Its class field holds the UDP payload size.
+        }
+        if rr.class != query_class {
+            return Some(false);
+        }
+        if index >= answers {
+            if index < answers + authorities && rr.kind == TYPE_SOA {
+                zones.push(owner);
+            }
+            continue;
+        }
+        let requested = rr.kind == query_type || query_type == TYPE_ANY;
+        has_requested_answer |= requested;
+        if !requested && !matches!(rr.kind, TYPE_CNAME | TYPE_DNAME | TYPE_RRSIG) {
+            return Some(false);
+        }
+        let target = if rr.kind == TYPE_CNAME {
+            let (target, end) = read_name(message, rr.rdata_offset)?;
+            if end != rr.end {
+                return None;
+            }
+            Some(target)
+        } else {
+            None
+        };
+        // RFC 2181 §10.1: a CNAME owner has a single target and no other data.
+        if !DNSSEC.contains(&rr.kind)
+            && *targets
+                .entry(owner.clone())
+                .or_insert_with(|| target.clone())
+                != target
+        {
+            return Some(false);
+        }
+        let signs_dname = rr.kind == TYPE_RRSIG
+            && rr.rdlen >= 2
+            && read_u16(message, rr.rdata_offset) == Some(TYPE_DNAME);
+        if rr.kind == TYPE_DNAME || signs_dname {
+            dnames.insert(owner);
+        } else {
+            owners.insert(owner);
+        }
+    }
+
+    // Follow the aliases, which may be in any order. Each step consumes one,
+    // so the walk is linear and ends on a loop.
+    let mut name = qname.clone();
+    loop {
+        owners.remove(&name);
+        if !dnames.is_empty() {
+            // A DNAME redirects the names below its owner (RFC 6672).
+            for ancestor in name_and_ancestors(&name) {
+                dnames.remove(ancestor);
+            }
+        }
+        match targets.remove(&name).flatten() {
+            Some(target) => name = target,
+            None => break,
+        }
+    }
+    if !owners.is_empty() || !dnames.is_empty() {
+        return Some(false);
+    }
+    if !negative {
+        // An alias alone, without an SOA, does not answer the question.
+        return Some(has_requested_answer);
+    }
+    // Aliases often cross zones. The SOA may be that of QNAME or that of the
+    // name the chain ends at (RFC 2308 §2).
+    Some(zones.iter().all(|zone| {
+        name_and_ancestors(&qname)
+            .chain(name_and_ancestors(&name))
+            .any(|ancestor| ancestor == zone)
+    }))
+}
+
+/// A canonical wire name followed by each of its parents, down to the root.
+fn name_and_ancestors(name: &[u8]) -> impl Iterator<Item = &[u8]> {
+    std::iter::successors(Some(name), |name| {
+        let label = usize::from(name[0]);
+        (label != 0).then(|| &name[1 + label..])
     })
 }
 
@@ -477,7 +595,8 @@ fn response_ttls(message: &[u8], query_type: u16, collect_ttls: bool) -> Option<
         let in_authority = index >= answers && index < answers + authorities;
 
         if in_answer {
-            has_requested_answer |= rr.kind == query_type;
+            // No record has type ANY. Any ordinary record answers that query.
+            has_requested_answer |= rr.kind == query_type || query_type == TYPE_ANY;
         }
         if in_authority && rr.kind == TYPE_SOA {
             let minimum = soa_minimum(message, &rr)?;
@@ -2297,6 +2416,253 @@ mod tests {
         let opt = parse_rr(&badvers, opt_offset).unwrap();
         badvers[opt.ttl_offset] = 1;
         assert_eq!(cache_ttl(&badvers, 1), None);
+    }
+
+    fn record(owner: &[u8], kind: u16, class: u16, rdata: &[u8]) -> Vec<u8> {
+        let mut rr = owner.to_vec();
+        rr.extend_from_slice(&kind.to_be_bytes());
+        rr.extend_from_slice(&class.to_be_bytes());
+        rr.extend_from_slice(&300u32.to_be_bytes());
+        rr.extend_from_slice(&(rdata.len() as u16).to_be_bytes());
+        rr.extend_from_slice(rdata);
+        rr
+    }
+
+    /// A reply to `name` with the given QTYPE, QCLASS, RCODE and records.
+    fn reply(
+        name: &[u8],
+        (qtype, qclass, rcode): (u16, u16, u8),
+        answers: &[Vec<u8>],
+        authorities: &[Vec<u8>],
+    ) -> Vec<u8> {
+        let mut message = vec![0, 0, 0x81, 0x80 | rcode, 0, 1];
+        for count in [answers.len(), authorities.len(), 0] {
+            message.extend_from_slice(&(count as u16).to_be_bytes());
+        }
+        message.extend_from_slice(name);
+        message.extend_from_slice(&qtype.to_be_bytes());
+        message.extend_from_slice(&qclass.to_be_bytes());
+        for rr in answers.iter().chain(authorities) {
+            message.extend_from_slice(rr);
+        }
+        message
+    }
+
+    fn soa(owner: &[u8]) -> Vec<u8> {
+        let mut rdata = vec![0, 0];
+        for field in [1u32, 2, 3, 4, 60] {
+            rdata.extend_from_slice(&field.to_be_bytes());
+        }
+        record(owner, TYPE_SOA, 1, &rdata)
+    }
+
+    fn assert_fallback_ttl_is_capped(message: &[u8]) {
+        let mut capped = message.to_vec();
+        cap_all_ttls(&mut capped, 5);
+        assert_ne!(capped, message, "a rejected reply must still be capped");
+    }
+
+    /// Check admission, and that a rejected reply still gets its TTL cap.
+    fn assert_admission(message: &[u8], qtype: u16, expected: Option<u32>, case: &str) {
+        assert_eq!(cache_ttl(message, qtype), expected, "{case}");
+        assert_fallback_ttl_is_capped(message);
+    }
+
+    #[test]
+    fn cache_requires_answers_of_the_requested_type() {
+        let name = b"\x05alias\x04test\0";
+        let target = b"\x06target\x04test\0";
+        let zone = soa(b"\x04test\0");
+        let a = |owner: &[u8]| record(owner, 1, 1, &[192, 0, 2, 1]);
+        let aaaa = record(name, 28, 1, &[0; 16]);
+        let cname = record(name, TYPE_CNAME, 1, target);
+        let rrsig = record(name, TYPE_RRSIG, 1, &[0, 1]);
+        for (case, qtype, rcode, answers, authorities, expected) in [
+            ("other type", 1, 0, vec![aaaa.clone()], vec![], None),
+            (
+                "other type, SOA",
+                1,
+                0,
+                vec![aaaa.clone()],
+                vec![zone.clone()],
+                None,
+            ),
+            (
+                "other type, NXDOMAIN",
+                1,
+                3,
+                vec![aaaa.clone()],
+                vec![zone.clone()],
+                None,
+            ),
+            ("mixed types", 1, 0, vec![a(name), aaaa], vec![], None),
+            ("alias only", 1, 0, vec![cname.clone()], vec![], None),
+            (
+                "alias, SOA",
+                1,
+                0,
+                vec![cname.clone()],
+                vec![zone.clone()],
+                Some(60),
+            ),
+            (
+                "alias, address",
+                1,
+                0,
+                vec![cname, a(target)],
+                vec![],
+                Some(300),
+            ),
+            ("signed", 1, 0, vec![a(name), rrsig], vec![], Some(300)),
+            ("ANY", TYPE_ANY, 0, vec![a(name)], vec![], Some(300)),
+            (
+                "ANY, SOA",
+                TYPE_ANY,
+                0,
+                vec![a(name)],
+                vec![zone],
+                Some(300),
+            ),
+        ] {
+            let message = reply(name, (qtype, 1, rcode), &answers, &authorities);
+            assert_admission(&message, qtype, expected, case);
+        }
+    }
+
+    #[test]
+    fn cache_requires_records_of_the_question_class() {
+        let name = b"\x07version\x04bind\0";
+        for (qclass, class, expected) in [
+            (1, 1, Some(300)),
+            (3, 3, Some(300)),
+            (1, 3, None),
+            (3, 1, None),
+        ] {
+            let answers = [record(name, 16, class, b"\x011")];
+            let message = reply(name, (16, qclass, 0), &answers, &[]);
+            assert_admission(&message, 16, expected, &format!("{qclass} {class}"));
+        }
+        let mut zone = soa(b"\0");
+        for (class, expected) in [(1, Some(60)), (3, None)] {
+            zone[4] = class; // CLASS follows the root owner and TYPE.
+            let message = reply(name, (16, 1, 0), &[], &[zone.clone()]);
+            assert_admission(&message, 16, expected, &format!("SOA class {class}"));
+        }
+    }
+
+    #[test]
+    fn cache_requires_answers_reachable_from_the_question() {
+        let a = |owner: &[u8]| record(owner, 1, 1, &[192, 0, 2, 1]);
+        let cname = |owner: &[u8], target: &[u8]| record(owner, TYPE_CNAME, 1, target);
+        let (foo, bar, baz) = (b"\x03foo\0", b"\x03bar\0", b"\x03baz\0");
+        let old = b"\x03old\0";
+        let (below_old, below_new) = (b"\x01x\x03old\0", b"\x01x\x03new\0");
+        let dname = record(old, TYPE_DNAME, 1, b"\x03new\0");
+        let synthesized = vec![
+            dname.clone(),
+            record(old, TYPE_RRSIG, 1, &[0, TYPE_DNAME as u8]),
+            cname(below_old, below_new),
+            a(below_new),
+        ];
+        for (case, name, answers, cached) in [
+            ("other case", &foo[..], vec![a(b"\x03FOO\0")], true),
+            ("unrelated", foo, vec![a(bar)], false),
+            ("extra unrelated", foo, vec![a(foo), a(bar)], false),
+            (
+                "reversed chain",
+                foo,
+                vec![a(baz), cname(bar, baz), cname(foo, bar)],
+                true,
+            ),
+            ("broken chain", foo, vec![cname(foo, bar), a(baz)], false),
+            (
+                "loop",
+                foo,
+                vec![cname(foo, bar), cname(bar, foo), a(baz)],
+                false,
+            ),
+            ("DNAME", below_old, synthesized, true),
+            ("unrelated DNAME", foo, vec![dname, a(foo)], false),
+        ] {
+            let message = reply(name, (1, 1, 0), &answers, &[]);
+            assert_admission(&message, 1, cached.then_some(300), case);
+        }
+        let malformed = [cname(foo, b"\x03bar\0\0"), a(bar)];
+        assert_admission(&reply(foo, (1, 1, 0), &malformed, &[]), 1, None, "RDATA");
+    }
+
+    #[test]
+    fn cache_requires_a_single_target_per_cname_owner() {
+        let name = b"\x05multi\x04test\0";
+        let (first, second) = (b"\x03one\x04test\0", b"\x03two\x04test\0");
+        let cname = |target: &[u8]| record(name, TYPE_CNAME, 1, target);
+        let a = |owner: &[u8]| record(owner, 1, 1, &[192, 0, 2, 1]);
+        let rrsig = record(name, TYPE_RRSIG, 1, &[0, TYPE_CNAME as u8]);
+        let cert = record(name, 37, 1, &[0; 6]);
+        for (case, qtype, answers, cached) in [
+            (
+                "two targets",
+                1,
+                vec![cname(first), cname(second), a(first)],
+                false,
+            ),
+            (
+                "same target",
+                1,
+                vec![cname(first), cname(b"\x03ONE\x04test\0"), a(first)],
+                true,
+            ),
+            ("address", 1, vec![cname(first), a(name)], false),
+            ("signature", 1, vec![cname(first), rrsig, a(first)], true),
+            // CERT is ordinary data, unlike the DNSSEC types.
+            ("CERT", 37, vec![cname(first), cert], false),
+        ] {
+            let message = reply(name, (qtype, 1, 0), &answers, &[]);
+            assert_admission(&message, qtype, cached.then_some(300), case);
+        }
+    }
+
+    #[test]
+    fn negative_cache_requires_the_soa_of_a_zone_on_the_alias_chain() {
+        let name = b"\x03www\x04shop\0";
+        let (middle, last) = (b"\x04edge\x03one\0", b"\x04host\x03cdn\0");
+        let cname = |owner: &[u8], target: &[u8]| record(owner, TYPE_CNAME, 1, target);
+        let chain = vec![cname(middle, last), cname(name, middle)];
+        let cdn = soa(b"\x03cdn\0");
+        for rcode in [0, 3] {
+            for (case, answers, zone, expected) in [
+                ("target zone", chain.clone(), cdn.clone(), Some(60)),
+                ("question zone", chain.clone(), soa(b"\x04shop\0"), Some(60)),
+                ("root", chain.clone(), soa(b"\0"), Some(60)),
+                ("other zone", chain.clone(), soa(b"\x05other\0"), None),
+                ("no alias", vec![], cdn.clone(), None),
+                ("no alias, own zone", vec![], soa(b"\x04shop\0"), Some(60)),
+                ("partial label", vec![], soa(b"\x03hop\0"), None),
+            ] {
+                let message = reply(name, (28, 1, rcode), &answers, &[zone]);
+                assert_admission(&message, 28, expected, case);
+            }
+        }
+        // The SOA beside a positive answer sets no lifetime.
+        let mut positive = chain;
+        positive.push(record(last, 28, 1, &[0; 16]));
+        let message = reply(name, (28, 1, 0), &positive, &[cdn]);
+        assert_admission(&message, 28, Some(300), "positive");
+    }
+
+    #[test]
+    fn long_reversed_alias_chain_is_walked_in_linear_time() {
+        // Rescanning the records for each hop would take over 20 seconds and
+        // stall the only runtime thread.
+        let name = |i: u32| format!("\x04{i:04}\0").into_bytes();
+        let answers: Vec<_> = (0..3_000)
+            .rev()
+            .map(|i| record(&name(i), TYPE_CNAME, 1, &name(i + 1)))
+            .collect();
+        let message = reply(&name(0), (TYPE_CNAME, 1, 0), &answers, &[]);
+        let start = std::time::Instant::now();
+        assert_eq!(cache_ttl(&message, TYPE_CNAME), Some(300));
+        assert!(start.elapsed() < std::time::Duration::from_secs(5));
     }
 
     #[test]
