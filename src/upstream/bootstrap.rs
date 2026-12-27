@@ -477,6 +477,29 @@ mod tests {
         reply
     }
 
+    fn answer_with_type(request: &[u8], answer_type: u16) -> Vec<u8> {
+        let mut reply = request.to_vec();
+        reply[2] |= 0x80;
+        reply[3] = 0x80;
+        reply[6..8].copy_from_slice(&1u16.to_be_bytes());
+        reply.extend_from_slice(&[0xc0, 0x0c]);
+        reply.extend_from_slice(&answer_type.to_be_bytes());
+        reply.extend_from_slice(&[0, 1]);
+        reply.extend_from_slice(&300u32.to_be_bytes());
+        match answer_type {
+            TYPE_A => {
+                reply.extend_from_slice(&4u16.to_be_bytes());
+                reply.extend_from_slice(&V4.octets());
+            }
+            TYPE_AAAA => {
+                reply.extend_from_slice(&16u16.to_be_bytes());
+                reply.extend_from_slice(&V6.octets());
+            }
+            _ => unreachable!(),
+        }
+        reply
+    }
+
     fn answer(request: &[u8]) -> Vec<u8> {
         answer_with_ttl(request, 300)
     }
@@ -1008,6 +1031,20 @@ mod tests {
         .await;
         let boot = Arc::new(Bootstrap::with_servers(vec![server]));
         assert!(boot.resolve("dns.example", IpStack::V4).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn bootstrap_rejects_addresses_outside_requested_ip_stack() {
+        let srv = mock_udp_dns(|rtype, req| {
+            let opposite = if rtype == TYPE_A { TYPE_AAAA } else { TYPE_A };
+            answer_with_type(req, opposite)
+        })
+        .await;
+        let boot = Arc::new(Bootstrap::with_servers(vec![srv]));
+        let v4 = boot.resolve("dns.example", IpStack::V4).await;
+        assert!(v4.is_err(), "V4 lookup returned {v4:?}");
+        let v6 = boot.resolve("dns.example", IpStack::V6).await;
+        assert!(v6.is_err(), "V6 lookup returned {v6:?}");
     }
 
     #[tokio::test]
