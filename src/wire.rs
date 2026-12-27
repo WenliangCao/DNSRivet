@@ -9,7 +9,9 @@ use std::collections::hash_map::RandomState;
 use std::hash::{BuildHasher, Hasher};
 
 const HEADER_LEN: usize = 12;
+const TYPE_A: u16 = 1;
 const TYPE_SOA: u16 = 6;
+const TYPE_AAAA: u16 = 28;
 const TYPE_OPT: u16 = 41;
 // Bound negative caching to ten minutes, even for long-lived zone SOAs.
 pub const MAX_NEGATIVE_TTL: u32 = 600;
@@ -449,6 +451,11 @@ fn response_ttls(message: &[u8], query_type: u16, collect_ttls: bool) -> Option<
 
     for index in 0..answers + authorities + additionals {
         let rr = parse_rr(message, offset)?;
+        match rr.kind {
+            TYPE_A if rr.rdlen != 4 => return None,
+            TYPE_AAAA if rr.rdlen != 16 => return None,
+            _ => {}
+        }
         if rr.kind == TYPE_OPT {
             if index < answers + authorities
                 || opt_offset.is_some()
