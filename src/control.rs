@@ -284,7 +284,7 @@ fn format_stats_text(s: &StatusSnapshot) -> String {
             .map_or_else(|| "-".into(), |v| format!("{v:.2}ms"));
         out.push_str(&format!(
             "  {:<18} {:<6} {:<9} srtt={:<9} last={:<9} ok={} err={} servfail={} hedge_wins={}\n",
-            escape_control_characters(&up.name),
+            crate::logger::escape_control_characters(&up.name),
             up.proto,
             up.state,
             srtt,
@@ -296,18 +296,6 @@ fn format_stats_text(s: &StatusSnapshot) -> String {
         ));
     }
     out
-}
-
-fn escape_control_characters(value: &str) -> String {
-    let mut escaped = String::with_capacity(value.len());
-    for character in value.chars() {
-        if character.is_control() {
-            escaped.extend(character.escape_unicode());
-        } else {
-            escaped.push(character);
-        }
-    }
-    escaped
 }
 
 fn json_escape(s: &str) -> String {
