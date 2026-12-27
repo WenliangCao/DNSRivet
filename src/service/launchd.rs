@@ -178,9 +178,21 @@ fn restart_with(
             Err(err) => last = err,
         }
     }
-    Err(format!(
-        "{last}; the service is stopped: run `sudo dnsrivet stop` to restore system DNS, then `sudo dnsrivet start`"
-    ))
+    Err(last)
+}
+
+/// Add recovery steps to a final restart error if the job is no longer registered.
+pub fn explain_if_stopped(err: String) -> String {
+    explain_restart_error(err, is_loaded() != Ok(false))
+}
+
+fn explain_restart_error(err: String, loaded: bool) -> String {
+    if loaded {
+        return err;
+    }
+    format!(
+        "{err}; the service is stopped: run `sudo dnsrivet stop` to restore system DNS, then `sudo dnsrivet start`"
+    )
 }
 
 pub fn is_loaded() -> Result<bool, String> {
@@ -371,6 +383,7 @@ mod tests {
             (true, 1, 1),
             "{message}"
         );
+        assert!(!message.contains("the service is stopped"), "{message}");
     }
 
     #[test]
@@ -411,8 +424,11 @@ mod tests {
         results.extend((0..BOOTSTRAP_ATTEMPTS).map(|_| Err("Input/output error".to_string())));
         let (result, calls, pauses) = scripted_restart(true, results);
         let error = result.unwrap_err();
-        assert!(error.starts_with("re-register launchd service: Input/output error"));
-        assert!(error.contains("sudo dnsrivet stop") && error.contains("sudo dnsrivet start"));
+        assert_eq!(error, "re-register launchd service: Input/output error");
+        assert_eq!(explain_restart_error(error.clone(), true), error);
+        let stopped = explain_restart_error(error.clone(), false);
+        assert!(stopped.starts_with(&error));
+        assert!(stopped.contains("sudo dnsrivet stop") && stopped.contains("sudo dnsrivet start"));
         assert_eq!(calls.len() as u32, 1 + BOOTSTRAP_ATTEMPTS);
         assert_eq!(pauses, BOOTSTRAP_ATTEMPTS - 1);
     }
