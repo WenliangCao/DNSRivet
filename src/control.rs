@@ -69,8 +69,16 @@ pub fn bind(path: &Path) -> Result<(UnixListener, SocketGuard), String> {
             .map_err(|e| format!("create control socket directory {}: {e}", parent.display()))?;
     }
     // Serialize stale-socket cleanup and binding across processes. The lock
-    // file must remain in place so every binder locks the same inode.
-    let _bind_lock = crate::osdns::lock::FsLock::acquire(&bind_lock_path(path))?;
+    // file must remain in place so every binder locks the same inode. Never
+    // wait for it: this runs on the only runtime thread, after the DNS
+    // listeners are up, and the control socket is optional.
+    let _bind_lock =
+        crate::osdns::lock::FsLock::try_acquire(&bind_lock_path(path))?.ok_or_else(|| {
+            format!(
+                "control socket {} is being bound by another process",
+                path.display()
+            )
+        })?;
     if let Ok(meta) = std::fs::symlink_metadata(path) {
         if !meta.file_type().is_socket() {
             return Err(format!(
@@ -558,5 +566,32 @@ mod tests {
             let lock_path = bind_lock_path(&sock_path);
             std::fs::remove_file(lock_path).unwrap();
         }
+    }
+
+    #[tokio::test]
+    async fn bind_neither_waits_for_nor_follows_a_foreign_lock_file() {
+        let stamp = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!("dr-lock-{}-{stamp}", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+
+        let held = dir.join("held.sock");
+        let lock = std::fs::File::create(bind_lock_path(&held)).unwrap();
+        lock.lock().unwrap();
+        // Waiting here would hang the test, and in production the daemon.
+        let err = bind(&held).err().unwrap();
+        assert!(err.contains("being bound by another process"), "{err}");
+        drop(lock);
+        drop(bind(&held).unwrap());
+
+        let linked = dir.join("linked.sock");
+        let target = dir.join("target");
+        std::os::unix::fs::symlink(&target, bind_lock_path(&linked)).unwrap();
+        assert!(bind(&linked).is_err());
+        assert!(!target.exists());
+
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }
