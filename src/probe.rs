@@ -218,6 +218,14 @@ mod tests {
     /// more lenient one.
     #[test]
     fn verify_answer_readers_agree() {
+        // [cache admission, readiness probe, bootstrap resolver]
+        let accepted = |reply: &[u8]| {
+            [
+                wire::cache_policy(reply, 1).is_some_and(|p| p.positive),
+                check_response(reply).is_ok(),
+                wire::parse_bootstrap_ips(reply).is_ok_and(|(ips, _)| !ips.is_empty()),
+            ]
+        };
         let names: [&[u8]; 3] = [
             b"\x07example\x03com\0",
             b"\x03mid\x07example\0",
@@ -255,11 +263,8 @@ mod tests {
                     }
                 }
                 let contradictory = edges.iter().any(|edge| edge.count_ones() > 1);
-                let cached = wire::cache_policy(&reply, 1).is_some_and(|p| p.positive);
-                let probed = check_response(&reply).is_ok();
-                let resolved =
-                    wire::parse_bootstrap_ips(&reply).is_ok_and(|(ips, _)| !ips.is_empty());
-                let readers = [cached, probed, resolved];
+                let readers = accepted(&reply);
+                let [cached, probed, resolved] = readers;
                 assert!(!cached || probed, "{readers:?} {edges:?}");
                 // Bootstrap also takes an address from a contradictory reply:
                 // the TLS handshake decides whether that address is the server.
@@ -268,6 +273,12 @@ mod tests {
                     "{readers:?} {edges:?}"
                 );
                 counts[readers.iter().filter(|&&reader| reader).count()] += 1;
+                // No reader accepts bytes the header does not declare, or
+                // fewer than it declares.
+                reply.push(0);
+                assert_eq!(accepted(&reply), [false; 3], "trailing byte");
+                reply.truncate(reply.len() - 2);
+                assert_eq!(accepted(&reply), [false; 3], "missing byte");
             }
         }
         assert_eq!(counts, [24_920, 630, 2_350, 31]);

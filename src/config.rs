@@ -119,6 +119,36 @@ impl AsRef<str> for SplitRule {
     }
 }
 
+/// The rules and the index built from them. Nothing can hold one without the
+/// other: a stale or empty index would send split names to the public upstream.
+pub struct SplitRules {
+    rules: Vec<SplitRule>,
+    table: crate::wire::SuffixTable,
+}
+
+impl SplitRules {
+    pub fn new(rules: Vec<SplitRule>) -> Self {
+        let table = crate::wire::SuffixTable::new(&rules);
+        Self { rules, table }
+    }
+
+    pub fn match_qname(&self, qname: &[u8]) -> Option<SplitTarget> {
+        Some(self.rules[self.table.match_qname(qname)?].target)
+    }
+
+    pub fn match_query(&self, query: &[u8]) -> Option<SplitTarget> {
+        Some(self.rules[self.table.match_query(query)?].target)
+    }
+}
+
+impl std::ops::Deref for SplitRules {
+    type Target = [SplitRule];
+
+    fn deref(&self) -> &[SplitRule] {
+        &self.rules
+    }
+}
+
 #[derive(Debug)]
 pub struct Service {
     pub log_level: log::LevelFilter,
