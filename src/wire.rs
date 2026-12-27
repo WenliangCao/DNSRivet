@@ -5,10 +5,12 @@
 //! aging, UDP response truncation, suffix routing, and RFC 5452 / RFC 8484
 //! validation without allocating a full DNS message tree.
 
+use std::collections::HashMap;
 use std::collections::hash_map::RandomState;
 use std::hash::{BuildHasher, Hasher};
 
 const HEADER_LEN: usize = 12;
+const TYPE_CNAME: u16 = 5;
 const TYPE_SOA: u16 = 6;
 const TYPE_OPT: u16 = 41;
 // Bound negative caching to ten minutes, even for long-lived zone SOAs.
@@ -404,6 +406,11 @@ pub fn cache_policy(message: &[u8], query_type: u16) -> Option<CachePolicy> {
         return servfail_policy(message);
     }
     let records = response_ttls(message, query_type, message.len() <= 4096)?;
+    // Admission only. A rejected reply still goes to the client, so the TTL
+    // caps built on response_ttls must keep working for it.
+    if records.negative.is_some() && !negative_soa_covers_question(message)? {
+        return None;
+    }
     let limit = records
         .negative
         .map_or(86_400, |soa| soa.min(MAX_NEGATIVE_TTL));
@@ -415,6 +422,59 @@ pub fn cache_policy(message: &[u8], query_type: u16) -> Option<CachePolicy> {
         opt_offset: records.opt_offset,
         ttl_offsets: records.ttl_offsets,
     })
+}
+
+/// A negative answer's SOA belongs to the zone of QNAME, or to the zone of the
+/// name its CNAME chain ends at (RFC 2308 §2). Aliases often cross zones.
+fn negative_soa_covers_question(message: &[u8]) -> Option<bool> {
+    let mut offset = questions_end(message)?;
+    let qname = read_name(message, HEADER_LEN)?.0;
+    let mut aliases = HashMap::new();
+    for _ in 0..read_u16(message, 6)? {
+        let owner = read_name(message, offset)?.0;
+        let rr = parse_rr(message, offset)?;
+        offset = rr.end;
+        if rr.kind == TYPE_CNAME {
+            let (target, end) = read_name(message, rr.rdata_offset)?;
+            if end != rr.end {
+                return None;
+            }
+            aliases.entry(owner).or_insert(target);
+        }
+    }
+    // Each step consumes an alias, so the walk is linear and ends on a loop.
+    let mut last = qname.clone();
+    while let Some(target) = aliases.remove(&last) {
+        last = target;
+    }
+    for _ in 0..read_u16(message, 8)? {
+        let zone = read_name(message, offset)?.0;
+        let rr = parse_rr(message, offset)?;
+        offset = rr.end;
+        if rr.kind == TYPE_SOA
+            && !dns_name_is_at_or_below(&qname, &zone)
+            && !dns_name_is_at_or_below(&last, &zone)
+        {
+            return Some(false);
+        }
+    }
+    Some(true)
+}
+
+fn dns_name_is_at_or_below(name: &[u8], zone: &[u8]) -> bool {
+    let mut offset = 0;
+    loop {
+        if name.get(offset..) == Some(zone) {
+            return true;
+        }
+        let Some(&label_len) = name.get(offset) else {
+            return false;
+        };
+        if label_len == 0 || label_len > 63 {
+            return false;
+        }
+        offset += 1 + usize::from(label_len);
+    }
 }
 
 struct ResponseTtls {
@@ -480,11 +540,6 @@ fn response_ttls(message: &[u8], query_type: u16, collect_ttls: bool) -> Option<
             has_requested_answer |= rr.kind == query_type;
         }
         if in_authority && rr.kind == TYPE_SOA {
-            let (qname, _) = read_name(message, HEADER_LEN)?;
-            let (owner, _) = read_name(message, offset)?;
-            if !dns_name_is_at_or_below(&qname, &owner) {
-                return None;
-            }
             let minimum = soa_minimum(message, &rr)?;
             soa_offsets.push(rr.ttl_offset);
             let negative = rr.ttl.min(minimum);
@@ -512,22 +567,6 @@ fn response_ttls(message: &[u8], query_type: u16, collect_ttls: bool) -> Option<
         opt_offset,
         ttl_offsets,
     })
-}
-
-fn dns_name_is_at_or_below(name: &[u8], zone: &[u8]) -> bool {
-    let mut offset = 0;
-    loop {
-        if name.get(offset..) == Some(zone) {
-            return true;
-        }
-        let Some(&label_len) = name.get(offset) else {
-            return false;
-        };
-        if label_len == 0 || label_len > 63 {
-            return false;
-        }
-        offset += 1 + usize::from(label_len);
-    }
 }
 
 /// Cap the first split reply as well as future cache hits, preserving SOA.MINIMUM.
@@ -1560,6 +1599,81 @@ mod tests {
             b"\x05alias\x07example\0",
             b"\x03ple\x07example\0"
         ));
+    }
+
+    fn record(owner: &[u8], kind: u16, class: u16, rdata: &[u8]) -> Vec<u8> {
+        let mut rr = owner.to_vec();
+        rr.extend_from_slice(&kind.to_be_bytes());
+        rr.extend_from_slice(&class.to_be_bytes());
+        rr.extend_from_slice(&300u32.to_be_bytes());
+        rr.extend_from_slice(&(rdata.len() as u16).to_be_bytes());
+        rr.extend_from_slice(rdata);
+        rr
+    }
+
+    /// A reply to `name` with the given QTYPE, QCLASS, RCODE and records.
+    fn reply(
+        name: &[u8],
+        (qtype, qclass, rcode): (u16, u16, u8),
+        answers: &[Vec<u8>],
+        authorities: &[Vec<u8>],
+    ) -> Vec<u8> {
+        let mut message = vec![0, 0, 0x81, 0x80 | rcode, 0, 1];
+        for count in [answers.len(), authorities.len(), 0] {
+            message.extend_from_slice(&(count as u16).to_be_bytes());
+        }
+        message.extend_from_slice(name);
+        message.extend_from_slice(&qtype.to_be_bytes());
+        message.extend_from_slice(&qclass.to_be_bytes());
+        for rr in answers.iter().chain(authorities) {
+            message.extend_from_slice(rr);
+        }
+        message
+    }
+
+    fn soa(owner: &[u8]) -> Vec<u8> {
+        let mut rdata = vec![0, 0];
+        for field in [1u32, 2, 3, 4, 60] {
+            rdata.extend_from_slice(&field.to_be_bytes());
+        }
+        record(owner, TYPE_SOA, 1, &rdata)
+    }
+
+    fn assert_fallback_ttl_is_capped(message: &[u8]) {
+        let mut capped = message.to_vec();
+        cap_all_ttls(&mut capped, 5);
+        assert_ne!(capped, message, "a rejected reply must still be capped");
+    }
+
+    #[test]
+    fn negative_cache_accepts_the_zone_a_cname_chain_ends_in() {
+        let name = b"\x03www\x04shop\0";
+        let (middle, last) = (b"\x04edge\x03one\0", b"\x04host\x03cdn\0");
+        let cname = |owner: &[u8], target: &[u8]| record(owner, TYPE_CNAME, 1, target);
+        let chain = vec![cname(middle, last), cname(name, middle)];
+        let cdn = soa(b"\x03cdn\0");
+        for rcode in [0, 3] {
+            for (answers, authority, expected) in [
+                (chain.clone(), cdn.clone(), Some(60)),
+                (chain.clone(), soa(b"\x04shop\0"), Some(60)),
+                (chain.clone(), soa(b"\0"), Some(60)),
+                (chain.clone(), soa(b"\x05other\0"), None),
+                (vec![], cdn.clone(), None),
+                // The alias belongs to an unrelated name.
+                (vec![cname(middle, last)], cdn.clone(), None),
+            ] {
+                let message = reply(name, (28, 1, rcode), &answers, &[authority]);
+                assert_eq!(cache_ttl(&message, 28), expected, "{rcode} {answers:?}");
+                assert_fallback_ttl_is_capped(&message);
+            }
+        }
+
+        let mut positive = chain;
+        positive.push(record(last, 28, 1, &[0; 16]));
+        for authority in [cdn, soa(b"\x05other\0")] {
+            let message = reply(name, (28, 1, 0), &positive, &[authority]);
+            assert_eq!(cache_ttl(&message, 28), Some(300));
+        }
     }
 
     #[test]
