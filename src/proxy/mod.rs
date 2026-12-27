@@ -1193,9 +1193,14 @@ impl Miss {
             ForwardDecision::FallbackNeeded => {
                 if let Some(meta) = &self.meta {
                     let mut fresh = Vec::new();
-                    if cached_reply(cache, meta, query, client_tcp, &mut fresh) {
+                    // A cached SERVFAIL is no answer. Stale data or the system
+                    // fallback can still resolve this query.
+                    if cached_reply(cache, meta, query, client_tcp, &mut fresh)
+                        && fresh[3] & 15 != 2
+                    {
+                        // The lookup already counted this query as a miss.
                         if let Some(metrics) = metrics {
-                            Metrics::inc(&metrics.cache_hits);
+                            Metrics::inc(&metrics.cache_coalesced);
                         }
                         return Some(crate::upstream::Answer {
                             bytes: fresh,
@@ -2194,6 +2199,51 @@ mod tests {
             ),
             (1, 0, false)
         );
+        let stats = metrics.snapshot();
+        assert_eq!((stats.cache_hits, stats.cache_coalesced), (0, 1));
+    }
+
+    #[tokio::test]
+    async fn a_late_timeout_skips_a_cached_servfail_and_uses_the_system_fallback() {
+        let peer = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
+        let system = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
+        let config = crate::config::load_text(&format!(
+            "[upstream.0]\nendpoint = '{}'\ntimeout = 300\n",
+            peer.local_addr().unwrap()
+        ))
+        .unwrap()
+        .config;
+        let system_addr = system.local_addr().unwrap();
+        let manager = Manager::new(config.upstreams, &[], vec![system_addr]).unwrap();
+        let fallback = tokio::spawn(counting_responder(system, 0, 60, Arc::default()));
+        let mut cache = Cache::new(true, 2);
+        cache.stale_ttl = 300;
+        let a = Bytes::from(named_a_query(1, &[b"fresh", b"test"]));
+        let b = named_a_query(2, &[b"fresh", b"test"]);
+        let first = lookup(&manager, &cache, &[], &a, false, &mut Vec::new()).unwrap();
+        let (late, failed) = tokio::join!(first.forward(&manager, &cache, &a, false), async {
+            let mut buf = [0; 512];
+            // Leave the first request unanswered and fail its duplicate.
+            let (_, first_peer) = peer.recv_from(&mut buf).await.unwrap();
+            let fail_duplicate = async {
+                loop {
+                    let (n, from) = peer.recv_from(&mut buf).await.unwrap();
+                    if from != first_peer {
+                        buf[2..4].copy_from_slice(&[0x81, 0x82]);
+                        peer.send_to(&buf[..n], from).await.unwrap();
+                        break;
+                    }
+                }
+            };
+            tokio::join!(
+                resolve_query(&manager, &cache, &[], &b, false),
+                fail_duplicate
+            )
+            .0
+        });
+        fallback.abort();
+        assert_eq!(failed[3] & 15, 2);
+        assert_eq!((&late[..2], late[3] & 15), (&[0, 1][..], 0));
     }
 
     #[tokio::test]
