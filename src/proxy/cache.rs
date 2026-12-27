@@ -492,7 +492,10 @@ pub struct Cache {
     pending: Pending,
     pub split_negative_ttl: Option<u32>,
     pub stale_ttl: u32,
+    // Cache mutations retire in-flight fill eligibility without affecting replies.
     generation: AtomicU64,
+    // Route changes still cancel split queries selected on the old route.
+    route_generation: AtomicU64,
     entries: Option<Mutex<Entries>>,
 }
 
@@ -510,6 +513,7 @@ impl Cache {
             split_negative_ttl: None,
             stale_ttl: 0,
             generation: AtomicU64::new(0),
+            route_generation: AtomicU64::new(0),
         }
     }
 
@@ -533,6 +537,10 @@ impl Cache {
 
     pub fn generation(&self) -> u64 {
         self.generation.load(Ordering::Relaxed)
+    }
+
+    pub fn route_generation(&self) -> u64 {
+        self.route_generation.load(Ordering::Relaxed)
     }
 
     pub fn clear(&self) -> usize {
@@ -562,6 +570,7 @@ impl Cache {
 
     fn invalidate_at(&self, now: Duration) {
         self.generation.fetch_add(1, Ordering::Relaxed);
+        self.route_generation.fetch_add(1, Ordering::Relaxed);
         if let Some(entries) = &self.entries {
             let mut entries = entries.lock().unwrap();
             let check_route = std::mem::take(&mut entries.may_depend_on_route);
@@ -833,6 +842,21 @@ mod tests {
         message.extend_from_slice(&udp_size.to_be_bytes());
         message.extend_from_slice(&[0; 6]);
         message
+    }
+
+    #[test]
+    fn flush_retires_cache_fills_without_invalidating_the_selected_route() {
+        let cache = Cache::new(false, 2);
+        let cache_generation = cache.generation();
+        let route_generation = cache.route_generation();
+
+        assert_eq!(cache.clear(), 0);
+        assert_eq!(cache.generation(), cache_generation + 1);
+        assert_eq!(cache.route_generation(), route_generation);
+
+        cache.invalidate();
+        assert_eq!(cache.generation(), cache_generation + 2);
+        assert_eq!(cache.route_generation(), route_generation + 1);
     }
 
     #[test]

@@ -838,7 +838,8 @@ enum Destination {
 }
 
 struct Miss {
-    generation: u64,
+    cache_generation: u64,
+    route_generation: u64,
     target: Destination,
     meta: Option<wire::OwnedQueryMeta>,
 }
@@ -921,7 +922,8 @@ fn lookup_indexed(
             Metrics::inc(&m.cache_misses);
         }
         return Some(Miss {
-            generation: cache.generation(),
+            cache_generation: cache.generation(),
+            route_generation: cache.route_generation(),
             target: Destination::Default,
             meta: meta.map(wire::QueryMeta::into_owned),
         });
@@ -1005,7 +1007,8 @@ fn lookup_indexed(
         Metrics::inc(&m.cache_misses);
     }
     Some(Miss {
-        generation: cache.generation(),
+        cache_generation: cache.generation(),
+        route_generation: cache.route_generation(),
         target,
         meta: meta.map(wire::QueryMeta::into_owned),
     })
@@ -1130,7 +1133,7 @@ impl Miss {
         }
         if answer.cacheable
             && let Some(meta) = &self.meta
-            && (answer.bytes[3] & 15 != 2 || self.generation == cache.generation())
+            && self.cache_generation == cache.generation()
         {
             cache.store(meta, &answer.bytes, self.target != Destination::Default);
         }
@@ -1154,7 +1157,7 @@ impl Miss {
         // A route may have changed while this query was asleep. Only
         // use an ordinary cache hit after rechecking the destination.
         let current = match &self.target {
-            Destination::Manual(_) => self.generation == cache.generation(),
+            Destination::Manual(_) => self.route_generation == cache.route_generation(),
             Destination::Default => manager
                 .scoped
                 .as_ref()
@@ -1219,11 +1222,11 @@ impl Miss {
     ) -> Option<crate::upstream::Answer> {
         match &self.target {
             Destination::Manual(target) => {
-                if self.generation != cache.generation() {
+                if self.route_generation != cache.route_generation() {
                     return None;
                 }
                 let result = manager.forward_split(query, client_tcp, *target).await;
-                if self.generation != cache.generation() {
+                if self.route_generation != cache.route_generation() {
                     return None;
                 }
                 result
