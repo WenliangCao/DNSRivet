@@ -30,6 +30,18 @@ pub fn redact(message: &str) -> Cow<'_, str> {
     Cow::Owned(format!("{prefix}[redacted]"))
 }
 
+pub(crate) fn escape_control_characters(value: &str) -> String {
+    let mut escaped = String::with_capacity(value.len());
+    for character in value.chars() {
+        if character.is_control() {
+            escaped.extend(character.escape_unicode());
+        } else {
+            escaped.push(character);
+        }
+    }
+    escaped
+}
+
 impl Log for Logger {
     fn enabled(&self, metadata: &Metadata) -> bool {
         metadata.level() <= self.level
@@ -40,13 +52,13 @@ impl Log for Logger {
         if !self.enabled(record.metadata()) {
             return;
         }
-        let mut line = format!(
+        let mut line = escape_control_characters(&format!(
             "{} {:5} {}: {}",
             timestamp(),
             record.level(),
             record.target(),
             record.args()
-        );
+        ));
         if let Cow::Owned(safe) = redact(&line) {
             line = safe;
         }
@@ -134,6 +146,14 @@ mod tests {
     }
 
     #[test]
+    fn escape_terminal_controls_in_diagnostics() {
+        assert_eq!(
+            escape_control_characters("resolver\x1b[2J\r\n\u{7f}\u{85}"),
+            r"resolver\u{1b}[2J\u{d}\u{a}\u{7f}\u{85}"
+        );
+    }
+
+    #[test]
     fn init_rejects_symlink_log_path() {
         let dir = std::env::temp_dir().join(format!("dnsrivet-logger-test-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
@@ -147,5 +167,33 @@ mod tests {
         assert!(err.contains("cannot open log file"), "{err}");
         assert_eq!(std::fs::read(&target).unwrap(), b"existing");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn log_records_stay_on_one_line_without_controls_or_urls() {
+        let path = std::env::temp_dir().join(format!("dnsrivet-log-line-{}", std::process::id()));
+        let logger = Logger {
+            level: LevelFilter::Info,
+            sink: Mutex::new(Sink::File(File::create(&path).unwrap())),
+        };
+        logger.log(
+            &Record::builder()
+                .level(log::Level::Warn)
+                .target("dnsrivet::test")
+                .args(format_args!(
+                    "bad\x1b[2J\r\n\u{7f}\u{9b}name: https://id.example/key\nforged"
+                ))
+                .build(),
+        );
+        let written = std::fs::read_to_string(&path).unwrap();
+        let _ = std::fs::remove_file(&path);
+        let line = written.strip_suffix('\n').unwrap();
+        assert!(!line.contains(char::is_control), "{line:?}");
+        assert!(
+            line.ends_with(
+                r"WARN  dnsrivet::test: bad\u{1b}[2J\u{d}\u{a}\u{7f}\u{9b}name: [redacted]"
+            ),
+            "{line:?}"
+        );
     }
 }
