@@ -186,13 +186,13 @@ pub fn restart(
         eprintln!("warning: {warning}");
     }
     // Reject a bad configuration before replacing the installed executable.
-    let replacement = config_candidate(config_path, generated_config)?;
-    refresh_installed_binary()?;
-    if let Some((replacement, _)) = replacement {
+    if let Some((replacement, _)) = config_candidate(config_path, generated_config)? {
+        refresh_installed_binary()?;
         return restart_with_config(&replacement);
     }
-    launchd::restart().map_err(launchd::explain_if_stopped)?;
     let addr = installed_probe_address()?;
+    refresh_installed_binary()?;
+    launchd::restart().map_err(launchd::explain_if_stopped)?;
     wait_for_dns(addr, Duration::from_secs(15))?;
     // The restarted daemon reconciles the takeover itself on its immediate
     // first watchdog tick; this CLI only observes the result and never
@@ -386,10 +386,16 @@ fn start_config_transaction(
     }
 }
 
+/// A new configuration that the service can run with, not only one that parses.
 fn config_candidate(
     explicit: Option<PathBuf>,
     generated: Option<String>,
 ) -> Result<Option<(Vec<u8>, config::Loaded)>, String> {
+    let load = |text: &str| {
+        let loaded = config::load_text(text)?;
+        takeover_address(&loaded.config.listeners)?;
+        Ok::<_, String>(loaded)
+    };
     match (explicit, generated) {
         (Some(_), Some(_)) => Err("config path and generated config cannot be combined".into()),
         (Some(path), None) => {
@@ -400,11 +406,11 @@ fn config_candidate(
                 std::fs::read(&path).map_err(|e| format!("read config {}: {e}", path.display()))?;
             let text = std::str::from_utf8(&bytes)
                 .map_err(|e| format!("{} is not UTF-8: {e}", path.display()))?;
-            let loaded = config::load_text(text).map_err(|e| format!("{}: {e}", path.display()))?;
+            let loaded = load(text).map_err(|e| format!("{}: {e}", path.display()))?;
             Ok(Some((bytes, loaded)))
         }
         (None, Some(text)) => {
-            let loaded = config::load_text(&text)?;
+            let loaded = load(&text)?;
             Ok(Some((text.into_bytes(), loaded)))
         }
         (None, None) => Ok(None),
@@ -1203,6 +1209,17 @@ mod tests {
     #[test]
     fn rejects_nonstandard_service_listener() {
         assert!(takeover_address(&["127.0.0.1:5354".parse().unwrap()]).is_err());
+    }
+
+    #[test]
+    fn config_candidate_needs_a_service_listener() {
+        let candidate = |port| {
+            let listener = format!("[listener.0]\nip = '127.0.0.1'\nport = {port}\n");
+            let upstream = "[upstream.0]\ntype = 'legacy'\nendpoint = '192.0.2.1'\n";
+            config_candidate(None, Some(listener + upstream)).map(|found| found.is_some())
+        };
+        assert_eq!(candidate(53), Ok(true));
+        assert!(candidate(5353).unwrap_err().contains("port 53"));
     }
 
     #[test]
