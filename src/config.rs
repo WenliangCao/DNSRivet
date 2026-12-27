@@ -621,7 +621,8 @@ fn parse_upstream(
         Some((scheme, rest)) => (Some(scheme), rest),
         None => (None, raw.endpoint.as_str()),
     };
-    let inferred = match scheme {
+    let normalized_scheme = scheme.map(str::to_ascii_lowercase);
+    let inferred = match normalized_scheme.as_deref() {
         Some("https") => Some(Proto::Doh),
         Some("h3") => Some(Proto::Doh3),
         Some("quic") => Some(Proto::Doq),
@@ -872,6 +873,24 @@ mod tests {
             assert_eq!(upstream.port, expected_port);
             assert_eq!(upstream.path, expected_path);
             assert_eq!(upstream.proto, protocol);
+        }
+    }
+
+    #[test]
+    fn infers_protocol_from_case_insensitive_uri_schemes() {
+        for (scheme, rest, expected) in [
+            ("https", "dns.example/dns-query", Proto::Doh),
+            ("h3", "dns.example/profile", Proto::Doh3),
+            ("quic", "dns.example:8853", Proto::Doq),
+            ("tls", "dns.example:853", Proto::Dot),
+            ("dot", "dns.example:853", Proto::Dot),
+        ] {
+            let raw = RawUpstream {
+                endpoint: format!("{}://{rest}", scheme.to_ascii_uppercase()),
+                ..RawUpstream::default()
+            };
+            let upstream = parse_upstream("0", raw, &mut Vec::new()).unwrap();
+            assert_eq!(upstream.proto, expected, "{scheme}");
         }
     }
 
