@@ -121,11 +121,26 @@ def run(root, names, broken=False):
         print(next(line for line in lines if line.startswith('test result:')), flush=True)
 
 
+def validate_documented_count():
+    count = sum(len(mutations) for mutations in CONTROLS.values())
+    guide = ' '.join((ROOT / 'verification/README.md').read_text().split())
+    expected = (
+        f'The primary correctness evidence comes from the {count} production Rust verification '
+        f'properties (with {count} negative-control mutations in `verification/check.py`) that'
+    )
+    if expected not in guide:
+        raise SystemExit(
+            'Update verification/README.md property and negative-control counts to match '
+            'verification/check.py'
+        )
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('module', nargs='?', choices=list(CONTROLS))
     parser.add_argument('--negative', action='store_true', help='also run each change on a scratch copy')
     args = parser.parse_args()
+    validate_documented_count()
     edits = {}
     for module, mutations in CONTROLS.items():
         if args.module and module != args.module:
