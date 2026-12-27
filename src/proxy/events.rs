@@ -22,43 +22,35 @@ use tokio::io::unix::AsyncFd;
 
 /// Sliding window for detecting persistent kernel-watcher errors (e.g. closed/invalid fd).
 const WATCHER_ERROR_WINDOW: Duration = Duration::from_secs(1);
-const WATCHER_MAX_ERRORS: u32 = 3;
+const WATCHER_MAX_ERRORS: usize = 3;
 
 /// Distinguishes transient watcher errors (e.g. `ENOBUFS` on an `AF_ROUTE` socket)
 /// from persistent failure (3 errors within 1 second) so event loops degrade cleanly
 /// to periodic polling instead of busy-spinning CPU.
 #[derive(Default)]
 pub(crate) struct ErrorLimiter {
-    window_start: Option<Instant>,
-    count: u32,
+    recent: [Option<Instant>; WATCHER_MAX_ERRORS],
 }
 
 impl ErrorLimiter {
     pub const fn new() -> Self {
         Self {
-            window_start: None,
-            count: 0,
+            recent: [None; WATCHER_MAX_ERRORS],
         }
     }
 
     pub fn record_ok(&mut self) {
-        self.window_start = None;
-        self.count = 0;
+        self.recent.fill(None);
     }
 
-    /// Record an error at `now`. Returns `true` when persistent errors exceed
+    /// Record an error at `now`. Returns `true` when persistent errors reach
     /// the threshold and the caller should drop the watcher and fall back to polling.
     pub fn record_error(&mut self, now: Instant) -> bool {
-        match self.window_start {
-            Some(start) if now.saturating_duration_since(start) <= WATCHER_ERROR_WINDOW => {
-                self.count += 1;
-            }
-            _ => {
-                self.window_start = Some(now);
-                self.count = 1;
-            }
-        }
-        self.count >= WATCHER_MAX_ERRORS
+        // Only the last three consecutive errors can trigger the fallback.
+        self.recent.rotate_left(1);
+        self.recent[WATCHER_MAX_ERRORS - 1] = Some(now);
+        self.recent[0]
+            .is_some_and(|first| now.saturating_duration_since(first) <= WATCHER_ERROR_WINDOW)
     }
 }
 
@@ -272,6 +264,51 @@ mod tests {
         );
     }
 
+    #[test]
+    fn watcher_counts_consecutive_errors_across_a_window_boundary() {
+        for times in [
+            &[900, 1100, 1300][..],
+            &[0, 900, 1100, 1300],
+            &[0, 500, 1000],
+            &[0, 500, 1001],
+        ] {
+            let mut watcher = Some(());
+            let mut limiter = ErrorLimiter::new();
+            let start = Instant::now();
+            for (index, &ms) in times.iter().enumerate() {
+                let result = handle_watcher_result(
+                    &mut watcher,
+                    &mut limiter,
+                    Err(io::Error::other("watch failed")),
+                    start + Duration::from_millis(ms),
+                );
+                let expected = index >= 2 && ms - times[index - 2] <= 1000;
+                assert_eq!(
+                    matches!(result, WatchStep::Disabled(_)),
+                    expected,
+                    "{times:?} at {ms}ms"
+                );
+                assert_eq!(watcher.is_none(), expected);
+            }
+        }
+    }
+
+    #[test]
+    fn watcher_success_resets_consecutive_errors() {
+        let mut watcher = Some(());
+        let mut limiter = ErrorLimiter::new();
+        let now = Instant::now();
+        let mut step = |result| handle_watcher_result(&mut watcher, &mut limiter, result, now);
+        let failure = || Err(io::Error::other("watch failed"));
+        assert_eq!(step(failure()), WatchStep::TransientError);
+        assert_eq!(step(failure()), WatchStep::TransientError);
+        assert_eq!(step(Ok(1)), WatchStep::Event);
+        assert_eq!(step(failure()), WatchStep::TransientError);
+        assert_eq!(step(failure()), WatchStep::TransientError);
+        assert!(matches!(step(failure()), WatchStep::Disabled(_)));
+        assert!(watcher.is_none());
+    }
+
     #[tokio::test]
     async fn vnode_watcher_detects_atomic_file_replacement_and_fingerprint_filters_noise() {
         let stamp = SystemTime::now()
@@ -371,7 +408,7 @@ mod tests {
 
         assert!(watcher.is_none(), "broken watcher must be dropped");
         assert_eq!(
-            watcher_calls, WATCHER_MAX_ERRORS as usize,
+            watcher_calls, WATCHER_MAX_ERRORS,
             "broken watcher must not spin past threshold"
         );
         assert_eq!(poll_ticks, 2);
