@@ -138,6 +138,9 @@ KNOWN_GAPS = {
     'watchdog-old-route': 'watchdog_loop without the OS',
 }
 
+# These block forever when reverted. Any other timeout says only that the Mac was busy.
+HANGS = {'bind-lock-waits'}
+
 
 def production(code):
     return code.partition('mod tests {')[0]
@@ -221,6 +224,9 @@ def main():
                 target.unlink(missing_ok=True)
     if args.json:
         args.json.write_text(json.dumps(results, indent=1))
+    slow = [r['name'] for r in results if r['state'] == 'hang' and r['name'] not in HANGS]
+    if slow:
+        raise SystemExit(f'Timed out, run again: {", ".join(slow)}')
     gaps = [r['name'] for r in results if r['state'] == 'survived' and r['name'] not in KNOWN_GAPS]
     if gaps:
         raise SystemExit(f'Nothing detects the return of: {", ".join(gaps)}')
