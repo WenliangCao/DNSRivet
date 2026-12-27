@@ -1192,6 +1192,16 @@ impl Miss {
             ForwardDecision::Failed => None,
             ForwardDecision::FallbackNeeded => {
                 if let Some(meta) = &self.meta {
+                    let mut fresh = Vec::new();
+                    if cached_reply(cache, meta, query, client_tcp, &mut fresh) {
+                        if let Some(metrics) = metrics {
+                            Metrics::inc(&metrics.cache_hits);
+                        }
+                        return Some(crate::upstream::Answer {
+                            bytes: fresh,
+                            cacheable: false,
+                        });
+                    }
                     let mut stale = Vec::new();
                     if stale_reply(cache, meta, query, client_tcp, &mut stale) {
                         manager.mark_fallback_active();
