@@ -2147,7 +2147,6 @@ mod tests {
     }
 
     #[tokio::test]
-    #[ignore = "known defect: a late timeout marks a concurrent fresh fill stale"]
     async fn a_late_timeout_must_not_extend_a_fresh_duplicate_answer() {
         let peer = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
         let config = crate::config::load_text(&format!(
