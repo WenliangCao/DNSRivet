@@ -6,6 +6,7 @@
 //! validation without allocating a full DNS message tree.
 
 use std::collections::hash_map::RandomState;
+use std::collections::{HashMap, HashSet};
 use std::hash::{BuildHasher, Hasher};
 
 const HEADER_LEN: usize = 12;
@@ -791,29 +792,24 @@ pub fn parse_bootstrap_ips(response: &[u8]) -> Result<(Vec<std::net::IpAddr>, u3
     if read_u16(response, 4) != Some(1) {
         return Err("bootstrap response must have one question".into());
     }
-    let question_end =
-        questions_end(response).ok_or_else(|| "malformed DNS question".to_string())?;
-    let question_fields = question_end
-        .checked_sub(4)
-        .ok_or_else(|| "malformed DNS question".to_string())?;
+    let (mut name, question_fields) =
+        read_name(response, HEADER_LEN).ok_or_else(|| "malformed DNS question".to_string())?;
     let query_type = read_u16(response, question_fields)
         .filter(|kind| matches!(*kind, 1 | 28))
         .ok_or_else(|| "unsupported bootstrap query type".to_string())?;
     if read_u16(response, question_fields + 2) != Some(1) {
         return Err("bootstrap question class must be IN".into());
     }
-    let mut offset = question_end;
-    let query_name = read_name(response, HEADER_LEN)
-        .ok_or_else(|| "malformed DNS question".to_string())?
-        .0;
+    let mut offset = question_fields + 4;
     let mut records = Vec::new();
+    let mut aliases = HashMap::new();
     for _ in 0..answers {
         let (owner, _) =
             read_name(response, offset).ok_or_else(|| "malformed DNS answer".to_string())?;
         let rr = parse_rr(response, offset).ok_or_else(|| "malformed DNS answer".to_string())?;
         if rr.class == 1 {
             match rr.kind {
-                kind if kind == query_type && kind == 1 => {
+                1 if query_type == 1 => {
                     if rr.rdlen != 4 {
                         return Err("invalid A record length".into());
                     }
@@ -822,12 +818,11 @@ pub fn parse_bootstrap_ips(response: &[u8]) -> Result<(Vec<std::net::IpAddr>, u3
                         .unwrap();
                     records.push((
                         owner,
-                        None,
                         std::net::IpAddr::V4(std::net::Ipv4Addr::from(octets)),
                         rfc2181_ttl(rr.ttl),
                     ));
                 }
-                kind if kind == query_type && kind == 28 => {
+                28 if query_type == 28 => {
                     if rr.rdlen != 16 {
                         return Err("invalid AAAA record length".into());
                     }
@@ -836,7 +831,6 @@ pub fn parse_bootstrap_ips(response: &[u8]) -> Result<(Vec<std::net::IpAddr>, u3
                         .unwrap();
                     records.push((
                         owner,
-                        None,
                         std::net::IpAddr::V6(std::net::Ipv6Addr::from(octets)),
                         rfc2181_ttl(rr.ttl),
                     ));
@@ -847,36 +841,27 @@ pub fn parse_bootstrap_ips(response: &[u8]) -> Result<(Vec<std::net::IpAddr>, u3
                     if end != rr.end {
                         return Err("malformed DNS CNAME".into());
                     }
-                    records.push((
-                        owner,
-                        Some(target),
-                        std::net::IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED),
-                        0,
-                    ));
+                    aliases
+                        .entry(owner)
+                        .or_insert((target, rfc2181_ttl(rr.ttl)));
                 }
                 _ => {}
             }
         }
         offset = rr.end;
     }
-    let mut reachable = vec![query_name];
-    let mut changed = true;
-    while changed {
-        changed = false;
-        for (owner, target, _, _) in &records {
-            if reachable.iter().any(|name| name == owner)
-                && let Some(target) = target
-                && !reachable.iter().any(|name| name == target)
-            {
-                reachable.push(target.clone());
-                changed = true;
-            }
-        }
-    }
-    let mut ips = Vec::new();
+    // Each step consumes an alias, so the walk is linear and ends on a loop.
+    // An address lives no longer than the aliases that lead to it.
     let mut ttl = u32::MAX;
-    for (owner, target, ip, record_ttl) in records {
-        if target.is_none() && reachable.iter().any(|name| name == &owner) {
+    let mut reachable = HashSet::new();
+    while let Some((target, alias_ttl)) = aliases.remove(&name) {
+        ttl = ttl.min(alias_ttl);
+        reachable.insert(std::mem::replace(&mut name, target));
+    }
+    reachable.insert(name);
+    let mut ips = Vec::new();
+    for (owner, ip, record_ttl) in records {
+        if reachable.contains(&owner) {
             ips.push(ip);
             ttl = ttl.min(record_ttl);
         }
@@ -2370,6 +2355,90 @@ mod tests {
         ];
         let (ips, _) = parse_bootstrap_ips(&response).unwrap();
         assert!(ips.is_empty());
+    }
+
+    fn bootstrap_reply(name: &[u8], answers: &[(&[u8], u16, u32, &[u8])]) -> Vec<u8> {
+        let mut message = vec![0, 0, 0x81, 0x80, 0, 1];
+        message.extend_from_slice(&(answers.len() as u16).to_be_bytes());
+        message.extend_from_slice(&[0; 4]);
+        message.extend_from_slice(name);
+        message.extend_from_slice(&[0, 1, 0, 1]);
+        for (owner, kind, ttl, rdata) in answers {
+            message.extend_from_slice(owner);
+            message.extend_from_slice(&kind.to_be_bytes());
+            message.extend_from_slice(&[0, 1]);
+            message.extend_from_slice(&ttl.to_be_bytes());
+            message.extend_from_slice(&(rdata.len() as u16).to_be_bytes());
+            message.extend_from_slice(rdata);
+        }
+        message
+    }
+
+    #[test]
+    fn bootstrap_ips_expire_with_the_aliases_that_lead_to_them() {
+        let (a, b, c) = (b"\x01a\0", b"\x01b\0", b"\x01c\0");
+        let ip = [192, 0, 2, 53];
+        let expected = vec![std::net::IpAddr::from(ip)];
+        for (first, second, address, ttl) in [
+            (300, 200, 100, 100),
+            (300, 20, 100, 20),
+            (0, 200, 100, 0),
+            (0x8000_0000, 200, 100, 0),
+        ] {
+            // Records may arrive in any order and any letter case.
+            let reply = bootstrap_reply(
+                a,
+                &[
+                    (c, 1, address, &ip),
+                    (b"\x01B\0", 5, second, c),
+                    (a, 5, first, b),
+                    // An unrelated alias and address change nothing.
+                    (b"\x01x\0", 5, 1, b"\x01y\0"),
+                    (b"\x01y\0", 1, 1, &[192, 0, 2, 99]),
+                ],
+            );
+            assert_eq!(parse_bootstrap_ips(&reply), Ok((expected.clone(), ttl)));
+        }
+        let looped = bootstrap_reply(a, &[(a, 5, 300, b), (b, 5, 300, a), (c, 1, 300, &ip)]);
+        assert!(parse_bootstrap_ips(&looped).unwrap().0.is_empty());
+    }
+
+    #[test]
+    fn bootstrap_ignores_the_other_address_family_and_its_ttl() {
+        let name = b"\x01a\0";
+        let (v4, v6) = ([192, 0, 2, 53], [0x20; 16]);
+        let mut reply = bootstrap_reply(name, &[(name, 1, 300, &v4), (name, 28, 1, &v6)]);
+        assert_eq!(parse_bootstrap_ips(&reply), Ok((vec![v4.into()], 300)));
+        let question_type = HEADER_LEN + name.len() + 1;
+        reply[question_type] = 28;
+        assert_eq!(parse_bootstrap_ips(&reply), Ok((vec![v6.into()], 1)));
+
+        for (offset, value) in [(question_type, 16), (question_type + 2, 3), (5, 0), (5, 2)] {
+            let mut invalid = reply.clone();
+            invalid[offset] = value;
+            assert!(parse_bootstrap_ips(&invalid).is_err(), "{offset}={value}");
+        }
+    }
+
+    #[test]
+    fn bootstrap_walks_a_long_reversed_alias_chain_in_linear_time() {
+        // Rescanning the records for each hop took over 20 seconds for a
+        // 64 KiB TCP reply and would stall the only runtime thread.
+        let names: Vec<_> = (0..=3_000)
+            .map(|i| format!("\x04{i:04}\0").into_bytes())
+            .collect();
+        let ip = [192, 0, 2, 53];
+        let mut answers: Vec<(&[u8], u16, u32, &[u8])> = vec![(&names[3_000], 1, 300, &ip)];
+        answers.extend(
+            names
+                .windows(2)
+                .rev()
+                .map(|pair| (&pair[0][..], 5, 300, &pair[1][..])),
+        );
+        let reply = bootstrap_reply(&names[0], &answers);
+        let start = std::time::Instant::now();
+        assert_eq!(parse_bootstrap_ips(&reply), Ok((vec![ip.into()], 300)));
+        assert!(start.elapsed() < std::time::Duration::from_secs(5));
     }
 
     #[test]
