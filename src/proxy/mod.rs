@@ -677,8 +677,10 @@ async fn serve_tcp(
     let mut response = Vec::new();
     let mut frame = Vec::new();
     let mut write_permits = Vec::new();
-    let lookup_tcp = |query: &[u8], response: &mut Vec<u8>| {
-        Metrics::inc(&resolver.metrics.queries_tcp);
+    let lookup_tcp = |query: &[u8], response: &mut Vec<u8>, metrics: Option<&Metrics>| {
+        if let Some(m) = metrics {
+            Metrics::inc(&m.queries_tcp);
+        }
         lookup_indexed(
             &resolver.manager,
             &resolver.cache,
@@ -687,11 +689,14 @@ async fn serve_tcp(
             query,
             true,
             response,
-            Some(&resolver.metrics),
+            metrics,
         )
     };
     let mut reading = true;
     let mut reserved_permit: Option<tokio::sync::OwnedSemaphorePermit> = None;
+    // The first buffered frame was counted, then left waiting for capacity.
+    // Look it up again: the cache or the route may have changed meanwhile.
+    let mut blocked = false;
     while reading || !pending.is_empty() {
         // Process every complete frame already buffered in memory without
         // arming timers, copying hits, or contending on the global semaphore.
@@ -714,8 +719,10 @@ async fn serve_tcp(
                     read_pos += 2 + size;
                     continue;
                 };
-                if let Some(miss) = lookup_tcp(payload, &mut response) {
+                let metrics = (!blocked).then_some(&*resolver.metrics);
+                if let Some(miss) = lookup_tcp(payload, &mut response, metrics) {
                     if pending.len() >= MAX_TCP_INFLIGHT_PER_CONN {
+                        blocked = true;
                         break;
                     }
                     let permit = match reserved_permit.take() {
@@ -723,11 +730,13 @@ async fn serve_tcp(
                         None => match resolver.inflight.clone().try_acquire_owned() {
                             Ok(permit) => permit,
                             Err(_) => {
+                                blocked = true;
                                 need_permit_for_miss = true;
                                 break;
                             }
                         },
                     };
+                    blocked = false;
                     let query = Bytes::copy_from_slice(payload);
                     read_pos += 2 + size;
                     let resolver = resolver.clone();
@@ -744,6 +753,7 @@ async fn serve_tcp(
                         (tcp_frame(&query, reply), permit)
                     });
                 } else {
+                    blocked = false;
                     append_frame(&mut frame, &response);
                     read_pos += 2 + size;
                     if frame.len() >= 16 * 1024 {
@@ -2257,6 +2267,105 @@ mod tests {
         fallback.abort();
         assert_eq!(failed[3] & 15, 2);
         assert_eq!((&late[..2], late[3] & 15), (&[0, 1][..], 0));
+    }
+
+    #[tokio::test]
+    async fn tcp_pipeline_counts_each_consumed_frame_once() {
+        let socket = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
+        let config = crate::config::load_text(&format!(
+            "[upstream.0]\nendpoint = '{}'\n[split_dns]\n'test' = 'upstream.0'\n",
+            socket.local_addr().unwrap()
+        ))
+        .unwrap()
+        .config;
+        let manager = Arc::new(Manager::new(config.upstreams, &[], vec![]).unwrap());
+        let count = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let peer = tokio::spawn(counting_responder(socket, 0, 60, count.clone()));
+        let mut resolver =
+            test_resolver(manager, Cache::new(true, 64), Arc::new(Semaphore::new(64)));
+        let r = Arc::get_mut(&mut resolver).unwrap();
+        r.rules = config.split_dns;
+        r.rule_index = wire::SuffixTable::new(&r.rules);
+
+        // A slice reader delivers all frames in a single read. No timer or TCP
+        // segmentation can move the 33rd frame to a later batch.
+        let n = MAX_TCP_INFLIGHT_PER_CONN + 1;
+        let mut input = Vec::new();
+        for id in 0..n {
+            let q = named_a_query(id as u16, &[format!("q{id}").as_bytes(), b"test"]);
+            append_frame(&mut input, &q);
+        }
+        let mut output = Vec::new();
+        serve_tcp(input.as_slice(), &mut output, resolver.clone())
+            .await
+            .unwrap();
+        peer.abort();
+        let _ = peer.await;
+        let mut ids = Vec::new();
+        let mut rest = output.as_slice();
+        while !rest.is_empty() {
+            let len = usize::from(u16::from_be_bytes([rest[0], rest[1]]));
+            assert_eq!(rest[5] & 15, 0);
+            ids.push(usize::from(u16::from_be_bytes([rest[2], rest[3]])));
+            rest = &rest[2 + len..];
+        }
+        ids.sort_unstable();
+        assert_eq!(ids, (0..n).collect::<Vec<_>>());
+        assert_eq!(count.load(Ordering::Relaxed), n);
+        let stats = resolver.metrics.snapshot();
+        assert_eq!(
+            (stats.queries_tcp, stats.cache_misses, stats.split_manual),
+            (n as u64, n as u64, n as u64)
+        );
+    }
+
+    #[tokio::test]
+    async fn blocked_tcp_frame_uses_the_route_current_when_it_resumes() {
+        for route_changed in [false, true] {
+            let socket = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
+            let config = crate::config::load_text(&format!(
+                "[upstream.0]\nendpoint = '{}'\n[split_dns]\n'test' = 'upstream.0'\n",
+                socket.local_addr().unwrap()
+            ))
+            .unwrap()
+            .config;
+            let manager = Arc::new(Manager::new(config.upstreams, &[], vec![]).unwrap());
+            let peer = tokio::spawn(counting_responder(socket, 0, 60, Arc::default()));
+            let permits = Arc::new(Semaphore::new(1));
+            let mut resolver = test_resolver(manager, Cache::new(true, 64), permits.clone());
+            let r = Arc::get_mut(&mut resolver).unwrap();
+            r.rules = config.split_dns;
+            r.rule_index = wire::SuffixTable::new(&r.rules);
+
+            let held = permits.acquire_owned().await.unwrap();
+            let mut input = Vec::new();
+            append_frame(&mut input, &named_a_query(7, &[b"q", b"test"]));
+            let (writer, mut sink) = tokio::io::duplex(4096);
+            let serving = tokio::spawn({
+                let resolver = resolver.clone();
+                async move { serve_tcp(input.as_slice(), writer, resolver).await }
+            });
+            while resolver.metrics.snapshot().queries_tcp == 0 {
+                tokio::task::yield_now().await;
+            }
+            if route_changed {
+                resolver.cache.invalidate();
+            } else {
+                resolver.cache.clear();
+            }
+            drop(held);
+            let mut output = Vec::new();
+            sink.read_to_end(&mut output).await.unwrap();
+            serving.await.unwrap().unwrap();
+            peer.abort();
+            assert_eq!(output[5] & 15, 0, "route_changed={route_changed}");
+            // Waiting for a permit must not count the frame twice either.
+            let stats = resolver.metrics.snapshot();
+            assert_eq!(
+                (stats.queries_tcp, stats.cache_misses, stats.split_manual),
+                (1, 1, 1)
+            );
+        }
     }
 
     #[tokio::test]
