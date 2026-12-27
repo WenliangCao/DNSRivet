@@ -301,7 +301,10 @@ pub fn load_text(text: &str) -> Result<Loaded, String> {
             .ip
             .parse()
             .map_err(|_| format!("[listener.{key}] invalid ip: {:?}", listener.ip))?;
-        if !ip.to_canonical().is_loopback() {
+        // An IPv4-mapped address is an IPv4 endpoint. On an IPv6 socket bound to
+        // one, macOS reports IPv4 peers but rejects UDP replies to them (EINVAL).
+        let ip = ip.to_canonical();
+        if !ip.is_loopback() {
             warnings.push(format!("[listener.{key}] {ip} exposes DNS to other hosts; bind a specific trusted interface address and restrict access"));
         }
         let address = SocketAddr::new(ip, listener.port);
@@ -1034,6 +1037,29 @@ mod tests {
                 .iter()
                 .any(|warning| warning.contains("exposes DNS"))
         );
+    }
+
+    #[test]
+    fn ipv4_mapped_listeners_become_ipv4() {
+        let load = |listeners: &[&str]| {
+            let listeners: Vec<_> = listeners.iter().map(|s| (*s).to_string()).collect();
+            let upstream = ["dot=dns.example".to_string()];
+            quick_toml(&listeners, &upstream, &[], None, None, false).map(|(_, loaded)| loaded)
+        };
+        let loaded = load(&["[::ffff:127.0.0.1]:5354", "[::1]:5354"]).unwrap();
+        assert_eq!(
+            loaded.config.listeners,
+            [
+                "127.0.0.1:5354".parse().unwrap(),
+                "[::1]:5354".parse().unwrap()
+            ]
+        );
+        assert!(loaded.warnings.is_empty(), "{:?}", loaded.warnings);
+
+        let exposed = load(&["[::ffff:192.0.2.1]:5354"]).unwrap();
+        assert!(exposed.warnings[0].contains("192.0.2.1 exposes DNS"));
+        let duplicate = load(&["127.0.0.1:5354", "[::ffff:127.0.0.1]:5354"]);
+        assert!(duplicate.err().unwrap().contains("duplicate listener"));
     }
 
     #[test]
