@@ -9,8 +9,12 @@ use std::collections::hash_map::RandomState;
 use std::hash::{BuildHasher, Hasher};
 
 const HEADER_LEN: usize = 12;
+const TYPE_CNAME: u16 = 5;
 const TYPE_SOA: u16 = 6;
+const TYPE_DNAME: u16 = 39;
 const TYPE_OPT: u16 = 41;
+const TYPE_RRSIG: u16 = 46;
+const TYPE_ANY: u16 = 255;
 // Bound negative caching to ten minutes, even for long-lived zone SOAs.
 pub const MAX_NEGATIVE_TTL: u32 = 600;
 
@@ -404,6 +408,9 @@ pub fn cache_policy(message: &[u8], query_type: u16) -> Option<CachePolicy> {
         return servfail_policy(message);
     }
     let records = response_ttls(message, query_type, message.len() <= 4096)?;
+    if !records.cacheable {
+        return None;
+    }
     let limit = records
         .negative
         .map_or(86_400, |soa| soa.min(MAX_NEGATIVE_TTL));
@@ -418,6 +425,9 @@ pub fn cache_policy(message: &[u8], query_type: u16) -> Option<CachePolicy> {
 }
 
 struct ResponseTtls {
+    /// Cache admission only. The TTL caps still apply to a rejected reply,
+    /// which is forwarded to the client and may be cached there.
+    cacheable: bool,
     // Packet expiry is independent of the first split reply's SOA cap.
     packet_ttl: u32,
     negative: Option<u32>,
@@ -446,6 +456,7 @@ fn response_ttls(message: &[u8], query_type: u16, collect_ttls: bool) -> Option<
     let mut soa_offsets = Vec::new();
     let mut ttl_offsets = TtlOffsets::new();
     let mut has_requested_answer = false;
+    let mut cacheable = true;
 
     for index in 0..answers + authorities + additionals {
         let rr = parse_rr(message, offset)?;
@@ -477,7 +488,12 @@ fn response_ttls(message: &[u8], query_type: u16, collect_ttls: bool) -> Option<
         let in_authority = index >= answers && index < answers + authorities;
 
         if in_answer {
-            has_requested_answer |= rr.kind == query_type;
+            // No record has type ANY. Any ordinary record answers that query.
+            let requested = rr.kind == query_type || query_type == TYPE_ANY;
+            has_requested_answer |= requested;
+            // Otherwise an unrelated RR (for example AAAA for an A query)
+            // would be replayed as if it answered the query, even beside an SOA.
+            cacheable &= requested || matches!(rr.kind, TYPE_CNAME | TYPE_DNAME | TYPE_RRSIG);
         }
         if in_authority && rr.kind == TYPE_SOA {
             let minimum = soa_minimum(message, &rr)?;
@@ -491,12 +507,9 @@ fn response_ttls(message: &[u8], query_type: u16, collect_ttls: bool) -> Option<
         return None;
     }
 
-    // A NOERROR response with answer records must include the requested type.
-    // Otherwise an unrelated RR (for example AAAA for an A query) would be
-    // stored under the request key and replayed as if it answered the query.
-    if rcode == 0 && !has_requested_answer && soa_min.is_none() {
-        return None;
-    }
+    // An alias alone, without the SOA of a negative answer, does not answer
+    // the question.
+    cacheable &= rcode == 3 || has_requested_answer || soa_min.is_some();
 
     let negative = if rcode == 3 || (soa_min.is_some() && !has_requested_answer) {
         Some(soa_min?)
@@ -508,6 +521,7 @@ fn response_ttls(message: &[u8], query_type: u16, collect_ttls: bool) -> Option<
         None
     };
     Some(ResponseTtls {
+        cacheable,
         packet_ttl,
         negative,
         soa_offsets,
@@ -2306,12 +2320,82 @@ mod tests {
         assert_eq!(cache_ttl(&badvers, 1), None);
     }
 
+    fn record(owner: &[u8], kind: u16, class: u16, rdata: &[u8]) -> Vec<u8> {
+        let mut rr = owner.to_vec();
+        rr.extend_from_slice(&kind.to_be_bytes());
+        rr.extend_from_slice(&class.to_be_bytes());
+        rr.extend_from_slice(&300u32.to_be_bytes());
+        rr.extend_from_slice(&(rdata.len() as u16).to_be_bytes());
+        rr.extend_from_slice(rdata);
+        rr
+    }
+
+    /// A reply to `name` with the given QTYPE, QCLASS, RCODE and records.
+    fn reply(
+        name: &[u8],
+        (qtype, qclass, rcode): (u16, u16, u8),
+        answers: &[Vec<u8>],
+        authorities: &[Vec<u8>],
+    ) -> Vec<u8> {
+        let mut message = vec![0, 0, 0x81, 0x80 | rcode, 0, 1];
+        for count in [answers.len(), authorities.len(), 0] {
+            message.extend_from_slice(&(count as u16).to_be_bytes());
+        }
+        message.extend_from_slice(name);
+        message.extend_from_slice(&qtype.to_be_bytes());
+        message.extend_from_slice(&qclass.to_be_bytes());
+        for rr in answers.iter().chain(authorities) {
+            message.extend_from_slice(rr);
+        }
+        message
+    }
+
+    fn soa(owner: &[u8]) -> Vec<u8> {
+        let mut rdata = vec![0, 0];
+        for field in [1u32, 2, 3, 4, 60] {
+            rdata.extend_from_slice(&field.to_be_bytes());
+        }
+        record(owner, TYPE_SOA, 1, &rdata)
+    }
+
+    fn assert_fallback_ttl_is_capped(message: &[u8]) {
+        let mut capped = message.to_vec();
+        cap_all_ttls(&mut capped, 5);
+        assert_ne!(capped, message, "a rejected reply must still be capped");
+    }
+
     #[test]
-    fn cache_ttl_rejects_noerror_answers_without_the_requested_type() {
-        let mut unrelated = positive_response(1, 300, false);
-        let answer_type = question(1, false).len() + 2;
-        unrelated[answer_type..answer_type + 2].copy_from_slice(&28u16.to_be_bytes());
-        assert_eq!(cache_ttl(&unrelated, 1), None);
+    fn cache_ttl_requires_answers_of_the_requested_type() {
+        let name = b"\x05alias\x04test\0";
+        let target = b"\x06target\x04test\0";
+        let zone = soa(b"\x04test\0");
+        let a = |owner: &[u8]| record(owner, 1, 1, &[192, 0, 2, 1]);
+        let aaaa = record(name, 28, 1, &[0; 16]);
+        let cname = record(name, TYPE_CNAME, 1, target);
+
+        for (rcode, answers, authorities) in [
+            (0, vec![aaaa.clone()], vec![]),
+            (0, vec![aaaa.clone()], vec![zone.clone()]),
+            (0, vec![a(name), aaaa.clone()], vec![]),
+            (3, vec![aaaa], vec![zone.clone()]),
+            (0, vec![cname.clone()], vec![]),
+        ] {
+            let message = reply(name, (1, 1, rcode), &answers, &authorities);
+            assert_eq!(cache_ttl(&message, 1), None);
+            assert_fallback_ttl_is_capped(&message);
+        }
+
+        let rrsig = record(name, TYPE_RRSIG, 1, &[0, 1]);
+        for (qtype, answers, authorities, expected) in [
+            (1, vec![a(name), rrsig], vec![], 300),
+            (1, vec![cname.clone(), a(target)], vec![], 300),
+            (1, vec![cname], vec![zone.clone()], 60),
+            (TYPE_ANY, vec![a(name)], vec![], 300),
+            (TYPE_ANY, vec![a(name)], vec![zone], 300),
+        ] {
+            let message = reply(name, (qtype, 1, 0), &answers, &authorities);
+            assert_eq!(cache_ttl(&message, qtype), Some(expected));
+        }
     }
 
     #[test]
