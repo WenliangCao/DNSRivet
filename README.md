@@ -18,6 +18,7 @@ Enable it for foreground runs with `--control-socket PATH` or
 `[service].control_socket`. In foreground mode, pass that same path with
 `--socket PATH` to `dnsrivet stats [--json]` and `dnsrivet cache flush`. Managed
 service commands use `/Library/Application Support/DNSRivet/control.sock` by default.
+Only root can open that socket, so run them with `sudo`.
 
 ## Core
 
@@ -610,7 +611,7 @@ DNSRivet 是一个以 Rust 编写的小型单进程 DNS 守护程序。它接收
 提供聚合计数器查询和运行时缓存清空功能。前台运行通过 `--control-socket PATH`
 或 `[service].control_socket` 启用；使用 `dnsrivet stats [--json] --socket PATH`
 和 `dnsrivet cache flush --socket PATH` 指向同一 socket。托管服务命令默认使用
-`/Library/Application Support/DNSRivet/control.sock`。
+`/Library/Application Support/DNSRivet/control.sock`。该 socket 仅 root 可访问，需加 `sudo` 运行。
 
 ## 核心能力
 
