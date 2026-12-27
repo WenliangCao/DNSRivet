@@ -1,0 +1,5 @@
+# AWS-LC would otherwise collect CPU timing jitter for its first random number.
+# That blocks the only thread for 20 ms or more on the first forwarded query.
+# With this its generator is seeded by the operating system instead.
+[env]
+AWS_LC_SYS_NO_JITTER_ENTROPY = "1"
