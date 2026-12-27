@@ -168,4 +168,32 @@ mod tests {
         assert_eq!(std::fs::read(&target).unwrap(), b"existing");
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+    #[test]
+    fn log_records_stay_on_one_line_without_controls_or_urls() {
+        let path = std::env::temp_dir().join(format!("dnsrivet-log-line-{}", std::process::id()));
+        let logger = Logger {
+            level: LevelFilter::Info,
+            sink: Mutex::new(Sink::File(File::create(&path).unwrap())),
+        };
+        logger.log(
+            &Record::builder()
+                .level(log::Level::Warn)
+                .target("dnsrivet::test")
+                .args(format_args!(
+                    "bad\x1b[2J\r\n\u{7f}\u{9b}name: https://id.example/key\nforged"
+                ))
+                .build(),
+        );
+        let written = std::fs::read_to_string(&path).unwrap();
+        let _ = std::fs::remove_file(&path);
+        let line = written.strip_suffix('\n').unwrap();
+        assert!(!line.contains(char::is_control), "{line:?}");
+        assert!(
+            line.ends_with(
+                r"WARN  dnsrivet::test: bad\u{1b}[2J\u{d}\u{a}\u{7f}\u{9b}name: [redacted]"
+            ),
+            "{line:?}"
+        );
+    }
 }
