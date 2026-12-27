@@ -9,7 +9,7 @@ use crate::config::{Proto, Upstream};
 use crate::wire;
 use bytes::{Buf, Bytes};
 use http::header::HeaderValue;
-use http::{HeaderMap, Request, Uri, Version, header, response::Parts};
+use http::{HeaderMap, Request, StatusCode, Uri, Version, header, response::Parts};
 use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
@@ -280,15 +280,18 @@ fn classify_h2_error(err: h2::Error) -> SendFailure {
 }
 
 fn check_response_headers(parts: &Parts) -> Result<(Option<usize>, u64), SendFailure> {
-    if !parts.status.is_success() {
+    // The POST asks for no range, so a 206 body is incomplete (RFC 9110 §15.3.7).
+    if !parts.status.is_success() || parts.status == StatusCode::PARTIAL_CONTENT {
         return Err(SendFailure::Request(RequestError::HttpStatus(
             parts.status.as_u16(),
         )));
     }
     let headers = &parts.headers;
+    // Every field counts: a second, different type contradicts the first.
     if headers
-        .get(header::CONTENT_TYPE)
-        .is_some_and(|value| !value.as_bytes().eq_ignore_ascii_case(DNS.as_bytes()))
+        .get_all(header::CONTENT_TYPE)
+        .iter()
+        .any(|value| !value.as_bytes().eq_ignore_ascii_case(DNS.as_bytes()))
     {
         return Err(SendFailure::Request(RequestError::Static(
             "invalid content-type",
@@ -547,6 +550,33 @@ mod tests {
             headers.insert(header::AGE, value.parse().unwrap());
             headers.append(header::AGE, "7".parse().unwrap());
             assert_eq!(age_seconds(&headers), expected, "Age {value:?}");
+        }
+    }
+
+    #[test]
+    fn response_status_and_content_types_must_describe_a_complete_dns_message() {
+        for (status, content_types, accepted) in [
+            (200, &[DNS][..], true),
+            (203, &[DNS], true),
+            (206, &[DNS], false),
+            (404, &[DNS], false),
+            (200, &["Application/DNS-Message"], true),
+            (200, &["text/plain"], false),
+            (200, &[DNS, "text/plain"], false),
+            (200, &["text/plain", DNS], false),
+            // RFC 9110 §8.3 lets the recipient decide when the field is absent.
+            (200, &[], true),
+        ] {
+            let mut response = http::Response::builder().status(status);
+            for value in content_types {
+                response = response.header(header::CONTENT_TYPE, *value);
+            }
+            let (parts, _) = response.body(()).unwrap().into_parts();
+            assert_eq!(
+                check_response_headers(&parts).is_ok(),
+                accepted,
+                "{status} {content_types:?}"
+            );
         }
     }
 
