@@ -44,7 +44,6 @@ impl Drop for TestDirectory {
 }
 
 #[test]
-#[ignore = "known defect: config init reports unrelated flags for control options"]
 fn config_init_identifies_the_rejected_control_option() {
     let directory = TestDirectory::new();
     for args in [

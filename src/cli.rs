@@ -236,8 +236,21 @@ where
         }
         (Some("cache"), None) => Err(custom("cache requires flush")),
         (Some("config"), Some("init")) => {
-            if config.is_some() || verbose || socket.is_some() || control_socket.is_some() || json {
-                return Err(custom("config init does not accept --config or --verbose"));
+            let rejected = if config.is_some() {
+                Some("--config")
+            } else if verbose {
+                Some("--verbose")
+            } else if socket.is_some() {
+                Some("--socket")
+            } else if control_socket.is_some() {
+                Some("--control-socket")
+            } else if json {
+                Some("--json")
+            } else {
+                None
+            };
+            if let Some(option) = rejected {
+                return Err(custom(&format!("config init does not accept {option}")));
             }
             require_upstream_if_quick(&quick)?;
             if quick.is_empty() {
