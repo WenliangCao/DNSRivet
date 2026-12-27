@@ -272,6 +272,31 @@ mod tests {
         );
     }
 
+    #[test]
+    #[ignore = "known defect: an earlier error can hide three failures inside one second"]
+    fn watcher_counts_consecutive_errors_across_a_window_boundary() {
+        for times in [&[900, 1100, 1300][..], &[0, 900, 1100, 1300]] {
+            let mut watcher = Some(());
+            let mut limiter = ErrorLimiter::new();
+            let start = Instant::now();
+            for (index, &ms) in times.iter().enumerate() {
+                let result = handle_watcher_result(
+                    &mut watcher,
+                    &mut limiter,
+                    Err(io::Error::other("watch failed")),
+                    start + Duration::from_millis(ms),
+                );
+                let expected = index >= 2 && ms - times[index - 2] <= 1000;
+                assert_eq!(
+                    matches!(result, WatchStep::Disabled(_)),
+                    expected,
+                    "{times:?} at {ms}ms"
+                );
+                assert_eq!(watcher.is_none(), expected);
+            }
+        }
+    }
+
     #[tokio::test]
     async fn vnode_watcher_detects_atomic_file_replacement_and_fingerprint_filters_noise() {
         let stamp = SystemTime::now()
