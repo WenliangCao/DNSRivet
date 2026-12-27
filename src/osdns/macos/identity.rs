@@ -127,6 +127,10 @@ fn member(prefs: &SCPreferences, location: &str, id: &str) -> Result<(Service, b
 }
 
 pub(super) fn location_id() -> Result<String, String> {
+    #[cfg(test)]
+    if let Some(network) = super::sim::network() {
+        return network.map(|network| network.location);
+    }
     preferences(None).map(|(_, id)| id)
 }
 
@@ -135,6 +139,13 @@ pub(super) fn verify_at(
     location: &str,
     service: &Service,
 ) -> Result<(), String> {
+    #[cfg(test)]
+    if let Some(network) = super::sim::network() {
+        let network = network?;
+        return (network.location == location && network.services.contains(service))
+            .then_some(())
+            .ok_or_else(|| "network changed during DNS update".into());
+    }
     let (prefs, current) = preferences(file)?;
     if current != location {
         return Err("network location changed during DNS update".into());
@@ -150,6 +161,10 @@ pub(super) fn verify_at(
 }
 
 pub(super) fn current() -> Result<Network, String> {
+    #[cfg(test)]
+    if let Some(network) = super::sim::network() {
+        return network;
+    }
     current_from(None, list_service_output)
 }
 

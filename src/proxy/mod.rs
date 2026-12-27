@@ -187,7 +187,7 @@ async fn watchdog_loop(server: IpAddr, resolver: Arc<Resolver>) {
     let mut interval = tokio::time::interval(WATCHDOG_INTERVAL);
     interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     let mut flap = WatchdogFlap::default();
-    let mut last_stamp = None;
+    let mut gate = crate::osdns::WatchdogGate::default();
     let mut first = true;
     loop {
         if first {
@@ -225,8 +225,7 @@ async fn watchdog_loop(server: IpAddr, resolver: Arc<Resolver>) {
                 }
             }
         }
-        let stamp = crate::osdns::watchdog_stamp();
-        if stamp.is_some() && stamp == last_stamp {
+        if !gate.is_due() {
             if flap.record_stable(Instant::now()) {
                 set_watchdog_interval(&mut interval, WATCHDOG_INTERVAL);
                 log::info!("DNS settings stable again; watchdog back to normal cadence");
@@ -246,7 +245,7 @@ async fn watchdog_loop(server: IpAddr, resolver: Arc<Resolver>) {
                 }
             };
         if outcome.is_ok() {
-            last_stamp = crate::osdns::watchdog_stamp();
+            gate.passed();
         }
         // A slow takeover check must not republish a previous network's DNS.
         let current = before.source().is_some()
