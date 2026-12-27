@@ -287,6 +287,42 @@ fn release_helper(command: &str) -> Command {
 }
 
 #[test]
+fn release_preflight_resolves_rustup_from_path_and_explicit_paths() {
+    let root = TempRoot::new("release-rustup-path");
+    let bin = root.0.join("bin");
+    std::fs::create_dir_all(&bin).unwrap();
+    let rustup = bin.join("rustup");
+    std::fs::write(&rustup, "#!/bin/sh\necho reached-rustup >&2\nexit 37\n").unwrap();
+    std::fs::set_permissions(&rustup, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    let script = Path::new(env!("CARGO_MANIFEST_DIR")).join("scripts/build-release.sh");
+    let original_path = std::env::var_os("PATH").unwrap_or_default();
+    let path = std::env::join_paths(
+        std::iter::once(bin.clone()).chain(std::env::split_paths(&original_path)),
+    )
+    .unwrap();
+    for rustup_setting in [rustup.to_str().unwrap(), "rustup"] {
+        let output = Command::new(&script)
+            .env("RUSTUP", rustup_setting)
+            .env("PATH", &path)
+            .env("TMPDIR", &root.0)
+            .env("DNSRIVET_APP_IDENTITY", "unused")
+            .env("DNSRIVET_INSTALLER_IDENTITY", "unused")
+            .output()
+            .unwrap();
+        assert_eq!(
+            output.status.code(),
+            Some(37),
+            "RUSTUP={rustup_setting:?}, stdout={}, stderr={}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr),
+        );
+        assert!(String::from_utf8_lossy(&output.stderr).contains("reached-rustup"));
+        assert_eq!(std::fs::read_dir(&root.0).unwrap().count(), 1);
+    }
+}
+
+#[test]
 fn release_version_check_invokes_the_actual_cli_and_rejects_mismatches() {
     for (expected, success) in [(env!("CARGO_PKG_VERSION"), true), ("wrong-version", false)] {
         let output = release_helper("verify_native_version")
