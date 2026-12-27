@@ -35,6 +35,17 @@ pub fn write_new(
     mode: u32,
     contents: impl FnOnce(&mut File, &Path) -> io::Result<()>,
 ) -> io::Result<()> {
+    write_new_with(destination, mode, contents, |from, to| {
+        std::fs::hard_link(from, to)
+    })
+}
+
+fn write_new_with(
+    destination: &Path,
+    mode: u32,
+    contents: impl FnOnce(&mut File, &Path) -> io::Result<()>,
+    link: impl FnOnce(&Path, &Path) -> io::Result<()>,
+) -> io::Result<()> {
     let mut temporary = TemporaryFile::new(destination)?;
     contents(&mut temporary.file, &temporary.path)?;
     temporary
@@ -45,7 +56,12 @@ pub fn write_new(
     // The temporary file is in the destination directory, so this publishes
     // the complete inode atomically without replacing a concurrent winner.
     let parent = temporary.path.parent().map(Path::to_path_buf);
-    std::fs::hard_link(&temporary.path, destination)?;
+    match link(&temporary.path, destination) {
+        Err(err) if err.raw_os_error() == Some(nix::libc::ENOTSUP) => {
+            copy_new(&temporary.path, destination, mode)?;
+        }
+        result => result?,
+    }
     drop(temporary);
     if let Some(parent) = parent
         && let Err(err) = File::open(&parent).and_then(|dir| dir.sync_all())
@@ -53,6 +69,23 @@ pub fn write_new(
         log::warn!("sync parent directory {}: {err}", parent.display());
     }
     Ok(())
+}
+
+/// For filesystems without hard links, such as exFAT. Creation is exclusive as
+/// well, but a reader or a crash can observe a partly written file.
+fn copy_new(source: &Path, destination: &Path, mode: u32) -> io::Result<()> {
+    let mut source = File::open(source)?;
+    let mut file = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(mode)
+        .open(destination)?;
+    io::copy(&mut source, &mut file)
+        .and_then(|_| file.sync_all())
+        .inspect_err(|_| {
+            // This call created the file, so no other writer's data is lost.
+            let _ = std::fs::remove_file(destination);
+        })
 }
 
 struct TemporaryFile {
@@ -273,6 +306,32 @@ mod tests {
         let installed = std::fs::read(&destination).unwrap();
         assert!(installed == b"first config" || installed == b"second config");
         assert_eq!(std::fs::read_dir(&directory.0).unwrap().count(), 1);
+        directory.assert_no_temporary_files();
+    }
+
+    #[test]
+    fn new_file_without_hard_link_support_is_still_exclusive() {
+        let directory = TestDirectory::new();
+        let destination = directory.0.join("config");
+        let write = |bytes: &'static [u8]| {
+            write_new_with(
+                &destination,
+                0o600,
+                |file, _| file.write_all(bytes),
+                |_, _| Err(io::Error::from_raw_os_error(nix::libc::ENOTSUP)),
+            )
+        };
+        write(b"first").unwrap();
+        let mode = std::fs::metadata(&destination)
+            .unwrap()
+            .permissions()
+            .mode();
+        assert_eq!(mode & 0o777, 0o600);
+        assert_eq!(
+            write(b"second").unwrap_err().kind(),
+            io::ErrorKind::AlreadyExists
+        );
+        assert_eq!(std::fs::read(&destination).unwrap(), b"first");
         directory.assert_no_temporary_files();
     }
 }
