@@ -2170,6 +2170,51 @@ mod tests {
         }
     }
 
+    #[tokio::test]
+    async fn flush_keeps_inflight_replies_out_of_the_cache_without_failing_them() {
+        let server = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let config = crate::config::load_text(&format!(
+            "[upstream.0]\nendpoint = '{}'\ntimeout = 500\n",
+            server.local_addr().unwrap()
+        ))
+        .unwrap()
+        .config;
+        let manager = Manager::new(config.upstreams, &[], vec![]).unwrap();
+        let split = [SplitRule {
+            suffix: "corp".into(),
+            target: SplitTarget::Upstream(0),
+        }];
+        let query = named_a_query(1, &[b"host", b"corp"]);
+        for (rules, route_changed) in [(&[][..], false), (&split, false), (&split, true)] {
+            let cache = Cache::new(true, 2);
+            let upstream = async {
+                let mut buf = [0; 512];
+                let (n, peer) = server.recv_from(&mut buf).await.unwrap();
+                if route_changed {
+                    cache.invalidate();
+                } else {
+                    cache.clear();
+                }
+                let mut answer = buf[..n].to_vec();
+                answer[2] = 0x81;
+                answer[3] = 0x80;
+                answer[7] = 1;
+                answer.extend_from_slice(&[192, 12, 0, 1, 0, 1, 0, 0, 0, 60, 0, 4, 192, 0, 2, 1]);
+                server.send_to(&answer, peer).await.unwrap();
+            };
+            let (reply, ()) = tokio::join!(
+                resolve_query(&manager, &cache, rules, &query, false),
+                upstream
+            );
+            assert_eq!(reply[3] & 15, if route_changed { 2 } else { 0 });
+            let mut cached = Vec::new();
+            assert!(
+                lookup(&manager, &cache, rules, &query, false, &mut cached).is_some(),
+                "the old reply refilled the flushed cache"
+            );
+        }
+    }
+
     #[tokio::test(start_paused = true)]
     async fn verify_waiter_rechecks_route_after_fill_or_timeout() {
         // Poll the follower until it subscribes, then change the routing
@@ -2212,6 +2257,9 @@ mod tests {
                                     servers: vec![],
                                 }]);
                         }
+                    } else {
+                        // A flush is not a route change.
+                        cache.clear();
                     }
                     let mut answer = query.clone();
                     answer[2] |= 0x80;
