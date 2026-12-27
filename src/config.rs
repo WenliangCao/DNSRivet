@@ -1,3 +1,4 @@
+use http::Uri;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::net::{IpAddr, SocketAddr};
@@ -699,6 +700,19 @@ fn parse_upstream(
             proto.as_str()
         ));
     }
+    if matches!(proto, Proto::Doh | Proto::Doh3) {
+        let authority = if port == proto.default_port() {
+            host.to_string()
+        } else {
+            format!("{host}:{port}")
+        };
+        Uri::builder()
+            .scheme("https")
+            .authority(authority)
+            .path_and_query(path.as_str())
+            .build()
+            .map_err(|_| format!("{ctx} invalid DoH URL"))?;
+    }
 
     let bootstrap_ip = if raw.bootstrap_ip.is_empty() {
         ip_literal
@@ -798,6 +812,17 @@ mod tests {
         assert_eq!(upstream.host, "dns.example");
         assert_eq!(upstream.port, 443);
         assert_eq!(upstream.path, "/dns-query");
+    }
+
+    #[test]
+    fn rejects_invalid_doh_url_path_during_config_validation() {
+        let raw = RawUpstream {
+            kind: "doh".into(),
+            endpoint: "https://resolver.example/dns query".into(),
+            ..RawUpstream::default()
+        };
+        let error = parse_upstream("0", raw, &mut Vec::new()).unwrap_err();
+        assert!(error.contains("invalid DoH URL"), "{error}");
     }
 
     #[test]
