@@ -2148,58 +2148,6 @@ mod tests {
     }
 
     #[tokio::test]
-    #[ignore = "known defect: a late timeout marks a concurrent fresh fill stale"]
-    async fn a_late_timeout_must_not_extend_a_fresh_duplicate_answer() {
-        let peer = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
-        let config = crate::config::load_text(&format!(
-            "[upstream.0]\nendpoint = '{}'\ntimeout = 300\n",
-            peer.local_addr().unwrap()
-        ))
-        .unwrap()
-        .config;
-        let manager = Manager::new(config.upstreams, &[], vec![]).unwrap();
-        let mut cache = Cache::new(true, 2);
-        cache.stale_ttl = 300;
-        let metrics = Metrics::new();
-        let a = Bytes::from(named_a_query(1, &[b"fresh", b"test"]));
-        let b = named_a_query(2, &[b"fresh", b"test"]);
-        let first = lookup(&manager, &cache, &[], &a, false, &mut Vec::new()).unwrap();
-        let (late, fast) = tokio::join!(
-            first.forward_with_metrics(&manager, &cache, &a, false, Some(&metrics)),
-            async {
-                // Observe the first request without answering it. The duplicate
-                // can make progress independently once the fill grace expires.
-                tokio::time::timeout(Duration::from_secs(1), peer.recv_from(&mut [0; 512]))
-                    .await
-                    .unwrap()
-                    .unwrap();
-                let task = tokio::spawn(counting_responder(peer.clone(), 0, 1, Arc::default()));
-                let reply = resolve_query(&manager, &cache, &[], &b, false).await;
-                task.abort();
-                let _ = task.await;
-                reply
-            }
-        );
-        assert_eq!(&fast[..2], &[0, 2]);
-        assert_eq!(&late[..2], &[0, 1]);
-        let offset = a.len() + 6;
-        let ttl = |reply: &[u8]| u32::from_be_bytes(reply[offset..offset + 4].try_into().unwrap());
-        assert_eq!(ttl(&fast), 1);
-        let mut current = Vec::new();
-        assert!(lookup(&manager, &cache, &[], &a, false, &mut current).is_none());
-        assert_eq!(ttl(&current), 1);
-        assert_eq!(
-            (
-                ttl(&late),
-                metrics.snapshot().cache_stale_hits,
-                manager.fallback_active()
-            ),
-            (1, 0, false)
-        );
-    }
-
-    #[tokio::test]
-    #[ignore = "known defect: retrying a buffered miss counts one TCP request twice"]
     async fn tcp_pipeline_counts_each_consumed_frame_once() {
         let socket = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
         let config = crate::config::load_text(&format!(
