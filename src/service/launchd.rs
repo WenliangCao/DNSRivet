@@ -145,6 +145,7 @@ const BOOTSTRAP_RETRY_DELAY: Duration = Duration::from_millis(100);
 pub fn restart() -> Result<(), String> {
     restart_with(
         is_installed(),
+        is_loaded()?,
         |args, action| checked(Command::new(LAUNCHCTL).args(args).output(), action),
         std::thread::sleep,
     )
@@ -152,6 +153,7 @@ pub fn restart() -> Result<(), String> {
 
 fn restart_with(
     reregister: bool,
+    loaded: bool,
     mut launchctl: impl FnMut(&[&str], &str) -> Result<(), String>,
     mut pause: impl FnMut(Duration),
 ) -> Result<(), String> {
@@ -159,7 +161,9 @@ fn restart_with(
     if !reregister {
         return launchctl(&["kickstart", "-k", &target], "restart launchd service");
     }
-    launchctl(&["bootout", &target], "stop launchd service")?;
+    if loaded {
+        launchctl(&["bootout", &target], "stop launchd service")?;
+    }
     // A bootstrap issued right after bootout can race the job's teardown.
     let mut last = String::new();
     for attempt in 0..BOOTSTRAP_ATTEMPTS {
@@ -296,6 +300,7 @@ mod tests {
         results.reverse();
         let result = restart_with(
             reregister,
+            true,
             |args, action| {
                 calls.push(args.join(" "));
                 results
@@ -333,6 +338,7 @@ mod tests {
             || {
                 restart_with(
                     true,
+                    loaded,
                     |args, _| match args[0] {
                         "bootout" if loaded => {
                             loaded = false;
