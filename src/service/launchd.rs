@@ -317,7 +317,6 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "known defect: rollback tries to boot out an already unloaded job"]
     fn rollback_can_register_the_old_config_after_bootstrap_exhaustion() {
         use std::cell::Cell;
 
