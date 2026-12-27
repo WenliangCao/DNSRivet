@@ -69,28 +69,51 @@ pub fn start(
 
         let cleanup =
             |err: String| cleanup_failed_start(&err, launchd::bootout, launchd::remove_plist);
-        launchd::set_enabled(true)
-            .and_then(|()| launchd::bootstrap())
-            .map_err(cleanup)?;
-        let probe_addr = SocketAddr::new(dns_ip, 53);
-        wait_for_dns(probe_addr, Duration::from_secs(15))
-            .map_err(|err| cleanup(format!("service started but failed its DNS probe: {err}")))?;
-
-        if let Err(err) = osdns::take_over(dns_ip) {
-            if osdns::backup_exists() {
-                return Err(StartFailure::Retain(format!(
-                    "DNS takeover failed and rollback was incomplete: {err}; the service was left running so any network service still using {dns_ip} can resolve—run `dnsrivet stop` to retry restoration"
-                )));
-            }
-            return Err(cleanup(format!("DNS takeover failed: {err}")));
-        }
-        Ok(())
+        bring_up(
+            || launchd::set_enabled(true).and_then(|()| launchd::bootstrap()),
+            || wait_for_dns(SocketAddr::new(dns_ip, 53), Duration::from_secs(15)),
+            || osdns::take_over(dns_ip),
+            osdns::backup_exists,
+            cleanup,
+        )
     })?;
 
     Ok(format!(
         "service started; system DNS now uses {dns_ip} (backup: {})",
         osdns::BACKUP_PATH
     ))
+}
+
+/// System DNS moves to the service only after the service has answered a query.
+fn bring_up(
+    register: impl FnOnce() -> Result<(), String>,
+    probe: impl FnOnce() -> Result<(), String>,
+    take_over: impl FnOnce() -> Result<(), String>,
+    backup_exists: impl FnOnce() -> bool,
+    cleanup: impl Fn(String) -> StartFailure,
+) -> Result<(), StartFailure> {
+    register().map_err(&cleanup)?;
+    probe().map_err(|err| cleanup(format!("service started but failed its DNS probe: {err}")))?;
+    take_over().map_err(|err| {
+        if backup_exists() {
+            StartFailure::Retain(format!(
+                "DNS takeover failed and rollback was incomplete: {err}; the service was left running so any network service still using it can resolve—run `dnsrivet stop` to retry restoration"
+            ))
+        } else {
+            cleanup(format!("DNS takeover failed: {err}"))
+        }
+    })
+}
+
+/// Restore system DNS while the service still answers. If that fails, leave it running.
+fn restore_and_stop(
+    release: impl FnOnce() -> Result<bool, String>,
+    disable: impl FnOnce() -> Result<(), String>,
+    bootout: impl FnOnce() -> Result<bool, String>,
+) -> Result<(bool, bool), String> {
+    let restored = release()?;
+    disable()?;
+    Ok((restored, bootout()?))
 }
 
 enum StartFailure {
@@ -127,12 +150,15 @@ fn cleanup_failed_start(
 pub fn stop() -> Result<String, String> {
     require_root()?;
     let _lifecycle = FsLock::acquire(Path::new(LIFECYCLE_LOCK_PATH))?;
-    let restored = osdns::release()?;
     let managed = launchd::is_installed() || launchd::is_loaded()?;
-    if managed {
-        launchd::set_enabled(false)?;
-    }
-    let stopped = launchd::bootout()?;
+    let disable = || {
+        if managed {
+            launchd::set_enabled(false)
+        } else {
+            Ok(())
+        }
+    };
+    let (restored, stopped) = restore_and_stop(osdns::release, disable, launchd::bootout)?;
     Ok(match (restored, stopped) {
         (true, true) => "service stopped and system DNS restored".into(),
         (true, false) => "service was not loaded; system DNS was restored".into(),
@@ -159,10 +185,10 @@ pub fn restart(
     if let Some(warning) = launchd::migration_warning(None) {
         eprintln!("warning: {warning}");
     }
+    // Reject a bad configuration before replacing the installed executable.
+    let replacement = config_candidate(config_path, generated_config)?;
     refresh_installed_binary()?;
-    if config_path.is_some() || generated_config.is_some() {
-        let (replacement, _) = config_candidate(config_path, generated_config)?
-            .expect("replacement requested when a config source is present");
+    if let Some((replacement, _)) = replacement {
         return restart_with_config(&replacement);
     }
     launchd::restart().map_err(launchd::explain_if_stopped)?;
@@ -282,12 +308,15 @@ pub fn status() -> Result<String, String> {
 pub fn uninstall() -> Result<String, String> {
     require_root()?;
     let _lifecycle = FsLock::acquire(Path::new(LIFECYCLE_LOCK_PATH))?;
-    let restored = osdns::release()?;
     let managed = launchd::is_installed() || launchd::is_loaded()?;
-    if managed {
-        launchd::set_enabled(false)?;
-    }
-    let stopped = launchd::bootout()?;
+    let disable = || {
+        if managed {
+            launchd::set_enabled(false)
+        } else {
+            Ok(())
+        }
+    };
+    let (restored, stopped) = restore_and_stop(osdns::release, disable, launchd::bootout)?;
     launchd::remove_plist()?;
     remove_command()?;
     remove_installed_binary()?;
@@ -1240,5 +1269,41 @@ mod tests {
         assert!(command.is_symlink());
 
         std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn system_dns_never_points_at_a_service_that_is_not_answering() {
+        // Each operation succeeds or fails. Track what the machine is left with.
+        for outcomes in 0..32u8 {
+            let ok = |bit: u8| outcomes & (1 << bit) == 0;
+            let result = |bit| ok(bit).then_some(()).ok_or_else(|| "failed".to_string());
+            let answering = std::cell::Cell::new(false);
+            let dns = std::cell::Cell::new(false);
+            let safe = || assert!(!dns.get() || answering.get(), "outcomes {outcomes:05b}");
+            let started = bring_up(
+                || result(0),
+                || result(1).inspect(|()| answering.set(true)),
+                || {
+                    dns.set(true);
+                    safe();
+                    // A failed takeover rolls back, or keeps its backup.
+                    result(2).inspect_err(|_| dns.set(!ok(3)))
+                },
+                || !ok(3),
+                |err| {
+                    answering.set(false);
+                    safe();
+                    StartFailure::Stopped(err)
+                },
+            );
+            assert_eq!(started.is_ok(), ok(0) && ok(1) && ok(2));
+            safe();
+            let _ = restore_and_stop(
+                || result(4).map(|()| dns.replace(false)),
+                || Ok(()),
+                || Ok(answering.replace(false)),
+            );
+            safe();
+        }
     }
 }

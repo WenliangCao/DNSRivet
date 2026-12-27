@@ -183,11 +183,12 @@ fn restart_with(
 
 /// Add recovery steps to a final restart error if the job is no longer registered.
 pub fn explain_if_stopped(err: String) -> String {
-    explain_restart_error(err, is_loaded() != Ok(false))
+    explain_restart_error(err, is_loaded())
 }
 
-fn explain_restart_error(err: String, loaded: bool) -> String {
-    if loaded {
+fn explain_restart_error(err: String, loaded: Result<bool, String>) -> String {
+    // An unanswered question is not evidence that the service stopped.
+    if loaded != Ok(false) {
         return err;
     }
     format!(
@@ -425,8 +426,10 @@ mod tests {
         let (result, calls, pauses) = scripted_restart(true, results);
         let error = result.unwrap_err();
         assert_eq!(error, "re-register launchd service: Input/output error");
-        assert_eq!(explain_restart_error(error.clone(), true), error);
-        let stopped = explain_restart_error(error.clone(), false);
+        assert_eq!(explain_restart_error(error.clone(), Ok(true)), error);
+        let unknown = Err("query launchd".into());
+        assert_eq!(explain_restart_error(error.clone(), unknown), error);
+        let stopped = explain_restart_error(error.clone(), Ok(false));
         assert!(stopped.starts_with(&error));
         assert!(stopped.contains("sudo dnsrivet stop") && stopped.contains("sudo dnsrivet start"));
         assert_eq!(calls.len() as u32, 1 + BOOTSTRAP_ATTEMPTS);
