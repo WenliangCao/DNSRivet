@@ -90,6 +90,7 @@ HISTORY = [
     ('rollback-register', 'takeover', '0edc6a5', 'service/launchd', '    if loaded {\n        launchctl(&["bootout", &target]', '    if loaded || true {\n        launchctl(&["bootout", &target]'),
     ('live-service-kept', 'takeover', 'e04533d', 'service/mod', 'return StartFailure::Retain(format!(\n                "{failure}; could not stop', 'return StartFailure::Stopped(format!(\n                "{failure}; could not stop'),
     ('config-rollback', 'takeover', 'e04533d', 'service/mod', 'if let Err(rollback_write_err) = install(previous) {', 'if let Err(rollback_write_err) = install(replacement) {'),
+    ('service-listener', 'takeover', '40f78a9', 'service/mod', '        takeover_address(&loaded.config.listeners)?;\n        Ok::<_, String>(loaded)', '        Ok::<_, String>(loaded)'),
     ('stop-restores-first', 'takeover', '0ba9aaa', 'service/mod', '    let restored = release()?;\n    disable()?;\n    Ok((restored, bootout()?))', '    disable()?;\n    let stopped = bootout()?;\n    Ok((release()?, stopped))'),
     ('takeover-after-probe', 'takeover', '0293cd7', 'service/mod', '    probe().map_err(|err| cleanup(format!("service started but failed its DNS probe: {err}")))?;\n', '    let _ = probe;\n'),
     ('probe-any-answer', 'takeover', '0293cd7', 'service/mod', 'crate::probe::check_response(reply).map_err(str::to_owned)', 'Ok::<(), String>(())'),
