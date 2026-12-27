@@ -480,6 +480,11 @@ fn response_ttls(message: &[u8], query_type: u16, collect_ttls: bool) -> Option<
             has_requested_answer |= rr.kind == query_type;
         }
         if in_authority && rr.kind == TYPE_SOA {
+            let (qname, _) = read_name(message, HEADER_LEN)?;
+            let (owner, _) = read_name(message, offset)?;
+            if !dns_name_is_at_or_below(&qname, &owner) {
+                return None;
+            }
             let minimum = soa_minimum(message, &rr)?;
             soa_offsets.push(rr.ttl_offset);
             let negative = rr.ttl.min(minimum);
@@ -507,6 +512,22 @@ fn response_ttls(message: &[u8], query_type: u16, collect_ttls: bool) -> Option<
         opt_offset,
         ttl_offsets,
     })
+}
+
+fn dns_name_is_at_or_below(name: &[u8], zone: &[u8]) -> bool {
+    let mut offset = 0;
+    loop {
+        if name.get(offset..) == Some(zone) {
+            return true;
+        }
+        let Some(&label_len) = name.get(offset) else {
+            return false;
+        };
+        if label_len == 0 || label_len > 63 {
+            return false;
+        }
+        offset += 1 + usize::from(label_len);
+    }
 }
 
 /// Cap the first split reply as well as future cache hits, preserving SOA.MINIMUM.
@@ -1515,6 +1536,30 @@ mod tests {
         message.extend_from_slice(&4u32.to_be_bytes());
         message.extend_from_slice(&minimum.to_be_bytes());
         message
+    }
+
+    #[test]
+    fn negative_cache_requires_soa_owner_to_enclose_the_question_name() {
+        let valid = negative_response(300, 120);
+        assert_eq!(cache_ttl(&valid, 1), Some(120));
+
+        let mut unrelated = valid;
+        let owner_offset = question(1, false).len();
+        let unrelated_owner = b"\x09unrelated\x07example\0";
+        unrelated.splice(
+            owner_offset..owner_offset + 2,
+            unrelated_owner.iter().copied(),
+        );
+        assert_eq!(cache_ttl(&unrelated, 1), None);
+
+        assert!(dns_name_is_at_or_below(
+            b"\x05alias\x07example\0",
+            b"\x07example\0"
+        ));
+        assert!(!dns_name_is_at_or_below(
+            b"\x05alias\x07example\0",
+            b"\x03ple\x07example\0"
+        ));
     }
 
     #[test]
