@@ -1104,14 +1104,15 @@ mod tests {
 
     #[test]
     fn chooses_ipv4_loopback_listener_on_port_53() {
-        let listeners = [
-            "[::ffff:127.0.0.1]:53".parse().unwrap(),
-            "[::1]:53".parse().unwrap(),
-        ];
-        assert_eq!(
-            takeover_address(&listeners).unwrap().to_string(),
-            "127.0.0.1"
-        );
+        for ipv4 in ["127.0.0.1:53", "[::ffff:127.0.0.1]:53"] {
+            let listeners = ["[::1]:53".parse().unwrap(), ipv4.parse().unwrap()];
+            assert_eq!(
+                takeover_address(&listeners).unwrap().to_string(),
+                "127.0.0.1",
+                "{ipv4}"
+            );
+        }
+        assert!(takeover_address(&["[::ffff:192.0.2.1]:53".parse().unwrap()]).is_err());
     }
 
     #[test]
