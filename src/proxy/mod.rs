@@ -913,6 +913,7 @@ fn lookup_indexed(
             if let Some(m) = metrics {
                 Metrics::inc(&m.cache_hits);
             }
+            count_client_servfail(metrics, response);
             return None;
         }
         if meta.is_some()
@@ -997,6 +998,7 @@ fn lookup_indexed(
         if let Some(m) = metrics {
             Metrics::inc(&m.cache_hits);
         }
+        count_client_servfail(metrics, response);
         return None;
     }
     if meta.is_some()
@@ -1009,6 +1011,14 @@ fn lookup_indexed(
         target,
         meta: meta.map(wire::QueryMeta::into_owned),
     })
+}
+
+fn count_client_servfail(metrics: Option<&Metrics>, response: &[u8]) {
+    if response.get(3).is_some_and(|flags| flags & 0x0f == 2)
+        && let Some(metrics) = metrics
+    {
+        Metrics::inc(&metrics.servfail_sent);
+    }
 }
 
 fn cached_reply<'a>(
@@ -1118,11 +1128,11 @@ impl Miss {
             }
         };
         let Some(mut answer) = answer else {
-            if let Some(m) = metrics {
-                Metrics::inc(&m.servfail_sent);
-            }
-            return wire::servfail_response(query);
+            let response = wire::servfail_response(query);
+            count_client_servfail(metrics, &response);
+            return response;
         };
+        count_client_servfail(metrics, &answer.bytes);
         if self.target != Destination::Default
             && let Some(cap) = cache.split_negative_ttl
         {
@@ -1162,10 +1172,9 @@ impl Miss {
             Destination::Scoped(_) => false,
         };
         if !current {
-            if let Some(m) = metrics {
-                Metrics::inc(&m.servfail_sent);
-            }
-            return Some(wire::servfail_response(query));
+            let response = wire::servfail_response(query);
+            count_client_servfail(metrics, &response);
+            return Some(response);
         }
         let mut reply = Vec::new();
         if let Some(meta) = &self.meta
@@ -1174,6 +1183,7 @@ impl Miss {
             if let Some(m) = metrics {
                 Metrics::inc(&m.cache_coalesced);
             }
+            count_client_servfail(metrics, &reply);
             return Some(reply);
         }
         None
@@ -2226,6 +2236,85 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[tokio::test]
+    async fn every_servfail_reply_is_counted_once() {
+        let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let config = crate::config::load_text(&format!(
+            "[upstream.0]\nendpoint = '{}'\ntimeout = 500\n",
+            socket.local_addr().unwrap()
+        ))
+        .unwrap()
+        .config;
+        let manager = Manager::new(config.upstreams, &[], vec![]).unwrap();
+        let no_upstream = Manager::new(vec![], &[], vec![]).unwrap();
+        // Echo each question with SERVFAIL, except NOERROR for "ok".
+        let task = tokio::spawn(async move {
+            let mut buf = [0; 512];
+            while let Ok((n, peer)) = socket.recv_from(&mut buf).await {
+                buf[2] = 0x81;
+                buf[3] = if &buf[13..15] == b"ok" { 0x80 } else { 0x82 };
+                socket.send_to(&buf[..n], peer).await.unwrap();
+            }
+        });
+        let split = [SplitRule {
+            suffix: "test".into(),
+            target: SplitTarget::Upstream(0),
+        }];
+        for rules in [&[][..], &split] {
+            let cache = Cache::new(true, 2);
+            let metrics = Metrics::new();
+            let ask = async |manager: &Manager, id, label: &[u8]| {
+                let query = named_a_query(id, &[label, b"test"]);
+                let mut response = Vec::new();
+                let miss = lookup_indexed(
+                    manager,
+                    &cache,
+                    rules,
+                    None,
+                    &query,
+                    false,
+                    &mut response,
+                    Some(&metrics),
+                );
+                if let Some(miss) = miss {
+                    response = miss
+                        .forward_with_metrics(manager, &cache, &query.into(), false, Some(&metrics))
+                        .await;
+                }
+                response[3] & 15
+            };
+            let sent = || metrics.servfail_sent.load(Ordering::Relaxed);
+
+            assert_eq!(ask(&manager, 1, b"ok").await, 0);
+            assert_eq!(sent(), 0);
+            // One forwarded reply and one waiter that reuses it.
+            let replies = tokio::join!(biased;
+                ask(&manager, 2, b"fail"),
+                ask(&manager, 3, b"fail"),
+            );
+            assert_eq!(replies, (2, 2));
+            assert_eq!(metrics.cache_coalesced.load(Ordering::Relaxed), 1);
+            assert_eq!(sent(), 2);
+            assert_eq!(ask(&manager, 4, b"fail").await, 2);
+            assert_eq!(metrics.cache_hits.load(Ordering::Relaxed), 1);
+            assert_eq!(sent(), 3);
+            // No upstream answer: DNSRivet synthesizes the reply.
+            assert_eq!(ask(&no_upstream, 5, b"local").await, 2);
+            assert_eq!(sent(), 4);
+            // A split waiter whose route changes also gets a synthesized reply.
+            let held = named_a_query(6, &[b"held", b"test"]);
+            let held = wire::parse_query_meta(&held).unwrap().into_owned();
+            let _leader = cache.begin_fill(&held).unwrap();
+            let (rcode, ()) = tokio::join!(biased;
+                ask(&no_upstream, 7, b"held"),
+                async { cache.invalidate() },
+            );
+            assert_eq!(rcode, 2);
+            assert_eq!(sent(), 5);
+        }
+        task.abort();
     }
 
     #[tokio::test]
