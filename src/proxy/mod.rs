@@ -913,6 +913,7 @@ fn lookup_indexed(
             if let Some(m) = metrics {
                 Metrics::inc(&m.cache_hits);
             }
+            count_client_servfail(metrics, response);
             return None;
         }
         if meta.is_some()
@@ -997,6 +998,7 @@ fn lookup_indexed(
         if let Some(m) = metrics {
             Metrics::inc(&m.cache_hits);
         }
+        count_client_servfail(metrics, response);
         return None;
     }
     if meta.is_some()
@@ -1009,6 +1011,14 @@ fn lookup_indexed(
         target,
         meta: meta.map(wire::QueryMeta::into_owned),
     })
+}
+
+fn count_client_servfail(metrics: Option<&Metrics>, response: &[u8]) {
+    if response.get(3).is_some_and(|flags| flags & 0x0f == 2)
+        && let Some(metrics) = metrics
+    {
+        Metrics::inc(&metrics.servfail_sent);
+    }
 }
 
 fn cached_reply<'a>(
@@ -1118,11 +1128,11 @@ impl Miss {
             }
         };
         let Some(mut answer) = answer else {
-            if let Some(m) = metrics {
-                Metrics::inc(&m.servfail_sent);
-            }
-            return wire::servfail_response(query);
+            let response = wire::servfail_response(query);
+            count_client_servfail(metrics, &response);
+            return response;
         };
+        count_client_servfail(metrics, &answer.bytes);
         if self.target != Destination::Default
             && let Some(cap) = cache.split_negative_ttl
         {
@@ -1162,10 +1172,9 @@ impl Miss {
             Destination::Scoped(_) => false,
         };
         if !current {
-            if let Some(m) = metrics {
-                Metrics::inc(&m.servfail_sent);
-            }
-            return Some(wire::servfail_response(query));
+            let response = wire::servfail_response(query);
+            count_client_servfail(metrics, &response);
+            return Some(response);
         }
         let mut reply = Vec::new();
         if let Some(meta) = &self.meta
@@ -1174,6 +1183,7 @@ impl Miss {
             if let Some(m) = metrics {
                 Metrics::inc(&m.cache_coalesced);
             }
+            count_client_servfail(metrics, &reply);
             return Some(reply);
         }
         None
