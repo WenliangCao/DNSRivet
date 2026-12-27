@@ -12,7 +12,12 @@ the hot path deliberately narrow.
 Its service lifecycle and system DNS integration are built specifically for
 macOS and `launchd`.
 
-One binary. One runtime thread. No telemetry. No control plane.
+One binary. One runtime thread. No telemetry or remote control plane. An optional
+local Unix socket exposes aggregate counters and can flush the runtime cache.
+Enable it for foreground runs with `--control-socket PATH` or
+`[service].control_socket`. In foreground mode, pass that same path with
+`--socket PATH` to `dnsrivet stats [--json]` and `dnsrivet cache flush`. Managed
+service commands use `/Library/Application Support/DNSRivet/control.sock` by default.
 
 ## Core
 
@@ -601,7 +606,11 @@ DNSRivet 是一个以 Rust 编写的小型单进程 DNS 守护程序。它接收
 **平台状态：目前仅支持 macOS。** DNSRivet 不是跨平台 DNS 客户端；服务生命周期、
 系统 DNS 接管和恢复均针对 macOS 与 `launchd` 实现。
 
-单一二进制。单运行时线程。无遥测。无控制平面。
+单一二进制。单运行时线程。不发送遥测，也不提供远程控制接口。可选的本机 Unix socket
+提供聚合计数器查询和运行时缓存清空功能。前台运行通过 `--control-socket PATH`
+或 `[service].control_socket` 启用；使用 `dnsrivet stats [--json] --socket PATH`
+和 `dnsrivet cache flush --socket PATH` 指向同一 socket。托管服务命令默认使用
+`/Library/Application Support/DNSRivet/control.sock`。
 
 ## 核心能力
 
