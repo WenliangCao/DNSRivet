@@ -2147,37 +2147,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn verify_duplicate_reuse_requires_a_cacheable_reply() {
-        let socket = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
-        let config = crate::config::load_text(&format!(
-            "[upstream.0]\nendpoint = '{}'\ntimeout = 500\n",
-            socket.local_addr().unwrap()
-        ))
-        .unwrap()
-        .config;
-        let manager = Manager::new(config.upstreams, &[], vec![]).unwrap();
-        let a = named_a_query(1, &[b"Host", b"test"]);
-        let b = named_a_query(2, &[b"HOST", b"test"]);
-        for (enabled, ttl, forwarded) in [(true, 60, 1), (true, 0, 2), (false, 60, 2)] {
-            let cache = Cache::new(enabled, 2);
-            let count: Arc<std::sync::atomic::AtomicUsize> = Arc::default();
-            let task = tokio::spawn(counting_responder(socket.clone(), 0, ttl, count.clone()));
-            let (first, second) = tokio::join!(biased;
-                resolve_query(&manager, &cache, &[], &a, true),
-                resolve_query(&manager, &cache, &[], &b, false),
-            );
-            task.abort();
-            let _ = task.await;
-            assert_eq!(count.load(Ordering::Relaxed), forwarded);
-            for (query, answer) in [(&a, first), (&b, second)] {
-                assert_eq!(&answer[..2], &query[..2]);
-                assert_eq!(&answer[12..query.len()], &query[12..]);
-                assert_eq!(answer[3] & 15, 0);
-            }
-        }
-    }
-
-    #[tokio::test]
     async fn every_servfail_reply_is_counted_once() {
         let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
         let config = crate::config::load_text(&format!(
@@ -2254,6 +2223,37 @@ mod tests {
             assert_eq!(sent(), 5);
         }
         task.abort();
+    }
+
+    #[tokio::test]
+    async fn verify_duplicate_reuse_requires_a_cacheable_reply() {
+        let socket = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
+        let config = crate::config::load_text(&format!(
+            "[upstream.0]\nendpoint = '{}'\ntimeout = 500\n",
+            socket.local_addr().unwrap()
+        ))
+        .unwrap()
+        .config;
+        let manager = Manager::new(config.upstreams, &[], vec![]).unwrap();
+        let a = named_a_query(1, &[b"Host", b"test"]);
+        let b = named_a_query(2, &[b"HOST", b"test"]);
+        for (enabled, ttl, forwarded) in [(true, 60, 1), (true, 0, 2), (false, 60, 2)] {
+            let cache = Cache::new(enabled, 2);
+            let count: Arc<std::sync::atomic::AtomicUsize> = Arc::default();
+            let task = tokio::spawn(counting_responder(socket.clone(), 0, ttl, count.clone()));
+            let (first, second) = tokio::join!(biased;
+                resolve_query(&manager, &cache, &[], &a, true),
+                resolve_query(&manager, &cache, &[], &b, false),
+            );
+            task.abort();
+            let _ = task.await;
+            assert_eq!(count.load(Ordering::Relaxed), forwarded);
+            for (query, answer) in [(&a, first), (&b, second)] {
+                assert_eq!(&answer[..2], &query[..2]);
+                assert_eq!(&answer[12..query.len()], &query[12..]);
+                assert_eq!(answer[3] & 15, 0);
+            }
+        }
     }
 
     #[tokio::test(start_paused = true)]
