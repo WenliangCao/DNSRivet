@@ -68,7 +68,7 @@ case "$(uname -m)" in
     x86_64) native=x86_64-apple-darwin ;;
     *) echo "unsupported release host architecture" >&2; exit 1 ;;
 esac
-if [ -n "$(git status --porcelain)" ]; then
+if [ -n "$(git status --porcelain --untracked-files=no)" ]; then
     echo "release packages must be built from a clean commit" >&2
     exit 1
 fi
