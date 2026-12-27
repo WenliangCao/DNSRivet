@@ -369,9 +369,7 @@ pub(super) async fn refresh_loop(
         let route = Route::current();
         let moved = discovery.observe(route);
         if moved {
-            resolver.manager.set_system_fallback(Vec::new());
-            resolver.manager.notify_route_change();
-            resolver.route_changed();
+            resolver.leave_network();
             log::info!("route changed; previous system DNS retired and in-flight queries woken");
         }
         let current_links = tunnel_links();

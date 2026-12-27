@@ -1264,4 +1264,36 @@ mod tests {
             .is_err()
         );
     }
+
+    #[test]
+    fn every_field_the_parser_reads_is_accepted_and_documented() {
+        let mut raw = RawConfig::default();
+        raw.service.control_socket = "/tmp/dnsrivet.sock".into();
+        raw.service.split_negative_ttl = Some(5);
+        raw.listener.insert("0".into(), RawListener::default());
+        let upstream = RawUpstream {
+            timeout: Some(1),
+            ..RawUpstream::default()
+        };
+        raw.upstream.insert("0".into(), upstream);
+        let table = toml::Table::try_from(&raw).unwrap();
+        let mut warnings = Vec::new();
+        scan_unknown(&table, &mut warnings);
+        assert!(warnings.is_empty(), "{warnings:?}");
+        let example = include_str!("../example.config.toml").replace("\n# ", "\n");
+        let entries = [
+            &table["service"],
+            &table["listener"]["0"],
+            &table["upstream"]["0"],
+        ];
+        for field in entries
+            .iter()
+            .flat_map(|entry| entry.as_table().unwrap().keys())
+        {
+            assert!(
+                example.contains(&format!("\n{field} = ")),
+                "example.config.toml: {field}"
+            );
+        }
+    }
 }

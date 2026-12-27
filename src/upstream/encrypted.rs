@@ -1970,6 +1970,7 @@ mod tests {
         let mut slot: Slot<u8> = Slot::default();
         let generation = store_live(&mut slot, 1);
         slot.record_path(peer, Some(old));
+        slot.last_good_ip = Some(peer.ip());
 
         assert_eq!(slot.drop_if_moved(Some(old)), None);
         assert_eq!(slot.drop_if_moved(None), None, "no route is not a move");
@@ -1980,6 +1981,7 @@ mod tests {
         assert!(slot.lease().is_none());
         assert_eq!(slot.connect_failures, 0);
         assert!(slot.cooldown_until.is_none());
+        assert_eq!(slot.last_good_ip, None, "learned on the old network");
         assert_eq!(slot.drop_if_moved(Some(old)), None, "nothing left to drop");
     }
 
@@ -3033,6 +3035,44 @@ mod tests {
         );
         assert_eq!(accept_count.load(Ordering::Relaxed), 2);
         server_task.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn an_unrelated_route_change_leaves_an_exchange_alone() {
+        let peer = SocketAddr::from((Ipv4Addr::LOCALHOST, 443));
+        let (epoch, mut updates) = tokio::sync::watch::channel(0u64);
+        let (exchange, _alive) = MockClient::pair(MockState::default());
+        let mut lease = Lease {
+            exchange,
+            generation: 1,
+            reused: true,
+            path: Some(RoutePath {
+                peer,
+                source: route_source(peer),
+                checked: Instant::now(),
+            }),
+            taken: Stamp::now(),
+        };
+        let wait = Duration::from_millis(50);
+        epoch.send(1).unwrap();
+        let woken = tokio::time::timeout(wait, wait_for_stale_route(&mut updates, &lease)).await;
+        assert!(woken.is_err(), "the peer's route did not move");
+        lease.path.as_mut().unwrap().source = Some("192.0.2.1".parse().unwrap());
+        epoch.send(2).unwrap();
+        wait_for_stale_route(&mut updates, &lease).await;
+    }
+
+    #[tokio::test]
+    async fn a_connection_from_before_sleep_is_not_warm() {
+        let manager = test_manager(MockState::default()).await;
+        let Backend::Encrypted(channel) = &manager.entries[0].backend else {
+            unreachable!()
+        };
+        assert!(channel.is_warm());
+        if let Some(last_used) = &mut channel.state.lock().unwrap().last_used {
+            last_used.wall -= Duration::from_secs(3600);
+        }
+        assert!(!channel.is_warm());
     }
 }
 

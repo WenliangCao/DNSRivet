@@ -3425,4 +3425,16 @@ mod tests {
         );
         assert_eq!(match_domain_suffix(&named_question(b"\0"), &suffixes), None);
     }
+
+    #[test]
+    fn bootstrap_reads_the_extended_rcode() {
+        let owner: &[u8] = &[0xc0, 0x0c];
+        let mut reply = bootstrap_reply(b"\x01a\0", &[(owner, 1, 60, &[192, 0, 2, 1])]);
+        reply[11] = 1;
+        reply.extend_from_slice(&minimal_opt(0));
+        assert!(parse_bootstrap_ips(&reply).is_ok());
+        let ttl = reply.len() - 6;
+        reply[ttl] = 1; // BADVERS: 16 in EDNS, 0 in the header.
+        assert!(parse_bootstrap_ips(&reply).is_err());
+    }
 }

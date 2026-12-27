@@ -434,6 +434,13 @@ impl Resolver {
         }
     }
 
+    /// Retire everything learned on the previous network.
+    fn leave_network(&self) {
+        self.manager.set_system_fallback(Vec::new());
+        self.manager.notify_route_change();
+        self.route_changed();
+    }
+
     fn route_changed(&self) {
         self.cache.invalidate();
         if !self.rules.is_empty() {
@@ -483,7 +490,7 @@ async fn udp_loop(sock: Arc<UdpSocket>, resolver: Arc<Resolver>) {
                 &resolver.manager,
                 cache,
                 rules,
-                Some(rule_index),
+                rule_index,
                 query,
                 false,
                 &mut response,
@@ -684,7 +691,7 @@ async fn serve_tcp(
             &resolver.manager,
             &resolver.cache,
             &resolver.rules,
-            Some(&resolver.rule_index),
+            &resolver.rule_index,
             query,
             true,
             response,
@@ -892,8 +899,17 @@ fn lookup(
     client_tcp: bool,
     response: &mut Vec<u8>,
 ) -> Option<Miss> {
+    let index = wire::SuffixTable::new(rules);
+    let metrics = Metrics::new();
     lookup_indexed(
-        manager, cache, rules, None, query, client_tcp, response, None,
+        manager,
+        cache,
+        rules,
+        &index,
+        query,
+        client_tcp,
+        response,
+        Some(&metrics),
     )
 }
 
@@ -902,7 +918,7 @@ fn lookup_indexed(
     manager: &Manager,
     cache: &Cache,
     rules: &[SplitRule],
-    rule_index: Option<&wire::SuffixTable>,
+    rule_index: &wire::SuffixTable,
     query: &[u8],
     client_tcp: bool,
     response: &mut Vec<u8>,
@@ -943,10 +959,7 @@ fn lookup_indexed(
     let parsed_meta = cache.query_meta(query);
     let target = if let Some(parsed) = &parsed_meta {
         let qname = parsed.qname();
-        if let Some(i) = rule_index.map_or_else(
-            || wire::match_qname_suffix(qname, rules),
-            |table| table.match_qname(qname),
-        ) {
+        if let Some(i) = rule_index.match_qname(qname) {
             if let Some(m) = metrics {
                 Metrics::inc(&m.split_manual);
             }
@@ -971,10 +984,7 @@ fn lookup_indexed(
         } else {
             Destination::Default
         }
-    } else if let Some(i) = rule_index.map_or_else(
-        || wire::match_domain_suffix(query, rules),
-        |table| table.match_query(query),
-    ) {
+    } else if let Some(i) = rule_index.match_query(query) {
         if let Some(m) = metrics {
             Metrics::inc(&m.split_manual);
         }
@@ -2541,7 +2551,7 @@ mod tests {
                     manager,
                     &cache,
                     rules,
-                    None,
+                    &wire::SuffixTable::new(&[] as &[&str]),
                     &query,
                     false,
                     &mut response,
@@ -3233,5 +3243,26 @@ mod tests {
 
         p_task.abort();
         sys_task.abort();
+    }
+
+    #[tokio::test]
+    async fn leaving_a_network_retires_its_resolvers_connections_and_answers() {
+        let system = "192.0.2.53:53".parse().unwrap();
+        let resolver = test_resolver(
+            Arc::new(Manager::new(vec![], &[], vec![system]).unwrap()),
+            Cache::new(true, 4),
+            Arc::new(Semaphore::new(1)),
+        );
+        let system = resolver.manager.system_updates();
+        let epoch = resolver.manager.route_updates();
+        let generations = (
+            resolver.cache.generation(),
+            resolver.cache.route_generation(),
+        );
+        resolver.leave_network();
+        assert!(system.borrow().is_empty(), "the old network's resolver");
+        assert!(epoch.has_changed().unwrap(), "in-flight queries");
+        assert_ne!(resolver.cache.generation(), generations.0);
+        assert_ne!(resolver.cache.route_generation(), generations.1);
     }
 }

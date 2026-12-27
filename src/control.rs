@@ -617,9 +617,15 @@ mod tests {
             .unwrap();
         assert!(stats.contains("12/4096 entries"));
 
+        // Another instance's socket at this path is not ours to remove.
+        std::fs::rename(&sock_path, sock_path.with_extension("old")).unwrap();
+        let successor = std::os::unix::net::UnixListener::bind(&sock_path).unwrap();
         server.abort();
         drop(guard1);
-        assert!(!sock_path.exists());
+        assert!(sock_path.exists());
+        drop(successor);
+        std::fs::remove_file(sock_path.with_extension("old")).unwrap();
+        std::fs::remove_file(&sock_path).unwrap();
         std::fs::remove_file(bind_lock_path(&sock_path)).unwrap();
     }
 

@@ -211,4 +211,65 @@ mod tests {
         }
         assert_eq!(checked, 41_371);
     }
+
+    /// The readiness probe, the bootstrap resolver and cache admission read the
+    /// same answer section for different purposes. Each may be stricter than
+    /// the next, but a reply that one trusts must not mean something else to a
+    /// more lenient one.
+    #[test]
+    fn verify_answer_readers_agree() {
+        let names: [&[u8]; 3] = [
+            b"\x07example\x03com\0",
+            b"\x03mid\x07example\0",
+            b"\x03end\x07example\0",
+        ];
+        // Every owner with every type, target and class: (owner, edge, packet).
+        // An edge names the alias target, 3 an address and 4 data to ignore.
+        let mut alphabet = Vec::new();
+        for (owner, name) in names.iter().enumerate() {
+            for class in [1u16, 3] {
+                for edge in 0..=4 {
+                    let mut rr = Vec::new();
+                    match edge {
+                        3 => append_rr(&mut rr, name, 1, class, &[192, 0, 2, 1]),
+                        4 => append_rr(&mut rr, name, 16, class, &[1, b'x']),
+                        target => append_rr(&mut rr, name, 5, class, names[target]),
+                    }
+                    alphabet.push((owner, if class == 1 { edge } else { 4 }, rr));
+                }
+            }
+        }
+        let mut counts = [0; 4];
+        for count in 0..=3u32 {
+            for mut code in 0..alphabet.len().pow(count) {
+                let mut reply = QUERY.to_vec();
+                reply[2] |= 0x80;
+                reply[7] = count as u8;
+                let mut edges = [0u8; 3];
+                for _ in 0..count {
+                    let (owner, edge, rr) = &alphabet[code % alphabet.len()];
+                    code /= alphabet.len();
+                    reply.extend_from_slice(rr);
+                    if *edge < 4 {
+                        edges[*owner] |= 1 << edge;
+                    }
+                }
+                let contradictory = edges.iter().any(|edge| edge.count_ones() > 1);
+                let cached = wire::cache_policy(&reply, 1).is_some_and(|p| p.positive);
+                let probed = check_response(&reply).is_ok();
+                let resolved =
+                    wire::parse_bootstrap_ips(&reply).is_ok_and(|(ips, _)| !ips.is_empty());
+                let readers = [cached, probed, resolved];
+                assert!(!cached || probed, "{readers:?} {edges:?}");
+                // Bootstrap also takes an address from a contradictory reply:
+                // the TLS handshake decides whether that address is the server.
+                assert!(
+                    probed == resolved || (resolved && contradictory),
+                    "{readers:?} {edges:?}"
+                );
+                counts[readers.iter().filter(|&&reader| reader).count()] += 1;
+            }
+        }
+        assert_eq!(counts, [24_920, 630, 2_350, 31]);
+    }
 }
