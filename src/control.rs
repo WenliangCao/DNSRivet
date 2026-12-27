@@ -22,6 +22,7 @@ pub const DEFAULT_SOCKET_PATH: &str = "/Library/Application Support/DNSRivet/con
 const MAX_CONTROL_CONNS: usize = 8;
 const MAX_CMD_LEN: usize = 256;
 const MAX_CONTROL_RESPONSE: usize = 256 * 1024;
+const MAX_CONTROL_STATUS_LINE_LEN: usize = 256;
 const IO_TIMEOUT: Duration = Duration::from_secs(5);
 const CLIENT_TIMEOUT: Duration = Duration::from_secs(2);
 
@@ -182,9 +183,14 @@ fn send_command(socket: &Path, command: &str) -> Result<String, String> {
         .map_err(|e| format!("write control request: {e}"))?;
     let mut reader = BufReader::new(stream);
     let mut header = String::new();
-    reader
+    let header_len = reader
+        .by_ref()
+        .take((MAX_CONTROL_STATUS_LINE_LEN + 1) as u64)
         .read_line(&mut header)
         .map_err(|e| format!("read control response: {e}"))?;
+    if header_len > MAX_CONTROL_STATUS_LINE_LEN {
+        return Err("control response header too large".into());
+    }
     let header = header.trim_end_matches(['\r', '\n']);
     if let Some(err) = header.strip_prefix("ERR ") {
         return Err(err.to_owned());
@@ -519,6 +525,37 @@ mod tests {
         for control in ['\u{001b}', '\r', '\n', '\u{007f}', '\u{0085}'] {
             assert!(!json.contains(control));
         }
+    }
+
+    #[tokio::test]
+    async fn control_client_rejects_oversized_response_status_line() {
+        let stamp = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let sock_path =
+            std::env::temp_dir().join(format!("dr-header-{}-{stamp}.sock", std::process::id()));
+        let (listener, guard) = bind(&sock_path).unwrap();
+        let server = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let (read_half, mut write_half) = stream.into_split();
+            let mut reader = TokioBufReader::new(read_half);
+            let mut command = Vec::new();
+            reader.read_until(b'\n', &mut command).await.unwrap();
+            let mut response = vec![b'X'; MAX_CONTROL_STATUS_LINE_LEN + 1];
+            response.push(b'\n');
+            write_half.write_all(&response).await.unwrap();
+        });
+
+        let path = sock_path.clone();
+        let err = tokio::task::spawn_blocking(move || send_command(&path, "STATS"))
+            .await
+            .unwrap()
+            .unwrap_err();
+        assert_eq!(err, "control response header too large");
+        server.await.unwrap();
+        drop(guard);
+        assert!(!sock_path.exists());
     }
 
     #[tokio::test]
