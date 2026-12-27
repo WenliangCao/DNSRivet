@@ -5,10 +5,11 @@
 //! aging, UDP response truncation, suffix routing, and RFC 5452 / RFC 8484
 //! validation without allocating a full DNS message tree.
 
-use std::collections::hash_map::RandomState;
+use std::collections::{HashMap, hash_map::RandomState};
 use std::hash::{BuildHasher, Hasher};
 
 const HEADER_LEN: usize = 12;
+const TYPE_CNAME: u16 = 5;
 const TYPE_SOA: u16 = 6;
 const TYPE_OPT: u16 = 41;
 // Bound negative caching to ten minutes, even for long-lived zone SOAs.
@@ -446,6 +447,7 @@ fn response_ttls(message: &[u8], query_type: u16, collect_ttls: bool) -> Option<
     let mut soa_offsets = Vec::new();
     let mut ttl_offsets = TtlOffsets::new();
     let mut has_requested_answer = false;
+    let mut has_cname_record = false;
 
     for index in 0..answers + authorities + additionals {
         let rr = parse_rr(message, offset)?;
@@ -475,6 +477,7 @@ fn response_ttls(message: &[u8], query_type: u16, collect_ttls: bool) -> Option<
         }
         let in_answer = index < answers;
         let in_authority = index >= answers && index < answers + authorities;
+        has_cname_record |= in_answer && rr.kind == TYPE_CNAME;
 
         if in_answer {
             has_requested_answer |= rr.kind == query_type;
@@ -488,6 +491,9 @@ fn response_ttls(message: &[u8], query_type: u16, collect_ttls: bool) -> Option<
         offset = rr.end;
     }
     if offset != message.len() {
+        return None;
+    }
+    if has_cname_record && has_conflicting_cname_owner(message, answers)? {
         return None;
     }
 
@@ -507,6 +513,32 @@ fn response_ttls(message: &[u8], query_type: u16, collect_ttls: bool) -> Option<
         opt_offset,
         ttl_offsets,
     })
+}
+
+fn has_conflicting_cname_owner(message: &[u8], record_count: usize) -> Option<bool> {
+    const HAS_CNAME: u8 = 1;
+    const HAS_OTHER_DATA: u8 = 2;
+    let mut owner_kinds = HashMap::<(Vec<u8>, u16), u8>::new();
+    let mut offset = questions_end(message)?;
+    for _ in 0..record_count {
+        let (owner, _) = read_name(message, offset)?;
+        let rr = parse_rr(message, offset)?;
+        let kind = match rr.kind {
+            TYPE_CNAME => HAS_CNAME,
+            // DNSSEC companion records may share a CNAME owner.
+            TYPE_OPT | 24 | 25 | 30 | 37 | 46 | 47 => 0,
+            _ => HAS_OTHER_DATA,
+        };
+        if kind != 0 {
+            let owner_kind = owner_kinds.entry((owner, rr.class)).or_default();
+            *owner_kind |= kind;
+            if *owner_kind == (HAS_CNAME | HAS_OTHER_DATA) {
+                return Some(true);
+            }
+        }
+        offset = rr.end;
+    }
+    Some(false)
 }
 
 /// Cap the first split reply as well as future cache hits, preserving SOA.MINIMUM.
@@ -1617,6 +1649,53 @@ mod tests {
                 assert_eq!(signed, original);
             }
         }
+    }
+
+    #[test]
+    fn cache_policy_rejects_cname_with_other_data_at_the_same_owner() {
+        fn append_answer(message: &mut Vec<u8>, owner: &[u8], kind: u16, rdata: &[u8]) {
+            message.extend_from_slice(owner);
+            message.extend_from_slice(&kind.to_be_bytes());
+            message.extend_from_slice(&[0, 1]);
+            message.extend_from_slice(&300u32.to_be_bytes());
+            message.extend_from_slice(&(rdata.len() as u16).to_be_bytes());
+            message.extend_from_slice(rdata);
+        }
+
+        let target = b"\x06target\x04test\0";
+        let mut conflicting = question(1, false);
+        conflicting[2] = 0x81;
+        conflicting[3] = 0x80;
+        conflicting[6..8].copy_from_slice(&2u16.to_be_bytes());
+        append_answer(&mut conflicting, b"\xc0\x0c", TYPE_CNAME, target);
+        append_answer(&mut conflicting, b"\xc0\x0c", 1, &[192, 0, 2, 7]);
+        assert_eq!(cache_ttl(&conflicting, 1), None);
+
+        let mut valid_chain = question(1, false);
+        valid_chain[2] = 0x81;
+        valid_chain[3] = 0x80;
+        valid_chain[6..8].copy_from_slice(&2u16.to_be_bytes());
+        append_answer(&mut valid_chain, b"\xc0\x0c", TYPE_CNAME, target);
+        append_answer(&mut valid_chain, target, 1, &[192, 0, 2, 7]);
+        assert_eq!(cache_ttl(&valid_chain, 1), Some(300));
+
+        let mut rrsig = Vec::new();
+        rrsig.extend_from_slice(&TYPE_CNAME.to_be_bytes());
+        rrsig.extend_from_slice(&[8, 2]);
+        rrsig.extend_from_slice(&300u32.to_be_bytes());
+        rrsig.extend_from_slice(&1_800_000_000u32.to_be_bytes());
+        rrsig.extend_from_slice(&1_700_000_000u32.to_be_bytes());
+        rrsig.extend_from_slice(&1u16.to_be_bytes());
+        rrsig.extend_from_slice(b"\x07example\x03com\0");
+        rrsig.push(1);
+        let mut signed_chain = question(1, false);
+        signed_chain[2] = 0x81;
+        signed_chain[3] = 0x80;
+        signed_chain[6..8].copy_from_slice(&3u16.to_be_bytes());
+        append_answer(&mut signed_chain, b"\xc0\x0c", TYPE_CNAME, target);
+        append_answer(&mut signed_chain, b"\xc0\x0c", 46, &rrsig);
+        append_answer(&mut signed_chain, target, 1, &[192, 0, 2, 7]);
+        assert_eq!(cache_ttl(&signed_chain, 1), Some(300));
     }
 
     #[test]
