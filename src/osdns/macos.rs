@@ -218,6 +218,7 @@ pub fn backup_exists() -> bool {
 /// are rolled back before returning. The takeover-active marker is created
 /// last, only once every service was switched.
 pub fn take_over(server: IpAddr) -> Result<(), String> {
+    let server = server.to_canonical();
     let _lock = lock()?;
     if backup_exists() {
         return Err(format!(
@@ -252,10 +253,9 @@ pub fn take_over(server: IpAddr) -> Result<(), String> {
         // `stop`, the system would point at a proxy that no longer runs.
         // Whether the entry is a stale leftover or another local DNS tool,
         // proceeding is wrong.
-        if servers
-            .iter()
-            .any(|existing| parse_dns_socket(existing).is_ok_and(|addr| addr.ip() == server))
-        {
+        if servers.iter().any(|existing| {
+            parse_dns_socket(existing).is_ok_and(|addr| addr.ip().to_canonical() == server)
+        }) {
             return Err(format!(
                 "network service {name:?} already lists {server} as a DNS server; \
                  refusing to take over. Clear it first (sudo networksetup \
@@ -380,9 +380,9 @@ fn system_points_at_loopback() -> Result<bool, String> {
     }
     // Disabled services can later be re-enabled; do not strand them either.
     for name in list_all_services()? {
-        let loopback = get_dns_servers(&name)?
-            .iter()
-            .any(|value| value.parse::<IpAddr>().is_ok_and(|ip| ip.is_loopback()));
+        let loopback = get_dns_servers(&name)?.iter().any(|value| {
+            parse_dns_socket(value).is_ok_and(|address| address.ip().to_canonical().is_loopback())
+        });
         if loopback {
             return Ok(true);
         }
@@ -422,7 +422,9 @@ fn restore_services(backup: &Backup, network: Network) -> Result<Vec<Service>, S
 }
 
 fn same_dns_server(a: &str, b: &str) -> bool {
-    a == b || matches!((parse_dns_socket(a), parse_dns_socket(b)), (Ok(a), Ok(b)) if a == b)
+    a == b
+        || matches!((parse_dns_socket(a), parse_dns_socket(b)), (Ok(a), Ok(b))
+            if canonical_dns_socket(a) == canonical_dns_socket(b))
 }
 
 fn same_dns_servers(expected: &[String], actual: &[String]) -> bool {
@@ -530,7 +532,12 @@ fn restore_at(
 fn dns_may_depend_on_takeover(backup: &Backup, service: &Service, servers: &[String]) -> bool {
     if let Some(takeovers) = &backup.takeover_servers {
         return servers.iter().any(|value| {
-            parse_dns_socket(value).is_ok_and(|address| takeovers.contains(&address.ip()))
+            parse_dns_socket(value).is_ok_and(|address| {
+                let ip = address.ip().to_canonical();
+                takeovers
+                    .iter()
+                    .any(|takeover| takeover.to_canonical() == ip)
+            })
         });
     }
     // Legacy backups do not identify the resolver. Only an exact original
@@ -539,9 +546,9 @@ fn dns_may_depend_on_takeover(backup: &Backup, service: &Service, servers: &[Str
     let restored_original =
         original.is_some_and(|service| same_dns_servers(&service.servers, servers));
     !restored_original
-        && servers
-            .iter()
-            .any(|value| parse_dns_socket(value).is_ok_and(|address| address.ip().is_loopback()))
+        && servers.iter().any(|value| {
+            parse_dns_socket(value).is_ok_and(|address| address.ip().to_canonical().is_loopback())
+        })
 }
 
 #[derive(Debug, Eq, PartialEq)]
@@ -890,7 +897,12 @@ pub fn current_loopback_dns() -> Result<Vec<SocketAddr>, String> {
     let mut seen = HashSet::new();
     Ok(effective_dns_servers()?
         .into_iter()
-        .filter(|address| address.ip().is_loopback() && seen.insert(*address))
+        .filter_map(|address| {
+            let ip = address.ip().to_canonical();
+            ip.is_loopback()
+                .then(|| SocketAddr::new(ip, address.port()))
+                .filter(|address| seen.insert(*address))
+        })
         .collect())
 }
 
@@ -972,6 +984,21 @@ fn parse_dns_socket(value: &str) -> Result<SocketAddr, String> {
         if_nametoindex(scope).map_err(|err| format!("unknown IPv6 DNS interface {scope:?}: {err}"))
     })?;
     Ok(SocketAddr::V6(SocketAddrV6::new(ip, 53, 0, scope_id)))
+}
+
+fn canonical_dns_socket(address: SocketAddr) -> SocketAddr {
+    match address {
+        SocketAddr::V4(address) => address.into(),
+        SocketAddr::V6(address) => match address.ip().to_canonical() {
+            IpAddr::V4(ip) => SocketAddr::new(ip.into(), address.port()),
+            IpAddr::V6(ip) => SocketAddr::V6(SocketAddrV6::new(
+                ip,
+                address.port(),
+                address.flowinfo(),
+                address.scope_id(),
+            )),
+        },
+    }
 }
 
 fn serialize_dns_socket(address: SocketAddr) -> String {
@@ -1746,6 +1773,33 @@ resolver #1
             .unwrap(),
             ["192.0.2.53:53".parse::<SocketAddr>().unwrap()]
         );
+    }
+
+    #[test]
+    fn mapped_loopback_is_detected_as_takeover_dns() {
+        let backup = Backup {
+            version: 3,
+            location: Some("Home".into()),
+            location_id: Some("home-id".into()),
+            services: vec![ServiceDns {
+                service: Service {
+                    name: "Wi-Fi".into(),
+                    id: Some("wifi-id".into()),
+                },
+                servers: vec!["192.0.2.53".into()],
+            }],
+            fallback_servers: Vec::new(),
+            takeover_servers: Some(vec!["127.0.0.1".parse().unwrap()]),
+        };
+        let service = Service {
+            name: "Wi-Fi".into(),
+            id: Some("wifi-id".into()),
+        };
+        assert!(dns_may_depend_on_takeover(
+            &backup,
+            &service,
+            &["::ffff:127.0.0.1".into()]
+        ));
     }
 
     #[test]
