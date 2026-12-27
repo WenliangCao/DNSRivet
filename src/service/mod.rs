@@ -905,6 +905,35 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "known defect: a failed rollback write loses the original restart failure"]
+    fn failed_rollback_write_reports_the_activation_error_and_retained_config() {
+        let mut installed = b"A".to_vec();
+        let mut restarts = 0;
+        let message = restart_config_transaction(
+            b"A",
+            b"B",
+            |bytes| {
+                if bytes == b"A" {
+                    return Err("no space left".into());
+                }
+                installed = bytes.to_vec();
+                Ok(())
+            },
+            || {
+                restarts += 1;
+                Err("new listener failed".into())
+            },
+            || panic!("failed reload should skip verification"),
+        )
+        .unwrap_err();
+        assert_eq!(installed, b"B");
+        assert_eq!(restarts, 1);
+        assert!(message.contains("no space left"), "{message}");
+        assert!(message.contains("new listener failed"), "{message}");
+        assert!(message.contains("rollback"), "{message}");
+    }
+
+    #[test]
     fn verified_config_restart_keeps_replacement_and_reports_rollback_failures() {
         use std::cell::RefCell;
         for verify_ok in [true, false] {
