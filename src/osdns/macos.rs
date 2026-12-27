@@ -1,6 +1,8 @@
 //! Transactional macOS DNS configuration through `networksetup`.
 
 mod identity;
+#[cfg(test)]
+mod sim;
 mod vpn;
 use identity::{Network, Service};
 pub use vpn::{tunnel_indices, vpn_routes};
@@ -14,8 +16,9 @@ use std::fs::OpenOptions;
 use std::io::Write;
 use std::net::{IpAddr, Ipv6Addr, SocketAddr, SocketAddrV6};
 use std::os::unix::fs::OpenOptionsExt;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
+use std::time::SystemTime;
 
 const NETWORKSETUP: &str = "/usr/sbin/networksetup";
 const SCUTIL: &str = "/usr/sbin/scutil";
@@ -24,15 +27,25 @@ pub const BACKUP_PATH: &str = "/Library/Application Support/DNSRivet/dns-backup.
 /// to a backup means the takeover state is not trustworthy.
 pub const MARKER_PATH: &str = "/Library/Application Support/DNSRivet/takeover-active";
 const LOCK_PATH: &str = "/Library/Application Support/DNSRivet/.lock";
+const PREFERENCES_PATH: &str = "/Library/Preferences/SystemConfiguration/preferences.plist";
+
+/// Where a support file lives. Tests that simulate a Mac use a private directory.
+fn support_file(path: &str) -> PathBuf {
+    #[cfg(test)]
+    if let Some(path) = sim::path(path) {
+        return path;
+    }
+    path.into()
+}
 
 /// DNS-only critical section shared with the daemon watchdog. Never hold
 /// this while waiting for the daemon's reassertion during CLI restart.
 fn lock() -> Result<FsLock, String> {
-    FsLock::acquire(Path::new(LOCK_PATH))
+    FsLock::acquire(&support_file(LOCK_PATH))
 }
 
 pub fn marker_exists() -> bool {
-    Path::new(MARKER_PATH).is_file()
+    support_file(MARKER_PATH).is_file()
 }
 
 fn create_marker() -> Result<(), String> {
@@ -41,13 +54,13 @@ fn create_marker() -> Result<(), String> {
         .truncate(true)
         .write(true)
         .mode(0o600)
-        .open(MARKER_PATH)
+        .open(support_file(MARKER_PATH))
         .map(|_| ())
         .map_err(|e| format!("create takeover marker {MARKER_PATH}: {e}"))
 }
 
 fn remove_marker() -> Result<(), String> {
-    match std::fs::remove_file(MARKER_PATH) {
+    match std::fs::remove_file(support_file(MARKER_PATH)) {
         Ok(()) => Ok(()),
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
         Err(err) => Err(format!("remove takeover marker {MARKER_PATH}: {err}")),
@@ -210,7 +223,7 @@ impl Backup {
 }
 
 pub fn backup_exists() -> bool {
-    Path::new(BACKUP_PATH).is_file()
+    support_file(BACKUP_PATH).is_file()
 }
 
 /// Save every enabled network service's explicit DNS settings, then point all
@@ -394,7 +407,7 @@ fn system_points_at_loopback() -> Result<bool, String> {
 /// the entire persisted snapshot before discarding it under the DNS lock.
 fn restore_dns(rollback_count: Option<usize>) -> Result<(), String> {
     restore_at(
-        Path::new(BACKUP_PATH),
+        &support_file(BACKUP_PATH),
         rollback_count,
         |backup| restore_services(backup, backup.network()?),
         get_dns_servers,
@@ -907,7 +920,7 @@ pub fn current_loopback_dns() -> Result<Vec<SocketAddr>, String> {
 }
 
 fn read_backup() -> Result<Backup, String> {
-    read_backup_at(Path::new(BACKUP_PATH))
+    read_backup_at(&support_file(BACKUP_PATH))
 }
 
 fn read_backup_at(path: &Path) -> Result<Backup, String> {
@@ -1062,14 +1075,38 @@ fn verify_location(backup: &Backup, current: &str) -> Result<(), String> {
     Ok(())
 }
 
-/// Skip unchanged preference checks without launching networksetup.
-pub fn watchdog_stamp() -> Option<(std::time::SystemTime, std::time::SystemTime)> {
+type Stamp = Option<(SystemTime, SystemTime)>;
+
+/// Skips checks while the preferences are unchanged, without launching networksetup.
+#[derive(Default)]
+pub struct WatchdogGate {
+    seen: Stamp,
+    checked: Stamp,
+}
+
+impl WatchdogGate {
+    /// Whether to check again. A check vouches only for the stamp read here,
+    /// before it: a later stamp would hide a change made while it ran.
+    pub fn is_due(&mut self) -> bool {
+        self.seen = watchdog_stamp();
+        self.seen.is_none() || self.seen != self.checked
+    }
+
+    pub fn passed(&mut self) {
+        self.checked = self.seen;
+    }
+}
+
+fn watchdog_stamp() -> Stamp {
     Some((
-        std::fs::metadata("/Library/Preferences/SystemConfiguration/preferences.plist")
+        std::fs::metadata(support_file(PREFERENCES_PATH))
             .ok()?
             .modified()
             .ok()?,
-        std::fs::metadata(MARKER_PATH).ok()?.modified().ok()?,
+        std::fs::metadata(support_file(MARKER_PATH))
+            .ok()?
+            .modified()
+            .ok()?,
     ))
 }
 
@@ -1315,7 +1352,7 @@ fn set_dns_servers(backup: &Backup, target: &Service, servers: &[String]) -> Res
 }
 
 fn write_backup(backup: &Backup) -> Result<(), String> {
-    write_backup_at(Path::new(BACKUP_PATH), backup)
+    write_backup_at(&support_file(BACKUP_PATH), backup)
 }
 
 fn write_backup_at(path: &Path, backup: &Backup) -> Result<(), String> {
@@ -1329,6 +1366,10 @@ fn write_backup_at(path: &Path, backup: &Backup) -> Result<(), String> {
 }
 
 fn run(program: &str, args: &[&str]) -> Result<Output, String> {
+    #[cfg(test)]
+    if let Some(output) = sim::run(program, args) {
+        return Ok(output);
+    }
     Command::new(program)
         .args(args)
         .env("LC_ALL", "C")
