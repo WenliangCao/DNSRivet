@@ -414,3 +414,14 @@ exit "$BUILD_STATUS"
     assert_eq!(failure.status.code(), Some(17));
     assert!(failure.stdout.is_empty());
 }
+
+/// `.cargo/config.toml` leaves out AWS-LC's CPU jitter collector, which blocks
+/// the first forwarded query. Look for its symbols, because a time limit would
+/// depend on how busy the machine is.
+#[test]
+fn binary_leaves_out_the_cpu_jitter_collector() {
+    let binary = std::fs::read(env!("CARGO_BIN_EXE_dnsrivet")).unwrap();
+    let contains = |symbol: &[u8]| binary.windows(symbol.len()).any(|w| w == symbol);
+    assert!(contains(b"_RAND_bytes"), "the binary has no symbols");
+    assert!(!contains(b"_jent_"));
+}

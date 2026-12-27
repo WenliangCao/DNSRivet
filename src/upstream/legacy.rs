@@ -17,7 +17,7 @@ use tokio::net::{TcpSocket, TcpStream, UdpSocket};
 const MAX_UDP_RESPONSE: usize = 4096;
 
 /// Thread-local CSPRNG byte buffer refilled from `SystemRandom` every 2,048 IDs.
-/// Every byte comes directly from the OS CSPRNG and is consumed at most once.
+/// AWS-LC generates the bytes from an OS seed. Each is consumed at most once.
 struct IdPool {
     bytes: [u8; 4096],
     pos: usize,
