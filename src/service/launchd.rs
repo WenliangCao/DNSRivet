@@ -145,6 +145,7 @@ const BOOTSTRAP_RETRY_DELAY: Duration = Duration::from_millis(100);
 pub fn restart() -> Result<(), String> {
     restart_with(
         is_installed(),
+        is_loaded()?,
         |args, action| checked(Command::new(LAUNCHCTL).args(args).output(), action),
         std::thread::sleep,
     )
@@ -152,6 +153,7 @@ pub fn restart() -> Result<(), String> {
 
 fn restart_with(
     reregister: bool,
+    loaded: bool,
     mut launchctl: impl FnMut(&[&str], &str) -> Result<(), String>,
     mut pause: impl FnMut(Duration),
 ) -> Result<(), String> {
@@ -159,7 +161,9 @@ fn restart_with(
     if !reregister {
         return launchctl(&["kickstart", "-k", &target], "restart launchd service");
     }
-    launchctl(&["bootout", &target], "stop launchd service")?;
+    if loaded {
+        launchctl(&["bootout", &target], "stop launchd service")?;
+    }
     // A bootstrap issued right after bootout can race the job's teardown.
     let mut last = String::new();
     for attempt in 0..BOOTSTRAP_ATTEMPTS {
@@ -174,9 +178,21 @@ fn restart_with(
             Err(err) => last = err,
         }
     }
-    Err(format!(
-        "{last}; the service is stopped: run `sudo dnsrivet stop` to restore system DNS, then `sudo dnsrivet start`"
-    ))
+    Err(last)
+}
+
+/// Add recovery steps to a final restart error if the job is no longer registered.
+pub fn explain_if_stopped(err: String) -> String {
+    explain_restart_error(err, is_loaded() != Ok(false))
+}
+
+fn explain_restart_error(err: String, loaded: bool) -> String {
+    if loaded {
+        return err;
+    }
+    format!(
+        "{err}; the service is stopped: run `sudo dnsrivet stop` to restore system DNS, then `sudo dnsrivet start`"
+    )
 }
 
 pub fn is_loaded() -> Result<bool, String> {
@@ -296,6 +312,7 @@ mod tests {
         results.reverse();
         let result = restart_with(
             reregister,
+            true,
             |args, action| {
                 calls.push(args.join(" "));
                 results
@@ -309,6 +326,64 @@ mod tests {
             },
         );
         (result, calls, pauses)
+    }
+
+    #[test]
+    fn rollback_can_register_the_old_config_after_bootstrap_exhaustion() {
+        use std::cell::Cell;
+
+        let replacement = Cell::new(false);
+        let mut loaded = true;
+        let mut failed_registrations = 0;
+        let mut old_registrations = 0;
+        let mut verifications = 0;
+        // Execute both production state machines. Inject only the external
+        // effects. Registration works again as soon as A is restored.
+        let message = super::super::restart_config_transaction(
+            b"A",
+            b"B",
+            |bytes| {
+                replacement.set(bytes == b"B");
+                Ok(())
+            },
+            || {
+                restart_with(
+                    true,
+                    loaded,
+                    |args, _| match args[0] {
+                        "bootout" if loaded => {
+                            loaded = false;
+                            Ok(())
+                        }
+                        "bootout" => Err("job is already unloaded".into()),
+                        "bootstrap" if replacement.get() => {
+                            failed_registrations += 1;
+                            Err("registration temporarily unavailable".into())
+                        }
+                        "bootstrap" => {
+                            old_registrations += 1;
+                            loaded = true;
+                            Ok(())
+                        }
+                        other => panic!("unexpected launchctl command {other}"),
+                    },
+                    |_| {},
+                )
+            },
+            || {
+                verifications += 1;
+                Ok(())
+            },
+        )
+        .unwrap_err();
+        assert_eq!(failed_registrations, BOOTSTRAP_ATTEMPTS);
+        assert!(!replacement.get());
+        assert_eq!(
+            (loaded, old_registrations, verifications),
+            (true, 1, 1),
+            "{message}"
+        );
+        assert!(!message.contains("the service is stopped"), "{message}");
     }
 
     #[test]
@@ -349,8 +424,11 @@ mod tests {
         results.extend((0..BOOTSTRAP_ATTEMPTS).map(|_| Err("Input/output error".to_string())));
         let (result, calls, pauses) = scripted_restart(true, results);
         let error = result.unwrap_err();
-        assert!(error.starts_with("re-register launchd service: Input/output error"));
-        assert!(error.contains("sudo dnsrivet stop") && error.contains("sudo dnsrivet start"));
+        assert_eq!(error, "re-register launchd service: Input/output error");
+        assert_eq!(explain_restart_error(error.clone(), true), error);
+        let stopped = explain_restart_error(error.clone(), false);
+        assert!(stopped.starts_with(&error));
+        assert!(stopped.contains("sudo dnsrivet stop") && stopped.contains("sudo dnsrivet start"));
         assert_eq!(calls.len() as u32, 1 + BOOTSTRAP_ATTEMPTS);
         assert_eq!(pauses, BOOTSTRAP_ATTEMPTS - 1);
     }

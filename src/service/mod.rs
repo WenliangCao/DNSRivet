@@ -165,7 +165,7 @@ pub fn restart(
             .expect("replacement requested when a config source is present");
         return restart_with_config(&replacement);
     }
-    launchd::restart()?;
+    launchd::restart().map_err(launchd::explain_if_stopped)?;
     let addr = installed_probe_address()?;
     wait_for_dns(addr, Duration::from_secs(15))?;
     // The restarted daemon reconciles the takeover itself on its immediate
@@ -408,6 +408,7 @@ fn restart_with_config(replacement: &[u8]) -> Result<String, String> {
             Ok(())
         },
     )
+    .map_err(launchd::explain_if_stopped)
 }
 
 fn restart_config_transaction(
