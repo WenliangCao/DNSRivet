@@ -44,6 +44,8 @@ fn open_lock_file(path: &Path) -> Result<File, String> {
         .read(true)
         .write(true)
         .mode(0o600)
+        // A control socket may live in a directory others can write to.
+        .custom_flags(nix::fcntl::OFlag::O_NOFOLLOW.bits())
         .open(path)
         .map_err(|err| format!("open lock file {}: {err}", path.display()))
 }
