@@ -692,6 +692,7 @@ async fn serve_tcp(
     };
     let mut reading = true;
     let mut reserved_permit: Option<tokio::sync::OwnedSemaphorePermit> = None;
+    let mut blocked_miss: Option<Miss> = None;
     while reading || !pending.is_empty() {
         // Process every complete frame already buffered in memory without
         // arming timers, copying hits, or contending on the global semaphore.
@@ -714,8 +715,17 @@ async fn serve_tcp(
                     read_pos += 2 + size;
                     continue;
                 };
-                if let Some(miss) = lookup_tcp(payload, &mut response) {
+                let miss = if blocked_miss.is_some() {
                     if pending.len() >= MAX_TCP_INFLIGHT_PER_CONN {
+                        break;
+                    }
+                    blocked_miss.take()
+                } else {
+                    lookup_tcp(payload, &mut response)
+                };
+                if let Some(miss) = miss {
+                    if pending.len() >= MAX_TCP_INFLIGHT_PER_CONN {
+                        blocked_miss = Some(miss);
                         break;
                     }
                     let permit = match reserved_permit.take() {
@@ -723,6 +733,7 @@ async fn serve_tcp(
                         None => match resolver.inflight.clone().try_acquire_owned() {
                             Ok(permit) => permit,
                             Err(_) => {
+                                blocked_miss = Some(miss);
                                 need_permit_for_miss = true;
                                 break;
                             }
