@@ -422,7 +422,11 @@ fn restart_config_transaction(
     match result {
         Ok(()) => Ok("configuration installed; service restarted and DNS checks passed".into()),
         Err(err) => {
-            install(previous)?;
+            if let Err(rollback_write_err) = install(previous) {
+                return Err(format!(
+                    "new configuration failed: {err}; rollback could not restore the previous configuration: {rollback_write_err}; the replacement configuration remains installed"
+                ));
+            }
             let rollback = reload().and_then(|()| verify());
             match rollback {
                 Ok(()) => Err(format!(
@@ -921,6 +925,38 @@ mod tests {
         assert_eq!(*installed.borrow(), b"A");
         assert_eq!(*running.borrow(), b"A");
         assert_eq!(loads, 2);
+    }
+
+    #[test]
+    fn failed_rollback_write_reports_the_activation_error_and_retained_config() {
+        let mut installed = b"A".to_vec();
+        let mut restarts = 0;
+        let message = restart_config_transaction(
+            b"A",
+            b"B",
+            |bytes| {
+                if bytes == b"A" {
+                    return Err("no space left".into());
+                }
+                installed = bytes.to_vec();
+                Ok(())
+            },
+            || {
+                restarts += 1;
+                Err("new listener failed".into())
+            },
+            || panic!("failed reload should skip verification"),
+        )
+        .unwrap_err();
+        assert_eq!(installed, b"B");
+        assert_eq!(restarts, 1);
+        assert!(message.contains("no space left"), "{message}");
+        assert!(message.contains("new listener failed"), "{message}");
+        assert!(message.contains("rollback"), "{message}");
+        assert!(
+            message.contains("replacement configuration remains installed"),
+            "{message}"
+        );
     }
 
     #[test]
