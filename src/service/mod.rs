@@ -422,7 +422,11 @@ fn restart_config_transaction(
     match result {
         Ok(()) => Ok("configuration installed; service restarted and DNS checks passed".into()),
         Err(err) => {
-            install(previous)?;
+            if let Err(rollback_write_err) = install(previous) {
+                return Err(format!(
+                    "new configuration failed: {err}; rollback could not restore the previous configuration: {rollback_write_err}; the replacement configuration remains installed"
+                ));
+            }
             let rollback = reload().and_then(|()| verify());
             match rollback {
                 Ok(()) => Err(format!(
@@ -905,7 +909,6 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "known defect: a failed rollback write loses the original restart failure"]
     fn failed_rollback_write_reports_the_activation_error_and_retained_config() {
         let mut installed = b"A".to_vec();
         let mut restarts = 0;
@@ -931,6 +934,10 @@ mod tests {
         assert!(message.contains("no space left"), "{message}");
         assert!(message.contains("new listener failed"), "{message}");
         assert!(message.contains("rollback"), "{message}");
+        assert!(
+            message.contains("replacement configuration remains installed"),
+            "{message}"
+        );
     }
 
     #[test]
