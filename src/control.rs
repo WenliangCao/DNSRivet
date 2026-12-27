@@ -624,6 +624,10 @@ mod tests {
             ));
             let stale = StdUnixListener::bind(&sock_path).unwrap();
             drop(stale);
+            // A child forked by a parallel test can briefly keep the listener open.
+            while StdUnixStream::connect(&sock_path).is_ok() {
+                std::thread::sleep(Duration::from_millis(1));
+            }
 
             let barrier = Arc::new(Barrier::new(2));
             let binders = (0..2)
