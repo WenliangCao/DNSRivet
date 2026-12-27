@@ -247,8 +247,21 @@ fn write_local_config(path: &std::path::Path, bytes: &[u8], force: bool) -> Resu
             parent.display()
         ));
     }
-    atomic_file::write(path, 0o600, |file, _| file.write_all(bytes))
-        .map_err(|err| format!("install config {}: {err}", path.display()))
+    let result = if force {
+        atomic_file::write(path, 0o600, |file, _| file.write_all(bytes))
+    } else {
+        atomic_file::write_new(path, 0o600, |file, _| file.write_all(bytes))
+    };
+    result.map_err(|err| {
+        if !force && err.kind() == std::io::ErrorKind::AlreadyExists {
+            format!(
+                "refusing to replace {}; use --force to overwrite it",
+                path.display()
+            )
+        } else {
+            format!("install config {}: {err}", path.display())
+        }
+    })
 }
 
 /// --config wins; otherwise try ./dnsrivet.toml (dev convenience), then the
@@ -273,4 +286,64 @@ fn resolve_config_path(explicit: Option<PathBuf>) -> Result<PathBuf, String> {
         "no config file found (tried {}); pass one with --config",
         candidates.map(|p| p.display().to_string()).join(", ")
     ))
+}
+
+#[cfg(test)]
+mod audit_tests {
+    use super::{cli, config, config_init};
+    use std::sync::{Arc, Barrier};
+    use std::thread;
+
+    #[test]
+    #[ignore = "audit stress: concurrent config init without --force must have one winner"]
+    fn config_init_without_force_never_replaces_a_concurrent_writer() {
+        let root = std::env::temp_dir().join(format!(
+            "dnsrivet-config-race-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir(&root).unwrap();
+        let mut observed = None;
+
+        for iteration in 0..10_000 {
+            let destination = root.join(format!("config-{iteration}.toml"));
+            let barrier = Arc::new(Barrier::new(3));
+            let outcome = thread::scope(|scope| {
+                let mut workers = Vec::new();
+                for endpoint in ["192.0.2.1", "192.0.2.2"] {
+                    let path = destination.clone();
+                    let gate = barrier.clone();
+                    workers.push(scope.spawn(move || {
+                        gate.wait();
+                        let quick = cli::QuickArgs {
+                            upstreams: vec![format!("legacy={endpoint}")],
+                            ..cli::QuickArgs::default()
+                        };
+                        config_init(path, false, &quick)
+                    }));
+                }
+                barrier.wait();
+                workers
+                    .into_iter()
+                    .map(|worker| worker.join().unwrap())
+                    .collect::<Vec<_>>()
+            });
+            let successes = outcome.iter().filter(|result| result.is_ok()).count();
+            let bytes = std::fs::read_to_string(&destination).unwrap();
+            let complete = config::load_text(&bytes).is_ok();
+            if successes != 1 || !complete {
+                observed = Some((iteration, successes, bytes));
+            }
+            let _ = std::fs::remove_file(destination);
+            if observed.is_some() {
+                break;
+            }
+        }
+
+        let _ = std::fs::remove_dir(&root);
+        assert!(observed.is_none(), "config init race: {observed:?}");
+    }
 }
