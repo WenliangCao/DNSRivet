@@ -523,6 +523,7 @@ mod tests {
         server.abort();
         drop(guard);
         assert!(!sock_path.exists());
+        std::fs::remove_file(bind_lock_path(&sock_path)).unwrap();
     }
 
     #[test]
@@ -575,6 +576,7 @@ mod tests {
         server.await.unwrap();
         drop(guard);
         assert!(!sock_path.exists());
+        std::fs::remove_file(bind_lock_path(&sock_path)).unwrap();
     }
 
     #[tokio::test]
@@ -591,6 +593,15 @@ mod tests {
             flushes: AtomicUsize::new(0),
         });
         let server = tokio::spawn(serve(listener1, ctrl));
+
+        // A child forked by a parallel test can briefly keep the bind lock.
+        let lock_path = bind_lock_path(&sock_path);
+        while crate::osdns::lock::FsLock::try_acquire(&lock_path)
+            .unwrap()
+            .is_none()
+        {
+            std::thread::sleep(Duration::from_millis(1));
+        }
 
         // Second instance binding the same live path must fail without unlinking it.
         let err = bind(&sock_path)
@@ -609,6 +620,7 @@ mod tests {
         server.abort();
         drop(guard1);
         assert!(!sock_path.exists());
+        std::fs::remove_file(bind_lock_path(&sock_path)).unwrap();
     }
 
     #[test]

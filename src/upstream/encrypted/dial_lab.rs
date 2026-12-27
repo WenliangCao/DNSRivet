@@ -53,10 +53,10 @@ async fn one_run(n: usize, budget_ms: u64) -> (usize, usize, u128, u128) {
     let mut polls = 0;
     let deadline = start + Duration::from_millis(budget_ms);
     let mut f = Box::pin(ch.dial_happy_eyeballs(&addresses, Some(deadline), &mut error));
-    // Observe a fixed prefix. At 375ms all eight slots should be occupied
-    // for both loads; after 400ms the expired deadline affects launch order.
+    // Observe a fixed prefix. The eighth slot fills at 7/8 of the budget at the
+    // latest, and the deadline frees slots. Stay 1/16 away from both.
     let result = tokio::time::timeout(
-        Duration::from_millis(375),
+        Duration::from_millis(budget_ms * 15 / 16),
         poll_fn(|cx| {
             polls += 1;
             f.as_mut().poll(cx)
@@ -74,7 +74,7 @@ async fn one_run(n: usize, budget_ms: u64) -> (usize, usize, u128, u128) {
 #[tokio::test]
 async fn saturated_pool_does_not_repoll_expired_stagger() {
     for candidates in [8, 16] {
-        let (polls, started, elapsed_us, cpu_us) = one_run(candidates, 400).await;
+        let (polls, started, elapsed_us, cpu_us) = one_run(candidates, 1600).await;
         eprintln!(
             "DIAL candidates={candidates} polls={polls} sockets={started} elapsed_us={elapsed_us} cpu_us={cpu_us}"
         );
