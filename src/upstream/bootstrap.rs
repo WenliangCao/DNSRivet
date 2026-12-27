@@ -116,7 +116,9 @@ impl Slot {
             Ok((ips, ttl)) => {
                 let ips: Arc<[IpAddr]> = ips.into();
                 self.failure = None;
-                self.entry = (ttl != 0).then(|| Entry {
+                // With TTL 0 this entry is expired at once, so the next lookup
+                // queries again but still has a fallback during an outage.
+                self.entry = Some(Entry {
                     ips: ips.clone(),
                     expires: now + Duration::from_secs(ttl),
                 });
@@ -191,10 +193,16 @@ impl Bootstrap {
                     return Ok(ips);
                 }
                 let guard = refresh.lock_owned().await;
-                if let Plan::Answer(result) = self.plan(&key) {
-                    return result;
+                match self.plan(&key) {
+                    Plan::Answer(result) => return result,
+                    // Nothing was cached when this wait began, so these came
+                    // from the lookup it joined. Share them even with TTL 0
+                    // instead of queueing one lookup per waiter.
+                    Plan::Refresh {
+                        stale: Some(ips), ..
+                    } => return Ok(ips),
+                    Plan::Refresh { stale: None, .. } => guard,
                 }
-                guard
             }
         };
         let (active, retired) = tokio::sync::oneshot::channel();
@@ -1041,7 +1049,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn sign_bit_ttl_is_not_cached() {
+    async fn sign_bit_ttl_expires_at_once() {
         let srv = mock_udp_dns(|_, req| answer_with_ttl(req, 0x8000_0000)).await;
         let boot = Arc::new(Bootstrap::with_servers(vec![srv]));
         assert_eq!(
@@ -1052,7 +1060,62 @@ mod tests {
             [IpAddr::V4(V4)]
         );
         let slots = boot.slots.lock().unwrap();
-        assert!(slots[&("dns.example".into(), IpStack::V4)].entry.is_none());
+        let entry = slots[&("dns.example".into(), IpStack::V4)].entry.as_ref();
+        assert!(!entry.unwrap().is_fresh(ttl_now()));
+    }
+
+    #[tokio::test]
+    async fn zero_ttl_lookup_is_shared_by_concurrent_callers() {
+        let requests = Arc::new(AtomicUsize::new(0));
+        let count = requests.clone();
+        let sock = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let addr = sock.local_addr().unwrap();
+        tokio::spawn(async move {
+            let mut buf = [0u8; 512];
+            while let Ok((n, peer)) = sock.recv_from(&mut buf).await {
+                count.fetch_add(1, Ordering::Relaxed);
+                // Let every caller join the lookup before it completes.
+                tokio::time::sleep(Duration::from_millis(50)).await;
+                let _ = sock.send_to(&answer_with_ttl(&buf[..n], 0), peer).await;
+            }
+        });
+        let boot = Arc::new(Bootstrap::with_servers(vec![addr]));
+        let mut callers = tokio::task::JoinSet::new();
+        for _ in 0..20 {
+            let boot = boot.clone();
+            callers.spawn(async move { boot.resolve("dns.example", IpStack::V4).await });
+        }
+        while let Some(result) = callers.join_next().await {
+            assert_eq!(result.unwrap().unwrap().as_ref(), [IpAddr::V4(V4)]);
+        }
+        assert_eq!(requests.load(Ordering::Relaxed), 1);
+        boot.resolve("dns.example", IpStack::V4).await.unwrap();
+        assert_eq!(requests.load(Ordering::Relaxed), 2);
+    }
+
+    #[tokio::test]
+    async fn zero_ttl_addresses_remain_a_fallback_when_bootstrap_fails() {
+        let mut requests = 0;
+        let srv = mock_udp_dns(move |_, req| {
+            requests += 1;
+            if requests == 1 {
+                answer_with_ttl(req, 0)
+            } else {
+                rcode_answer(req, 2)
+            }
+        })
+        .await;
+        let boot = Arc::new(Bootstrap::with_servers(vec![srv]));
+        for _ in 0..2 {
+            assert_eq!(
+                boot.resolve("dns.example", IpStack::V4)
+                    .await
+                    .unwrap()
+                    .as_ref(),
+                [IpAddr::V4(V4)]
+            );
+        }
+        assert!(boot.has_active_failure("dns.example", IpStack::V4));
     }
 
     #[tokio::test]
@@ -1080,11 +1143,6 @@ mod tests {
             [IpAddr::V4(Ipv4Addr::new(192, 0, 2, 2))]
         );
         assert_eq!(requests.load(Ordering::Relaxed), 2);
-        assert!(
-            boot.slots.lock().unwrap()[&("dns.example".into(), IpStack::V4)]
-                .entry
-                .is_none()
-        );
     }
 
     #[tokio::test]
