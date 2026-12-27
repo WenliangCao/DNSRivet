@@ -700,6 +700,9 @@ impl Cache {
             return false;
         }
         let elapsed = now().saturating_sub(entry.aged_at).as_secs();
+        if elapsed < u64::from(entry.ttl) {
+            return false;
+        }
         let stale_limit = u64::from(entry.ttl) + u64::from(self.stale_ttl);
         if elapsed >= stale_limit {
             entries.lru.remove_at(bpos, slot);
@@ -1932,6 +1935,12 @@ mod tests {
                 .unwrap()
                 .aged_at;
             let mut out = Vec::new();
+            assert!(
+                !cache.get_stale_into_at(meta.as_key(), [0, 5], true, &mut out, || {
+                    start + Duration::from_secs(59)
+                }),
+                "{kind}: fresh entries must not be returned as stale"
+            );
             // Direct stale lookup on an untouched expired entry MUST enforce
             // eligibility itself (only default-route positive entries qualify).
             let got_direct = cache.get_stale_into_at(meta.as_key(), [0, 6], true, &mut out, || {

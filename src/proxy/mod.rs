@@ -1205,6 +1205,21 @@ impl Miss {
             ForwardDecision::Failed => None,
             ForwardDecision::FallbackNeeded => {
                 if let Some(meta) = &self.meta {
+                    let mut fresh = Vec::new();
+                    // A cached SERVFAIL is no answer. Stale data or the system
+                    // fallback can still resolve this query.
+                    if cached_reply(cache, meta, query, client_tcp, &mut fresh)
+                        && fresh[3] & 15 != 2
+                    {
+                        // The lookup already counted this query as a miss.
+                        if let Some(metrics) = metrics {
+                            Metrics::inc(&metrics.cache_coalesced);
+                        }
+                        return Some(crate::upstream::Answer {
+                            bytes: fresh,
+                            cacheable: false,
+                        });
+                    }
                     let mut stale = Vec::new();
                     if stale_reply(cache, meta, query, client_tcp, &mut stale) {
                         manager.mark_fallback_active();
@@ -2147,6 +2162,101 @@ mod tests {
             }
             let _ = sock.send_to(&resp, peer).await;
         }
+    }
+
+    #[tokio::test]
+    async fn a_late_timeout_must_not_extend_a_fresh_duplicate_answer() {
+        let peer = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
+        let config = crate::config::load_text(&format!(
+            "[upstream.0]\nendpoint = '{}'\ntimeout = 300\n",
+            peer.local_addr().unwrap()
+        ))
+        .unwrap()
+        .config;
+        let manager = Manager::new(config.upstreams, &[], vec![]).unwrap();
+        let mut cache = Cache::new(true, 2);
+        cache.stale_ttl = 300;
+        let metrics = Metrics::new();
+        let a = Bytes::from(named_a_query(1, &[b"fresh", b"test"]));
+        let b = named_a_query(2, &[b"fresh", b"test"]);
+        let first = lookup(&manager, &cache, &[], &a, false, &mut Vec::new()).unwrap();
+        let (late, fast) = tokio::join!(
+            first.forward_with_metrics(&manager, &cache, &a, false, Some(&metrics)),
+            async {
+                // Observe the first request without answering it. The duplicate
+                // can make progress independently once the fill grace expires.
+                tokio::time::timeout(Duration::from_secs(1), peer.recv_from(&mut [0; 512]))
+                    .await
+                    .unwrap()
+                    .unwrap();
+                let task = tokio::spawn(counting_responder(peer.clone(), 0, 1, Arc::default()));
+                let reply = resolve_query(&manager, &cache, &[], &b, false).await;
+                task.abort();
+                let _ = task.await;
+                reply
+            }
+        );
+        assert_eq!(&fast[..2], &[0, 2]);
+        assert_eq!(&late[..2], &[0, 1]);
+        let offset = a.len() + 6;
+        let ttl = |reply: &[u8]| u32::from_be_bytes(reply[offset..offset + 4].try_into().unwrap());
+        assert_eq!(ttl(&fast), 1);
+        let mut current = Vec::new();
+        assert!(lookup(&manager, &cache, &[], &a, false, &mut current).is_none());
+        assert_eq!(ttl(&current), 1);
+        assert_eq!(
+            (
+                ttl(&late),
+                metrics.snapshot().cache_stale_hits,
+                manager.fallback_active()
+            ),
+            (1, 0, false)
+        );
+        let stats = metrics.snapshot();
+        assert_eq!((stats.cache_hits, stats.cache_coalesced), (0, 1));
+    }
+
+    #[tokio::test]
+    async fn a_late_timeout_skips_a_cached_servfail_and_uses_the_system_fallback() {
+        let peer = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
+        let system = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
+        let config = crate::config::load_text(&format!(
+            "[upstream.0]\nendpoint = '{}'\ntimeout = 300\n",
+            peer.local_addr().unwrap()
+        ))
+        .unwrap()
+        .config;
+        let system_addr = system.local_addr().unwrap();
+        let manager = Manager::new(config.upstreams, &[], vec![system_addr]).unwrap();
+        let fallback = tokio::spawn(counting_responder(system, 0, 60, Arc::default()));
+        let mut cache = Cache::new(true, 2);
+        cache.stale_ttl = 300;
+        let a = Bytes::from(named_a_query(1, &[b"fresh", b"test"]));
+        let b = named_a_query(2, &[b"fresh", b"test"]);
+        let first = lookup(&manager, &cache, &[], &a, false, &mut Vec::new()).unwrap();
+        let (late, failed) = tokio::join!(first.forward(&manager, &cache, &a, false), async {
+            let mut buf = [0; 512];
+            // Leave the first request unanswered and fail its duplicate.
+            let (_, first_peer) = peer.recv_from(&mut buf).await.unwrap();
+            let fail_duplicate = async {
+                loop {
+                    let (n, from) = peer.recv_from(&mut buf).await.unwrap();
+                    if from != first_peer {
+                        buf[2..4].copy_from_slice(&[0x81, 0x82]);
+                        peer.send_to(&buf[..n], from).await.unwrap();
+                        break;
+                    }
+                }
+            };
+            tokio::join!(
+                resolve_query(&manager, &cache, &[], &b, false),
+                fail_duplicate
+            )
+            .0
+        });
+        fallback.abort();
+        assert_eq!(failed[3] & 15, 2);
+        assert_eq!((&late[..2], late[3] & 15), (&[0, 1][..], 0));
     }
 
     #[tokio::test]
