@@ -404,6 +404,9 @@ pub fn cache_policy(message: &[u8], query_type: u16) -> Option<CachePolicy> {
         return servfail_policy(message);
     }
     let records = response_ttls(message, query_type, message.len() <= 4096)?;
+    if !records.cacheable {
+        return None;
+    }
     let limit = records
         .negative
         .map_or(86_400, |soa| soa.min(MAX_NEGATIVE_TTL));
@@ -418,6 +421,9 @@ pub fn cache_policy(message: &[u8], query_type: u16) -> Option<CachePolicy> {
 }
 
 struct ResponseTtls {
+    /// Cache admission only. The TTL caps still apply to a rejected reply,
+    /// which is forwarded to the client and may be cached there.
+    cacheable: bool,
     // Packet expiry is independent of the first split reply's SOA cap.
     packet_ttl: u32,
     negative: Option<u32>,
@@ -440,12 +446,14 @@ fn response_ttls(message: &[u8], query_type: u16, collect_ttls: bool) -> Option<
     let authorities = read_u16(message, 8)? as usize;
     let additionals = read_u16(message, 10)? as usize;
     let mut offset = questions_end(message)?;
+    let query_class = read_u16(message, offset - 2)?;
     let mut packet_ttl = u32::MAX;
     let mut opt_offset = None;
     let mut soa_min: Option<u32> = None;
     let mut soa_offsets = Vec::new();
     let mut ttl_offsets = TtlOffsets::new();
     let mut has_requested_answer = false;
+    let mut cacheable = true;
 
     for index in 0..answers + authorities + additionals {
         let rr = parse_rr(message, offset)?;
@@ -464,12 +472,9 @@ fn response_ttls(message: &[u8], query_type: u16, collect_ttls: bool) -> Option<
                 packet_ttl = 0;
             }
         } else {
-            // Cache only IN records. OPT uses its own UDP payload class and is
-            // handled above, while CH/HS and other classes must never enter an
-            // IN query's cache entry.
-            if rr.class != 1 {
-                return None;
-            }
+            // The key holds the question's class, so another class must never
+            // enter that entry. OPT reuses this field and is handled above.
+            cacheable &= rr.class == query_class;
             packet_ttl = packet_ttl.min(rr.ttl);
             if collect_ttls && let Ok(off) = u16::try_from(rr.ttl_offset) {
                 ttl_offsets.push(off);
@@ -507,6 +512,7 @@ fn response_ttls(message: &[u8], query_type: u16, collect_ttls: bool) -> Option<
         None
     };
     Some(ResponseTtls {
+        cacheable,
         packet_ttl,
         negative,
         soa_offsets,
@@ -2305,12 +2311,75 @@ mod tests {
         assert_eq!(cache_ttl(&badvers, 1), None);
     }
 
+    fn record(owner: &[u8], kind: u16, class: u16, rdata: &[u8]) -> Vec<u8> {
+        let mut rr = owner.to_vec();
+        rr.extend_from_slice(&kind.to_be_bytes());
+        rr.extend_from_slice(&class.to_be_bytes());
+        rr.extend_from_slice(&300u32.to_be_bytes());
+        rr.extend_from_slice(&(rdata.len() as u16).to_be_bytes());
+        rr.extend_from_slice(rdata);
+        rr
+    }
+
+    /// A reply to `name` with the given QTYPE, QCLASS, RCODE and records.
+    fn reply(
+        name: &[u8],
+        (qtype, qclass, rcode): (u16, u16, u8),
+        answers: &[Vec<u8>],
+        authorities: &[Vec<u8>],
+    ) -> Vec<u8> {
+        let mut message = vec![0, 0, 0x81, 0x80 | rcode, 0, 1];
+        for count in [answers.len(), authorities.len(), 0] {
+            message.extend_from_slice(&(count as u16).to_be_bytes());
+        }
+        message.extend_from_slice(name);
+        message.extend_from_slice(&qtype.to_be_bytes());
+        message.extend_from_slice(&qclass.to_be_bytes());
+        for rr in answers.iter().chain(authorities) {
+            message.extend_from_slice(rr);
+        }
+        message
+    }
+
+    fn soa(owner: &[u8]) -> Vec<u8> {
+        let mut rdata = vec![0, 0];
+        for field in [1u32, 2, 3, 4, 60] {
+            rdata.extend_from_slice(&field.to_be_bytes());
+        }
+        record(owner, TYPE_SOA, 1, &rdata)
+    }
+
+    fn assert_fallback_ttl_is_capped(message: &[u8]) {
+        let mut capped = message.to_vec();
+        cap_all_ttls(&mut capped, 5);
+        assert_ne!(capped, message, "a rejected reply must still be capped");
+    }
+
     #[test]
-    fn cache_ttl_rejects_answers_from_a_different_rr_class() {
-        let mut other_class = positive_response(1, 300, false);
-        let answer_class = question(1, false).len() + 4;
-        other_class[answer_class..answer_class + 2].copy_from_slice(&3u16.to_be_bytes());
-        assert_eq!(cache_ttl(&other_class, 1), None);
+    fn cache_ttl_requires_records_of_the_question_class() {
+        let name = b"\x07version\x04bind\0";
+        for (qclass, class, expected) in [
+            (1, 1, Some(300)),
+            (3, 3, Some(300)),
+            (1, 3, None),
+            (3, 1, None),
+        ] {
+            let answers = [record(name, 16, class, b"\x011")];
+            let message = reply(name, (16, qclass, 0), &answers, &[]);
+            assert_eq!(cache_ttl(&message, 16), expected, "{qclass} {class}");
+            assert_fallback_ttl_is_capped(&message);
+        }
+
+        let mut authority = soa(b"\0");
+        assert_eq!(
+            cache_ttl(&reply(name, (16, 1, 0), &[], &[authority.clone()]), 16),
+            Some(60)
+        );
+        authority[4] = 3; // CLASS follows the root owner and TYPE.
+        assert_eq!(
+            cache_ttl(&reply(name, (16, 1, 0), &[], &[authority]), 16),
+            None
+        );
     }
 
     #[test]
