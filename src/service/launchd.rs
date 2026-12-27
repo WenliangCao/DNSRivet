@@ -312,6 +312,63 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "known defect: rollback tries to boot out an already unloaded job"]
+    fn rollback_can_register_the_old_config_after_bootstrap_exhaustion() {
+        use std::cell::Cell;
+
+        let replacement = Cell::new(false);
+        let mut loaded = true;
+        let mut failed_registrations = 0;
+        let mut old_registrations = 0;
+        let mut verifications = 0;
+        // Execute both production state machines. Inject only the external
+        // effects. Registration works again as soon as A is restored.
+        let message = super::super::restart_config_transaction(
+            b"A",
+            b"B",
+            |bytes| {
+                replacement.set(bytes == b"B");
+                Ok(())
+            },
+            || {
+                restart_with(
+                    true,
+                    |args, _| match args[0] {
+                        "bootout" if loaded => {
+                            loaded = false;
+                            Ok(())
+                        }
+                        "bootout" => Err("job is already unloaded".into()),
+                        "bootstrap" if replacement.get() => {
+                            failed_registrations += 1;
+                            Err("registration temporarily unavailable".into())
+                        }
+                        "bootstrap" => {
+                            old_registrations += 1;
+                            loaded = true;
+                            Ok(())
+                        }
+                        other => panic!("unexpected launchctl command {other}"),
+                    },
+                    |_| {},
+                )
+            },
+            || {
+                verifications += 1;
+                Ok(())
+            },
+        )
+        .unwrap_err();
+        assert_eq!(failed_registrations, BOOTSTRAP_ATTEMPTS);
+        assert!(!replacement.get());
+        assert_eq!(
+            (loaded, old_registrations, verifications),
+            (true, 1, 1),
+            "{message}"
+        );
+    }
+
+    #[test]
     fn restart_falls_back_to_kickstart_without_a_plist() {
         let (result, calls, pauses) = scripted_restart(false, vec![]);
         assert!(result.is_ok());
