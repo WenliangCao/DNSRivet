@@ -85,6 +85,9 @@ pub fn check_response(bytes: &[u8]) -> Result<(), &'static str> {
         }
         offset = rr.end;
     }
+    if offset != bytes.len() {
+        return Err("trailing data");
+    }
 
     match rcode {
         0 => {}
