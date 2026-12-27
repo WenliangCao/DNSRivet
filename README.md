@@ -52,7 +52,10 @@ Available as a [preview build](#preview-builds). Changes since 0.4.3:
 - Add opt-in `vpn_split_dns`, `nat64_discovery` and `split_negative_ttl`.
 - Cache only replies that answer their question.
 - Restore the previous configuration after a failed `restart --config` even if
-  launchd refused to register the new one.
+  launchd refused to register the new one. Reject an invalid configuration
+  before replacing the installed executable.
+- Notice DNS settings that another program changes while the takeover is being
+  checked. Such a change used to stay until the next change of network settings.
 - Match the real parent suffix of DNS-SD names containing literal dots, including
   during VPN route changes and cache invalidation.
 - Expire a cached reply with its shortest ordinary record in any section.
@@ -201,7 +204,7 @@ preserving its configuration and DNS backup. If the restart or DNS probe fails
 
 ### Preview builds
 
-Preview versions such as `0.5.0-preview.1` are marked **Pre-release** on the
+Preview versions such as `0.5.0-preview.2` are marked **Pre-release** on the
 [releases page](https://github.com/WenliangCao/DNSRivet/releases). They are
 signed and notarized like stable versions, but have had less testing. The
 "latest release" link and Homebrew always stay on the stable version.
@@ -674,7 +677,10 @@ DNSRivet 是一个以 Rust 编写的小型单进程 DNS 守护程序。它接收
 - 所有配置上游都无响应时，缓存应答过期后最多还能使用 300 秒（`serve_stale_ttl`，设为 `0` 可关闭）。
 - 新增可选配置 `vpn_split_dns`、`nat64_discovery` 和 `split_negative_ttl`。
 - 只缓存确实回答了查询的应答。
-- `restart --config` 失败时，即使 launchd 拒绝注册新任务，也会恢复原配置。
+- `restart --config` 失败时，即使 launchd 拒绝注册新任务，也会恢复原配置。配置无效时
+  先报错，不再替换已安装的程序。
+- 检查接管状态期间，如果其他程序改写了 DNS，也能发现并修复。此前这类改写会保留到
+  下一次网络设置变化。
 - DNS-SD 实例名中含有字面点号时，按真实父域分流，VPN 路由变化与缓存失效使用同一规则。
 - 各区段中最短的普通记录 TTL 决定整包缓存寿命。带 EDNS 选项的应答仅供当前请求使用。
 - DoH 和 DoH3 在首次应答前从 TTL 中扣除 HTTP `Age`。HTTP/2 按帧归还接收额度，
@@ -805,7 +811,7 @@ sudo dnsrivet start \
 
 ### 安装预览版
 
-`0.5.0-preview.1` 这类预览版在 [Releases 页面](https://github.com/WenliangCao/DNSRivet/releases)
+`0.5.0-preview.2` 这类预览版在 [Releases 页面](https://github.com/WenliangCao/DNSRivet/releases)
 标为 **Pre-release**。预览版与正式版一样经过签名和公证，但测试时间较短。
 “latest release” 链接和 Homebrew 始终指向正式版。
 
