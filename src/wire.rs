@@ -490,6 +490,9 @@ fn response_ttls(message: &[u8], query_type: u16, collect_ttls: bool) -> Option<
     if offset != message.len() {
         return None;
     }
+    if rcode == 3 && has_requested_answer {
+        return None;
+    }
 
     let negative = if rcode == 3 || (soa_min.is_some() && !has_requested_answer) {
         Some(soa_min?)
@@ -1617,6 +1620,31 @@ mod tests {
                 assert_eq!(signed, original);
             }
         }
+    }
+
+    #[test]
+    fn nxdomain_rejects_requested_positive_answers_but_keeps_cname_aliases() {
+        fn answer(owner: &[u8], kind: u16, ttl: u32, rdata: &[u8]) -> Vec<u8> {
+            let mut rr = owner.to_vec();
+            rr.extend_from_slice(&kind.to_be_bytes());
+            rr.extend_from_slice(&[0, 1]);
+            rr.extend_from_slice(&ttl.to_be_bytes());
+            rr.extend_from_slice(&(rdata.len() as u16).to_be_bytes());
+            rr.extend_from_slice(rdata);
+            rr
+        }
+
+        let qend = question(1, false).len();
+        let mut contradictory = negative_response(300, 120);
+        contradictory[6..8].copy_from_slice(&1u16.to_be_bytes());
+        contradictory.splice(qend..qend, answer(b"\xc0\x0c", 1, 300, &[192, 0, 2, 9]));
+        assert_eq!(cache_ttl(&contradictory, 1), None);
+
+        let mut cname = negative_response(300, 120);
+        cname[6..8].copy_from_slice(&1u16.to_be_bytes());
+        let target = b"\x06target\x04test\0";
+        cname.splice(qend..qend, answer(b"\xc0\x0c", 5, 300, target));
+        assert_eq!(cache_ttl(&cname, 1), Some(120));
     }
 
     #[test]
