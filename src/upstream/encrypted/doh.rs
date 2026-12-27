@@ -370,6 +370,29 @@ fn age_seconds(headers: &HeaderMap) -> u64 {
 mod tests {
     use super::*;
 
+    #[test]
+    fn doh_query_with_empty_path_keeps_the_query_in_the_post_target() {
+        for (port, path) in [(443, "/?profile=work"), (444, "/?profile=work")] {
+            let upstream = Upstream {
+                name: "resolver".into(),
+                proto: Proto::Doh,
+                host: "resolver.test".into(),
+                port,
+                path: path.into(),
+                bootstrap_ip: None,
+                timeout_ms: 5000,
+                ip_stack: crate::config::IpStack::Both,
+            };
+            let uri = build_uri(&upstream).unwrap();
+            let request = post_request(&uri, Version::HTTP_2, 13).unwrap();
+            assert_eq!(request.uri().path_and_query().unwrap().as_str(), path);
+            assert_eq!(
+                request.uri().authority().unwrap().port_u16(),
+                (port != 443).then_some(port)
+            );
+        }
+    }
+
     fn collect_response(parts: &Parts, chunks: &[&[u8]]) -> Result<Vec<u8>, SendFailure> {
         let (expected_len, age) = check_response_headers(parts)?;
         let mut bytes = Vec::with_capacity(expected_len.unwrap_or(0).min(4096));

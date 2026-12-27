@@ -652,7 +652,8 @@ fn parse_upstream(
 
     // Split host[:port] and, for DoH/DoH3, the URL path.
     let (hostport, path) = if matches!(proto, Proto::Doh | Proto::Doh3) {
-        let (hostport, path) = rest.split_at(rest.find('/').unwrap_or(rest.len()));
+        let path_start = rest.find(['/', '?']);
+        let (hostport, path) = rest.split_at(path_start.unwrap_or(rest.len()));
         let path = if path.is_empty() || path == "/" {
             if scheme.is_none() {
                 warnings.push(format!(
@@ -662,7 +663,11 @@ fn parse_upstream(
             }
             "/dns-query".to_string()
         } else {
-            path.to_string()
+            if path.starts_with('?') {
+                format!("/{path}")
+            } else {
+                path.to_string()
+            }
         };
         (hostport, path)
     } else {
@@ -798,6 +803,51 @@ mod tests {
         assert_eq!(upstream.host, "dns.example");
         assert_eq!(upstream.port, 443);
         assert_eq!(upstream.path, "/dns-query");
+    }
+
+    #[test]
+    fn doh_query_after_authority_gets_an_empty_path_prefix() {
+        for (endpoint, expected_host, expected_port, expected_path, protocol) in [
+            (
+                "https://resolver.test?profile=work",
+                "resolver.test",
+                443,
+                "/?profile=work",
+                Proto::Doh,
+            ),
+            (
+                "https://resolver.test:444?profile=work",
+                "resolver.test",
+                444,
+                "/?profile=work",
+                Proto::Doh,
+            ),
+            (
+                "https://resolver.test/?profile=work",
+                "resolver.test",
+                443,
+                "/?profile=work",
+                Proto::Doh,
+            ),
+            (
+                "h3://resolver.test?profile=work",
+                "resolver.test",
+                443,
+                "/?profile=work",
+                Proto::Doh3,
+            ),
+        ] {
+            let loaded = load_text(&format!(
+                "[upstream.0]\ntype = \"{}\"\nendpoint = \"{endpoint}\"\n",
+                protocol.as_str()
+            ))
+            .unwrap_or_else(|error| panic!("{endpoint}: {error}"));
+            let upstream = &loaded.config.upstreams[0];
+            assert_eq!(upstream.host, expected_host);
+            assert_eq!(upstream.port, expected_port);
+            assert_eq!(upstream.path, expected_path);
+            assert_eq!(upstream.proto, protocol);
+        }
     }
 
     #[test]
