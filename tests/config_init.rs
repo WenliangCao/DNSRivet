@@ -44,6 +44,25 @@ impl Drop for TestDirectory {
 }
 
 #[test]
+#[ignore = "known defect: config init reports unrelated flags for control options"]
+fn config_init_identifies_the_rejected_control_option() {
+    let directory = TestDirectory::new();
+    for args in [
+        &["--json"][..],
+        &["--socket", "test.sock"],
+        &["--control-socket", "test.sock"],
+    ] {
+        let output = directory.init(args);
+        assert_eq!(output.status.code(), Some(2));
+        assert!(!directory.0.join("dnsrivet.toml").exists());
+        let stderr = String::from_utf8(output.stderr).unwrap();
+        // The general help printed below the error lists all options.
+        let reason = stderr.lines().next().unwrap();
+        assert!(reason.contains(args[0]), "{args:?} produced {reason:?}");
+    }
+}
+
+#[test]
 fn default_relative_output_is_private_valid_and_requires_force_to_replace() {
     let directory = TestDirectory::new();
     let output = directory.init(&[]);
