@@ -1,3 +1,5 @@
+#![allow(clippy::disallowed_methods)]
+
 use std::os::unix::fs::{PermissionsExt, symlink};
 use std::path::PathBuf;
 use std::process::{Command, Output};
@@ -251,6 +253,7 @@ fn config_errors_omit_endpoint_credentials_and_toml_source() {
         "endpoint = 'resolver.example/private-id?key=secret'",
         "endpoint = 'https://user:secret@resolver.example/profile'",
         "endpoint = 'https://resolver.example/private-id?key=secret",
+        "endpoint = 'resolver.example/private-id?key=secret",
         "endpoint = ['resolver.example/secret']",
         "endpoint = 'resolver.example/secret'\ntype = 'dot'",
     ] {

@@ -1,7 +1,7 @@
 # DNSRivet verification
 
 Run these checks on macOS with Python 3.11 or later and the locked Rust
-dependencies. The runner verifies huacnlee/cargo before every Cargo test.
+dependencies. The runner requires huacnlee/cargo, except on GitHub Actions.
 The Python dependency is only needed for the arithmetic proof. Install it
 in a virtual environment. The recorded solver version is Z3 4.15.4.
 
@@ -21,7 +21,7 @@ output. No privileged networking or system DNS changes are required.
 | [Cache](../.agents/skills/verify-dnsrivet-cache/SKILL.md) | proxy/cache | 720 ownership traces, 576 transitions, 7,986 timing traces, 1,200 reply comparisons, 2,187 ArenaLru sequences + wrap-around collisions |
 | [Proxy](../.agents/skills/verify-dnsrivet-proxy/SKILL.md) | proxy/mod | 65,536 length fields, every short-read/write cut, batched miss-write permit retention |
 | [DNS](../.agents/skills/verify-dnsrivet-wire/SKILL.md) | wire | 11,264 question comparisons, 4,665 route cases, 6,220 SuffixTable cases, 84 TTL offset aging cases, 1,197 encrypted query validation cases |
-| [Probe](../.agents/skills/verify-dnsrivet-probe/SKILL.md) | probe | 41,371 ordered A/CNAME replies |
+| [Probe](../.agents/skills/verify-dnsrivet-probe/SKILL.md) | probe | 41,371 ordered A/CNAME replies, 27,931 replies read by the probe, bootstrap and cache |
 | [Admission](../.agents/skills/verify-dnsrivet-upstream/SKILL.md) | upstream/mod | 768 saturated dispatches and 16 storage traces |
 | [UDP](../.agents/skills/verify-dnsrivet-upstream/SKILL.md) | upstream/legacy | Two questions, two address families, two binding modes, shared immutable query storage and vectored payload bytes |
 | [Bootstrap](../.agents/skills/verify-dnsrivet-upstream/SKILL.md) | upstream/bootstrap | 21,846 candidate lists and four reset schedules |
@@ -31,8 +31,8 @@ output. No privileged networking or system DNS changes are required.
 | [DoQ](../.agents/skills/verify-dnsrivet-upstream/SKILL.md) | upstream/encrypted/doq | Loopback short-response `STOP_SENDING(0x2)` check and single-connection reuse |
 | [Restore](../.agents/skills/verify-dnsrivet-restore/SKILL.md) | osdns/macos | 500 inventory and fault combinations |
 
-The primary correctness evidence comes from the 33 production Rust verification
-properties (with 33 negative-control mutations in `verification/check.py`) that
+The primary correctness evidence comes from the 34 production Rust verification
+properties (with 34 negative-control mutations in `verification/check.py`) that
 run directly against production functions. Socket, Tokio and file tests cover
 selected schedules. The seven standalone Z3 checks in `verification/invariants.py`
 check mathematical integer and 16-bit bitvector equations with satisfiable

@@ -251,6 +251,11 @@ impl Manager {
         })
     }
 
+    #[cfg(test)]
+    pub fn route_updates(&self) -> watch::Receiver<u64> {
+        self.route_epoch.subscribe()
+    }
+
     pub fn system_updates(&self) -> watch::Receiver<Vec<SocketAddr>> {
         self.system_fallback.subscribe()
     }
@@ -827,6 +832,7 @@ mod tests {
             "[::ffff:127.0.0.1]:53",
             "0.0.0.0:53",
             "192.0.2.1:5354",
+            "[::ffff:192.0.2.1]:5354",
         ] {
             assert!(is_self_address(addr.parse().unwrap(), &listeners), "{addr}");
         }
@@ -2008,5 +2014,49 @@ mod tests {
             "cold encrypted primary must keep full 300ms handshake margin; hedged in {cold_hedge:?}"
         );
         backup2_task.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn losing_the_last_permit_between_upstreams_never_reaches_system_dns() {
+        let silent = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let system = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let addr = silent.local_addr().unwrap();
+        let manager = Manager::new(
+            vec![
+                test_upstream("first", addr, 50),
+                test_upstream("second", addr, 50),
+            ],
+            &[],
+            vec![system.local_addr().unwrap()],
+        )
+        .unwrap();
+        let _others = manager
+            .attempts
+            .acquire_many((MAX_ATTEMPTS - 1) as u32)
+            .await
+            .unwrap();
+        // Another query takes the permit as soon as the first upstream times out.
+        let rival = manager.attempts.clone();
+        let query = labeled_query(1);
+        let forward = manager.forward_answer(&query, false);
+        tokio::pin!(forward);
+        assert!(futures_pending(&mut forward).await);
+        let rival = tokio::spawn(async move { rival.acquire_owned().await.unwrap() });
+        assert!(forward.await.is_none(), "overload must fail closed");
+        drop(rival.await.unwrap());
+        assert_eq!(
+            system.try_recv(&mut [0; 512]).unwrap_err().kind(),
+            std::io::ErrorKind::WouldBlock,
+            "an untried upstream has not failed"
+        );
+        assert_eq!(manager.system_fallback_queries(), 0);
+    }
+
+    /// Poll once and report whether the future is still waiting.
+    async fn futures_pending<F: Future + Unpin>(future: &mut F) -> bool {
+        std::future::poll_fn(|cx| {
+            std::task::Poll::Ready(std::pin::Pin::new(&mut *future).poll(cx).is_pending())
+        })
+        .await
     }
 }

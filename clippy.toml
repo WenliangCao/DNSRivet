@@ -1,0 +1,13 @@
+# One thread runs every DNS query. These calls stop all of them at once, or ask
+# the system resolver, which is DNSRivet itself. Command-line and restoration
+# modules, which run outside the reactor, opt out where they are declared.
+disallowed-methods = [
+    { path = "std::process::Command::output", reason = "blocks the reactor: use spawn_blocking" },
+    { path = "std::process::Command::status", reason = "blocks the reactor: use spawn_blocking" },
+    { path = "std::process::Command::spawn", reason = "blocks the reactor: use spawn_blocking" },
+    { path = "std::thread::sleep", reason = "blocks the reactor: use tokio::time::sleep" },
+    { path = "std::fs::File::lock", reason = "blocks the reactor: use try_lock" },
+    { path = "dnsrivet::osdns::lock::FsLock::acquire", reason = "waits for another process: use try_acquire" },
+    { path = "std::net::ToSocketAddrs::to_socket_addrs", reason = "loops back into this resolver: use upstream::bootstrap" },
+    { path = "tokio::net::lookup_host", reason = "loops back into this resolver: use upstream::bootstrap" },
+]

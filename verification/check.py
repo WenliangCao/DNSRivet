@@ -1,5 +1,6 @@
 """Check that each verification property detects a broken production operation."""
 import argparse
+import os
 from pathlib import Path
 import shutil
 import subprocess
@@ -53,6 +54,8 @@ CONTROLS = {
     },
     'probe': {
         'alias_conflicts': ('&& previous != answer', '&& false'),
+        'answer_readers_agree': ('Answer::Alias(target) => owner = target,',
+                                 'Answer::Alias(_) => return Err("alias"),'),
     },
     'upstream/mod': {
         'request_storage': ('query.clone()', 'Bytes::copy_from_slice(query)'),
@@ -96,7 +99,7 @@ CONTROLS = {
 
 def run(root, names, broken=False):
     version = subprocess.check_output(['cargo', '-V'], cwd=root, text=True)
-    if 'huacnlee/cargo' not in version:
+    if 'huacnlee/cargo' not in version and 'GITHUB_ACTIONS' not in os.environ:
         raise SystemExit(f'expected huacnlee/cargo, got {version}')
     pattern = names[0] if len(names) == 1 else 'verify_'
     if len({name.rsplit('::', 1)[0] for name in names}) == 1 and len(names) > 1:
@@ -160,7 +163,7 @@ def main():
     source = scratch / 'src'
     source.mkdir()
     try:
-        for file in ['Cargo.toml', 'Cargo.lock']:
+        for file in ['Cargo.toml', 'Cargo.lock', 'example.config.toml']:
             shutil.copyfile(ROOT / file, scratch / file)
         shutil.copytree(ROOT / 'src', source, dirs_exist_ok=True)
         for name, (file, old, new) in edits.items():
@@ -173,7 +176,7 @@ def main():
         run(scratch, names)
     finally:
         shutil.rmtree(source)
-        for file in ['Cargo.toml', 'Cargo.lock']:
+        for file in ['Cargo.toml', 'Cargo.lock', 'example.config.toml']:
             (scratch / file).unlink(missing_ok=True)
 
 

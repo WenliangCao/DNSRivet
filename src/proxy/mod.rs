@@ -6,7 +6,9 @@ mod network;
 
 pub(crate) use network::Route;
 
-use crate::config::{Config, SplitRule, SplitTarget};
+#[cfg(test)]
+use crate::config::SplitRule;
+use crate::config::{Config, SplitRules, SplitTarget};
 use crate::control::{self, Controller, StatusSnapshot};
 use crate::metrics::Metrics;
 use crate::osdns::ScopedRoute;
@@ -101,13 +103,11 @@ pub async fn serve(
     let mut cache = Cache::new(config.service.cache_enable, config.service.cache_size);
     cache.split_negative_ttl = config.service.split_negative_ttl;
     cache.stale_ttl = config.service.serve_stale_ttl;
-    let rule_index = wire::SuffixTable::new(&config.split_dns);
     let resolver = Arc::new(Resolver {
         manager: Arc::new(manager),
         cache,
         flush,
-        rules: config.split_dns,
-        rule_index,
+        rules: SplitRules::new(config.split_dns),
         inflight: Arc::new(Semaphore::new(MAX_INFLIGHT)),
         metrics: Arc::new(Metrics::new()),
         managed,
@@ -371,8 +371,7 @@ struct Resolver {
     flush: Arc<tokio::sync::Notify>,
     manager: Arc<Manager>,
     cache: Cache,
-    rules: Vec<SplitRule>,
-    rule_index: wire::SuffixTable,
+    rules: SplitRules,
     inflight: Arc<Semaphore>,
     metrics: Arc<Metrics>,
     managed: bool,
@@ -434,6 +433,13 @@ impl Resolver {
         }
     }
 
+    /// Retire everything learned on the previous network.
+    fn leave_network(&self) {
+        self.manager.set_system_fallback(Vec::new());
+        self.manager.notify_route_change();
+        self.route_changed();
+    }
+
     fn route_changed(&self) {
         self.cache.invalidate();
         if !self.rules.is_empty() {
@@ -473,17 +479,10 @@ async fn udp_loop(sock: Arc<UdpSocket>, resolver: Arc<Resolver>) {
             }
             Metrics::inc(&resolver.metrics.queries_udp);
             let query = &buf[..n];
-            let Resolver {
-                cache,
-                rules,
-                rule_index,
-                ..
-            } = &*resolver;
             let miss = lookup_indexed(
                 &resolver.manager,
-                cache,
-                rules,
-                Some(rule_index),
+                &resolver.cache,
+                &resolver.rules,
                 query,
                 false,
                 &mut response,
@@ -684,7 +683,6 @@ async fn serve_tcp(
             &resolver.manager,
             &resolver.cache,
             &resolver.rules,
-            Some(&resolver.rule_index),
             query,
             true,
             response,
@@ -892,17 +890,23 @@ fn lookup(
     client_tcp: bool,
     response: &mut Vec<u8>,
 ) -> Option<Miss> {
+    let rules = SplitRules::new(rules.to_vec());
+    let metrics = Metrics::new();
     lookup_indexed(
-        manager, cache, rules, None, query, client_tcp, response, None,
+        manager,
+        cache,
+        &rules,
+        query,
+        client_tcp,
+        response,
+        Some(&metrics),
     )
 }
 
-#[allow(clippy::too_many_arguments)]
 fn lookup_indexed(
     manager: &Manager,
     cache: &Cache,
-    rules: &[SplitRule],
-    rule_index: Option<&wire::SuffixTable>,
+    rules: &SplitRules,
     query: &[u8],
     client_tcp: bool,
     response: &mut Vec<u8>,
@@ -943,14 +947,11 @@ fn lookup_indexed(
     let parsed_meta = cache.query_meta(query);
     let target = if let Some(parsed) = &parsed_meta {
         let qname = parsed.qname();
-        if let Some(i) = rule_index.map_or_else(
-            || wire::match_qname_suffix(qname, rules),
-            |table| table.match_qname(qname),
-        ) {
+        if let Some(target) = rules.match_qname(qname) {
             if let Some(m) = metrics {
                 Metrics::inc(&m.split_manual);
             }
-            Destination::Manual(rules[i].target)
+            Destination::Manual(target)
         } else if let Some(active) = &manager.scoped {
             match scoped_route_for_qname(query, qname, &active.borrow()) {
                 Ok(Some(route)) => {
@@ -971,14 +972,11 @@ fn lookup_indexed(
         } else {
             Destination::Default
         }
-    } else if let Some(i) = rule_index.map_or_else(
-        || wire::match_domain_suffix(query, rules),
-        |table| table.match_query(query),
-    ) {
+    } else if let Some(target) = rules.match_query(query) {
         if let Some(m) = metrics {
             Metrics::inc(&m.split_manual);
         }
-        Destination::Manual(rules[i].target)
+        Destination::Manual(target)
     } else if let Some(active) = &manager.scoped {
         match scoped_route(query, &active.borrow()) {
             Ok(Some(route)) => {
@@ -1355,8 +1353,7 @@ mod tests {
             flush: Arc::new(tokio::sync::Notify::new()),
             manager,
             cache,
-            rules: vec![],
-            rule_index: wire::SuffixTable::new(&[] as &[&str]),
+            rules: SplitRules::new(vec![]),
             inflight,
             metrics: Arc::new(Metrics::new()),
             managed: false,
@@ -2283,8 +2280,7 @@ mod tests {
         let mut resolver =
             test_resolver(manager, Cache::new(true, 64), Arc::new(Semaphore::new(64)));
         let r = Arc::get_mut(&mut resolver).unwrap();
-        r.rules = config.split_dns;
-        r.rule_index = wire::SuffixTable::new(&r.rules);
+        r.rules = SplitRules::new(config.split_dns);
 
         // A slice reader delivers all frames in a single read. No timer or TCP
         // segmentation can move the 33rd frame to a later batch.
@@ -2333,8 +2329,7 @@ mod tests {
             let permits = Arc::new(Semaphore::new(1));
             let mut resolver = test_resolver(manager, Cache::new(true, 64), permits.clone());
             let r = Arc::get_mut(&mut resolver).unwrap();
-            r.rules = config.split_dns;
-            r.rule_index = wire::SuffixTable::new(&r.rules);
+            r.rules = SplitRules::new(config.split_dns);
 
             let held = permits.acquire_owned().await.unwrap();
             let mut input = Vec::new();
@@ -2532,6 +2527,7 @@ mod tests {
             target: SplitTarget::Upstream(0),
         }];
         for rules in [&[][..], &split] {
+            let rules = SplitRules::new(rules.to_vec());
             let cache = Cache::new(true, 2);
             let metrics = Metrics::new();
             let ask = async |manager: &Manager, id, label: &[u8]| {
@@ -2540,8 +2536,7 @@ mod tests {
                 let miss = lookup_indexed(
                     manager,
                     &cache,
-                    rules,
-                    None,
+                    &rules,
                     &query,
                     false,
                     &mut response,
@@ -2701,10 +2696,10 @@ mod tests {
 
         // An explicit upstream stays in force across system and VPN updates.
         let r = Arc::get_mut(&mut r).unwrap();
-        r.rules.push(SplitRule {
+        r.rules = SplitRules::new(vec![SplitRule {
             suffix: "corp".into(),
             target: SplitTarget::Upstream(0),
-        });
+        }]);
         let miss = lookup(
             &r.manager,
             &r.cache,
@@ -2917,13 +2912,12 @@ mod tests {
         ))
         .unwrap()
         .config;
-        let rule_index = wire::SuffixTable::new(&config.split_dns);
+        let mut rules = config.split_dns;
         let mut resolver = Resolver {
             flush: Arc::new(tokio::sync::Notify::new()),
             manager: Arc::new(Manager::new(config.upstreams, &[], vec![]).unwrap()),
             cache: Cache::new(true, 4),
-            rules: config.split_dns,
-            rule_index,
+            rules: SplitRules::new(rules.clone()),
             inflight: Arc::new(Semaphore::new(1)),
             metrics: Arc::new(Metrics::new()),
             managed: false,
@@ -2944,10 +2938,11 @@ mod tests {
                 .is_err()
         );
 
-        resolver.rules.push(SplitRule {
+        rules.push(SplitRule {
             suffix: "lan".into(),
             target: SplitTarget::System,
         });
+        resolver.rules = SplitRules::new(rules);
         resolver.update_system(vec![]);
         tokio::time::timeout(Duration::from_secs(1), resolver.flush.notified())
             .await
@@ -2958,6 +2953,45 @@ mod tests {
         assert_eq!(ask(&resolver).await[3] & 15, 0);
         assert_eq!(hits.load(Ordering::Relaxed), 2);
         task.abort();
+    }
+
+    /// Uncacheable queries take a separate path through `lookup_indexed`. It must
+    /// not send an internal name to the public upstream.
+    #[test]
+    fn uncacheable_queries_take_the_same_route() {
+        let route = crate::osdns::ScopedRoute {
+            suffix: "vpn".into(),
+            interface: None,
+            servers: vec!["192.0.2.53:53".parse().unwrap()],
+        };
+        let mut manager = Manager::new(vec![], &[], vec![]).unwrap();
+        manager.scoped = Some(tokio::sync::watch::Sender::new(vec![route.clone()]));
+        let rules = [SplitRule {
+            suffix: "corp".into(),
+            target: SplitTarget::Upstream(0),
+        }];
+        for (zone, expected) in [
+            (&b"corp"[..], Destination::Manual(SplitTarget::Upstream(0))),
+            (b"vpn", Destination::Scoped(Box::new(route))),
+            (b"test", Destination::Default),
+        ] {
+            let plain = named_a_query(1, &[b"Host", zone]);
+            let mut iterative = plain.clone();
+            iterative[2] = 0;
+            let mut cookie = plain.clone();
+            cookie[11] = 1;
+            cookie.extend_from_slice(&[0, 0, 41, 4, 208, 0, 0, 0, 0, 0, 12, 0, 10, 0, 8]);
+            cookie.extend_from_slice(&[7; 8]);
+            for (query, cacheable) in [(&plain, true), (&iterative, false), (&cookie, false)] {
+                assert_eq!(wire::parse_query_meta(query).is_some(), cacheable);
+                for enabled in [true, false] {
+                    let cache = Cache::new(enabled, 4);
+                    let miss = lookup(&manager, &cache, &rules, query, false, &mut Vec::new());
+                    let miss = miss.unwrap();
+                    assert_eq!(miss.target, expected, "{query:?} {enabled}");
+                }
+            }
+        }
     }
 
     #[tokio::test]
@@ -3233,5 +3267,26 @@ mod tests {
 
         p_task.abort();
         sys_task.abort();
+    }
+
+    #[tokio::test]
+    async fn leaving_a_network_retires_its_resolvers_connections_and_answers() {
+        let system = "192.0.2.53:53".parse().unwrap();
+        let resolver = test_resolver(
+            Arc::new(Manager::new(vec![], &[], vec![system]).unwrap()),
+            Cache::new(true, 4),
+            Arc::new(Semaphore::new(1)),
+        );
+        let system = resolver.manager.system_updates();
+        let epoch = resolver.manager.route_updates();
+        let generations = (
+            resolver.cache.generation(),
+            resolver.cache.route_generation(),
+        );
+        resolver.leave_network();
+        assert!(system.borrow().is_empty(), "the old network's resolver");
+        assert!(epoch.has_changed().unwrap(), "in-flight queries");
+        assert_ne!(resolver.cache.generation(), generations.0);
+        assert_ne!(resolver.cache.route_generation(), generations.1);
     }
 }

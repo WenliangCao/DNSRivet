@@ -38,6 +38,7 @@ type = "doh"
 endpoint = "https://resolver.example/dns-query"
 bootstrap_ip = ""
 timeout = 5000
+# ip_stack = "both" # both | v4 | v6
 
 [upstream.1]
 name = "DoT fallback"
