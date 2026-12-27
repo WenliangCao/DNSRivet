@@ -2137,6 +2137,108 @@ mod tests {
     }
 
     #[tokio::test]
+    #[ignore = "known defect: a late timeout marks a concurrent fresh fill stale"]
+    async fn a_late_timeout_must_not_extend_a_fresh_duplicate_answer() {
+        let peer = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
+        let config = crate::config::load_text(&format!(
+            "[upstream.0]\nendpoint = '{}'\ntimeout = 300\n",
+            peer.local_addr().unwrap()
+        ))
+        .unwrap()
+        .config;
+        let manager = Manager::new(config.upstreams, &[], vec![]).unwrap();
+        let mut cache = Cache::new(true, 2);
+        cache.stale_ttl = 300;
+        let metrics = Metrics::new();
+        let a = Bytes::from(named_a_query(1, &[b"fresh", b"test"]));
+        let b = named_a_query(2, &[b"fresh", b"test"]);
+        let first = lookup(&manager, &cache, &[], &a, false, &mut Vec::new()).unwrap();
+        let (late, fast) = tokio::join!(
+            first.forward_with_metrics(&manager, &cache, &a, false, Some(&metrics)),
+            async {
+                // Observe the first request without answering it. The duplicate
+                // can make progress independently once the fill grace expires.
+                tokio::time::timeout(Duration::from_secs(1), peer.recv_from(&mut [0; 512]))
+                    .await
+                    .unwrap()
+                    .unwrap();
+                let task = tokio::spawn(counting_responder(peer.clone(), 0, 1, Arc::default()));
+                let reply = resolve_query(&manager, &cache, &[], &b, false).await;
+                task.abort();
+                let _ = task.await;
+                reply
+            }
+        );
+        assert_eq!(&fast[..2], &[0, 2]);
+        assert_eq!(&late[..2], &[0, 1]);
+        let offset = a.len() + 6;
+        let ttl = |reply: &[u8]| u32::from_be_bytes(reply[offset..offset + 4].try_into().unwrap());
+        assert_eq!(ttl(&fast), 1);
+        let mut current = Vec::new();
+        assert!(lookup(&manager, &cache, &[], &a, false, &mut current).is_none());
+        assert_eq!(ttl(&current), 1);
+        assert_eq!(
+            (
+                ttl(&late),
+                metrics.snapshot().cache_stale_hits,
+                manager.fallback_active()
+            ),
+            (1, 0, false)
+        );
+    }
+
+    #[tokio::test]
+    #[ignore = "known defect: retrying a buffered miss counts one TCP request twice"]
+    async fn tcp_pipeline_counts_each_consumed_frame_once() {
+        let socket = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
+        let config = crate::config::load_text(&format!(
+            "[upstream.0]\nendpoint = '{}'\n[split_dns]\n'test' = 'upstream.0'\n",
+            socket.local_addr().unwrap()
+        ))
+        .unwrap()
+        .config;
+        let manager = Arc::new(Manager::new(config.upstreams, &[], vec![]).unwrap());
+        let count = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let peer = tokio::spawn(counting_responder(socket, 0, 60, count.clone()));
+        let mut resolver =
+            test_resolver(manager, Cache::new(true, 64), Arc::new(Semaphore::new(64)));
+        let r = Arc::get_mut(&mut resolver).unwrap();
+        r.rules = config.split_dns;
+        r.rule_index = wire::SuffixTable::new(&r.rules);
+
+        // A slice reader delivers all frames in a single read. No timer or TCP
+        // segmentation can move the 33rd frame to a later batch.
+        let n = MAX_TCP_INFLIGHT_PER_CONN + 1;
+        let mut input = Vec::new();
+        for id in 0..n {
+            let q = named_a_query(id as u16, &[format!("q{id}").as_bytes(), b"test"]);
+            append_frame(&mut input, &q);
+        }
+        let mut output = Vec::new();
+        serve_tcp(input.as_slice(), &mut output, resolver.clone())
+            .await
+            .unwrap();
+        peer.abort();
+        let _ = peer.await;
+        let mut ids = Vec::new();
+        let mut rest = output.as_slice();
+        while !rest.is_empty() {
+            let len = usize::from(u16::from_be_bytes([rest[0], rest[1]]));
+            assert_eq!(rest[5] & 15, 0);
+            ids.push(usize::from(u16::from_be_bytes([rest[2], rest[3]])));
+            rest = &rest[2 + len..];
+        }
+        ids.sort_unstable();
+        assert_eq!(ids, (0..n).collect::<Vec<_>>());
+        assert_eq!(count.load(Ordering::Relaxed), n);
+        let stats = resolver.metrics.snapshot();
+        assert_eq!(
+            (stats.queries_tcp, stats.cache_misses, stats.split_manual),
+            (n as u64, n as u64, n as u64)
+        );
+    }
+
+    #[tokio::test]
     async fn verify_duplicate_reuse_requires_a_cacheable_reply() {
         let socket = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
         let config = crate::config::load_text(&format!(
