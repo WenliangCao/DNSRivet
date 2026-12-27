@@ -160,7 +160,7 @@ fn plain_name(message: &[u8]) -> Option<&[u8]> {
 /// compression pointers here, since the question is echoed in place on hits.
 #[inline]
 pub fn parse_query_meta(message: &[u8]) -> Option<QueryMeta> {
-    if message.get(4..10)? != [0, 1, 0, 0, 0, 0] || message[2] & 0xf9 != 1 {
+    if message.get(4..10)? != [0, 1, 0, 0, 0, 0] || message[2] != 1 || message[3] & 0xcf != 0 {
         return None;
     }
     let name = plain_name(message)?;
@@ -816,6 +816,9 @@ pub fn validate_encrypted_query(message: &[u8]) -> Result<(), u8> {
     if message.len() < HEADER_LEN {
         return Err(FORMERR);
     }
+    // AA, TC, RA and RCODE have no meaning in a query. Leave the reserved Z
+    // bit to the upstream: RFC 8906 expects servers to ignore it.
+    let bad_flags = message[2] & 0x06 != 0 || message[3] & 0x8f != 0;
     let qdcount = u16::from_be_bytes([message[4], message[5]]);
     let ancount = u16::from_be_bytes([message[6], message[7]]);
     let nscount = u16::from_be_bytes([message[8], message[9]]);
@@ -823,6 +826,7 @@ pub fn validate_encrypted_query(message: &[u8]) -> Result<(), u8> {
 
     // Hot path: uncompressed single standard QUERY with 0 or 1 root OPT.
     if message[2] & 0xf8 == 0
+        && !bad_flags
         && qdcount == 1
         && ancount == 0
         && nscount == 0
@@ -879,6 +883,10 @@ pub fn validate_encrypted_query(message: &[u8]) -> Result<(), u8> {
     }
     if message[2] & 0xf8 != 0 || qdcount != 1 || ancount != 0 || nscount != 0 || has_non_opt_ar {
         return Err(NOTIMP);
+    }
+    // Only now is this a standard query. NOTIFY, for one, may set AA.
+    if bad_flags {
+        return Err(FORMERR);
     }
     Ok(())
 }
@@ -1904,6 +1912,50 @@ mod tests {
         option.push(0);
         assert!(parse_query_meta(&option).is_none());
         assert_eq!(udp_payload_size(&option), 4096);
+    }
+
+    #[test]
+    fn malformed_query_flags_bypass_cache_metadata() {
+        for (offset, flag) in [(2, 0x04), (2, 0x02), (3, 0x01), (3, 0x40), (3, 0x80)] {
+            let mut query = question(1, false);
+            query[offset] |= flag;
+            assert!(
+                parse_query_meta(&query).is_none(),
+                "offset={offset} flag={flag:#x}"
+            );
+        }
+
+        for flags in [0x00, 0x10, 0x20, 0x30] {
+            let mut query = question(1, false);
+            query[3] = flags;
+            assert!(parse_query_meta(&query).is_some(), "flags={flags:#x}");
+        }
+    }
+
+    #[test]
+    fn malformed_query_flags_are_rejected_before_encrypted_forwarding() {
+        for (offset, flag) in [(2, 0x04), (2, 0x02), (3, 0x01), (3, 0x80)] {
+            let mut query = question(1, false);
+            query[offset] |= flag;
+            assert_eq!(
+                validate_encrypted_query(&query),
+                Err(1),
+                "offset={offset} flag={flag:#x}"
+            );
+        }
+
+        for flags in [0x10, 0x20, 0x30, 0x40] {
+            let mut query = question(1, false);
+            query[3] = flags;
+            assert_eq!(validate_encrypted_query(&query), Ok(()), "flags={flags:#x}");
+        }
+
+        // A well-formed message of another kind is unsupported, not malformed.
+        for (flags, kind) in [([0x24, 0], "NOTIFY with AA"), ([0x85, 0x80], "response")] {
+            let mut message = question(1, false);
+            message[2..4].copy_from_slice(&flags);
+            assert_eq!(validate_encrypted_query(&message), Err(4), "{kind}");
+        }
     }
 
     #[test]
