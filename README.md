@@ -36,8 +36,23 @@ Only root can open that socket, so run them with `sudo`.
 - Native `launchd` service management
 - One-line CLI configuration backed by the same TOML validation path
 
-## Unreleased
+## 0.5.0 preview
 
+Available as a [preview build](#preview-builds). Changes since 0.4.3:
+
+- Replace the DNS transport libraries with built-in DoH, DoH3, DoT and DoQ
+  clients, and offer post-quantum hybrid TLS key exchange.
+- Add `dnsrivet stats`, `cache flush`, `config explain` and `doctor`.
+- React to network changes through macOS kernel events, and retry in-flight
+  encrypted queries when the route changes.
+- Dial IPv4 and IPv6 addresses with staggered starts, and adapt the hedge delay
+  on warm upstreams.
+- When no configured upstream responds, answer from cache entries for up to
+  300 seconds after they expire (`serve_stale_ttl`, `0` disables this).
+- Add opt-in `vpn_split_dns`, `nat64_discovery` and `split_negative_ttl`.
+- Cache only replies that answer their question.
+- Restore the previous configuration after a failed `restart --config` even if
+  launchd refused to register the new one.
 - Match the real parent suffix of DNS-SD names containing literal dots, including
   during VPN route changes and cache invalidation.
 - Expire a cached reply with its shortest ordinary record in any section.
@@ -183,6 +198,17 @@ sudo dnsrivet start \
 Installing a newer PKG restarts an already running DNSRivet service while
 preserving its configuration and DNS backup. If the restart or DNS probe fails
 (for example while offline), installation succeeds and prints recovery commands.
+
+### Preview builds
+
+Preview versions such as `0.5.0-preview.1` are marked **Pre-release** on the
+[releases page](https://github.com/WenliangCao/DNSRivet/releases). They are
+signed and notarized like stable versions, but have had less testing. The
+"latest release" link and Homebrew always stay on the stable version.
+
+Before you return from 0.5.0 to 0.4.3, run `sudo dnsrivet stop` with the preview
+version and confirm that it succeeds. Version 0.4.3 cannot restore a DNS backup
+that 0.5.0 created.
 
 ### Homebrew
 
@@ -637,8 +663,18 @@ DNSRivet 是一个以 Rust 编写的小型单进程 DNS 守护程序。它接收
 - 原生 `launchd` 服务管理
 - 一行终端参数配置，并与 TOML 共用同一套校验逻辑
 
-## 尚未发布
+## 0.5.0 预览版
 
+可通过[预览版安装包](#安装预览版)试用。相对 0.4.3 的变化：
+
+- 用内置的 DoH、DoH3、DoT、DoQ 客户端取代外部 DNS 传输库，并支持后量子混合 TLS 密钥交换。
+- 新增 `dnsrivet stats`、`cache flush`、`config explain` 和 `doctor` 命令。
+- 通过 macOS 内核事件感知网络变化，路由变化时重试在途的加密查询。
+- 错开时间依次连接 IPv4 和 IPv6 地址，并对热上游自适应调整对冲延迟。
+- 所有配置上游都无响应时，缓存应答过期后最多还能使用 300 秒（`serve_stale_ttl`，设为 `0` 可关闭）。
+- 新增可选配置 `vpn_split_dns`、`nat64_discovery` 和 `split_negative_ttl`。
+- 只缓存确实回答了查询的应答。
+- `restart --config` 失败时，即使 launchd 拒绝注册新任务，也会恢复原配置。
 - DNS-SD 实例名中含有字面点号时，按真实父域分流，VPN 路由变化与缓存失效使用同一规则。
 - 各区段中最短的普通记录 TTL 决定整包缓存寿命。带 EDNS 选项的应答仅供当前请求使用。
 - DoH 和 DoH3 在首次应答前从 TTL 中扣除 HTTP `Age`。HTTP/2 按帧归还接收额度，
@@ -766,6 +802,15 @@ sudo dnsrivet start \
 
 以后安装新版 PKG 时，如果 DNSRivet 已在运行，安装器会保留配置和 DNS 备份并
 自动重启服务。重启或 DNS 探测失败（例如离线升级）时，安装仍成功，并提示恢复命令。
+
+### 安装预览版
+
+`0.5.0-preview.1` 这类预览版在 [Releases 页面](https://github.com/WenliangCao/DNSRivet/releases)
+标为 **Pre-release**。预览版与正式版一样经过签名和公证，但测试时间较短。
+“latest release” 链接和 Homebrew 始终指向正式版。
+
+从 0.5.0 退回 0.4.3 前，先用预览版运行 `sudo dnsrivet stop` 并确认成功。
+0.4.3 无法恢复由 0.5.0 创建的 DNS 备份。
 
 ### Homebrew
 
