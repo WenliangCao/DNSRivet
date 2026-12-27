@@ -5,7 +5,8 @@
 //! aging, UDP response truncation, suffix routing, and RFC 5452 / RFC 8484
 //! validation without allocating a full DNS message tree.
 
-use std::collections::{HashMap, hash_map::RandomState};
+use std::collections::HashMap;
+use std::collections::hash_map::RandomState;
 use std::hash::{BuildHasher, Hasher};
 
 const HEADER_LEN: usize = 12;
@@ -405,6 +406,11 @@ pub fn cache_policy(message: &[u8], query_type: u16) -> Option<CachePolicy> {
         return servfail_policy(message);
     }
     let records = response_ttls(message, query_type, message.len() <= 4096)?;
+    // Admission only. A rejected reply still goes to the client, so the TTL
+    // caps built on response_ttls must keep working for it.
+    if !aliases_are_unambiguous(message)? {
+        return None;
+    }
     let limit = records
         .negative
         .map_or(86_400, |soa| soa.min(MAX_NEGATIVE_TTL));
@@ -416,6 +422,41 @@ pub fn cache_policy(message: &[u8], query_type: u16) -> Option<CachePolicy> {
         opt_offset: records.opt_offset,
         ttl_offsets: records.ttl_offsets,
     })
+}
+
+/// RFC 2181 §10.1: the owner of a CNAME has a single target and no other data.
+fn aliases_are_unambiguous(message: &[u8]) -> Option<bool> {
+    // DNSSEC records may share the owner: SIG, KEY and NXT (RFC 2535), then
+    // RRSIG and NSEC (RFC 4034).
+    const DNSSEC: [u16; 5] = [24, 25, 30, 46, 47];
+    let mut offset = questions_end(message)?;
+    // The CNAME target of each owner, or None for ordinary data.
+    let mut owners = HashMap::new();
+    for _ in 0..read_u16(message, 6)? {
+        let owner = read_name(message, offset)?.0;
+        let rr = parse_rr(message, offset)?;
+        offset = rr.end;
+        if DNSSEC.contains(&rr.kind) {
+            continue;
+        }
+        let target = if rr.kind == TYPE_CNAME {
+            let (target, end) = read_name(message, rr.rdata_offset)?;
+            if end != rr.end {
+                return None;
+            }
+            Some(target)
+        } else {
+            None
+        };
+        if *owners
+            .entry((owner, rr.class))
+            .or_insert_with(|| target.clone())
+            != target
+        {
+            return Some(false);
+        }
+    }
+    Some(true)
 }
 
 struct ResponseTtls {
@@ -447,7 +488,6 @@ fn response_ttls(message: &[u8], query_type: u16, collect_ttls: bool) -> Option<
     let mut soa_offsets = Vec::new();
     let mut ttl_offsets = TtlOffsets::new();
     let mut has_requested_answer = false;
-    let mut has_cname_record = false;
 
     for index in 0..answers + authorities + additionals {
         let rr = parse_rr(message, offset)?;
@@ -477,7 +517,6 @@ fn response_ttls(message: &[u8], query_type: u16, collect_ttls: bool) -> Option<
         }
         let in_answer = index < answers;
         let in_authority = index >= answers && index < answers + authorities;
-        has_cname_record |= in_answer && rr.kind == TYPE_CNAME;
 
         if in_answer {
             has_requested_answer |= rr.kind == query_type;
@@ -491,9 +530,6 @@ fn response_ttls(message: &[u8], query_type: u16, collect_ttls: bool) -> Option<
         offset = rr.end;
     }
     if offset != message.len() {
-        return None;
-    }
-    if has_cname_record && has_conflicting_cname_owner(message, answers)? {
         return None;
     }
 
@@ -513,32 +549,6 @@ fn response_ttls(message: &[u8], query_type: u16, collect_ttls: bool) -> Option<
         opt_offset,
         ttl_offsets,
     })
-}
-
-fn has_conflicting_cname_owner(message: &[u8], record_count: usize) -> Option<bool> {
-    const HAS_CNAME: u8 = 1;
-    const HAS_OTHER_DATA: u8 = 2;
-    let mut owner_kinds = HashMap::<(Vec<u8>, u16), u8>::new();
-    let mut offset = questions_end(message)?;
-    for _ in 0..record_count {
-        let (owner, _) = read_name(message, offset)?;
-        let rr = parse_rr(message, offset)?;
-        let kind = match rr.kind {
-            TYPE_CNAME => HAS_CNAME,
-            // DNSSEC companion records may share a CNAME owner.
-            TYPE_OPT | 24 | 25 | 30 | 37 | 46 | 47 => 0,
-            _ => HAS_OTHER_DATA,
-        };
-        if kind != 0 {
-            let owner_kind = owner_kinds.entry((owner, rr.class)).or_default();
-            *owner_kind |= kind;
-            if *owner_kind == (HAS_CNAME | HAS_OTHER_DATA) {
-                return Some(true);
-            }
-        }
-        offset = rr.end;
-    }
-    Some(false)
 }
 
 /// Cap the first split reply as well as future cache hits, preserving SOA.MINIMUM.
@@ -1696,6 +1706,66 @@ mod tests {
         append_answer(&mut signed_chain, b"\xc0\x0c", 46, &rrsig);
         append_answer(&mut signed_chain, target, 1, &[192, 0, 2, 7]);
         assert_eq!(cache_ttl(&signed_chain, 1), Some(300));
+    }
+
+    fn record(owner: &[u8], kind: u16, class: u16, rdata: &[u8]) -> Vec<u8> {
+        let mut rr = owner.to_vec();
+        rr.extend_from_slice(&kind.to_be_bytes());
+        rr.extend_from_slice(&class.to_be_bytes());
+        rr.extend_from_slice(&300u32.to_be_bytes());
+        rr.extend_from_slice(&(rdata.len() as u16).to_be_bytes());
+        rr.extend_from_slice(rdata);
+        rr
+    }
+
+    /// A reply to `name` with the given QTYPE, QCLASS, RCODE and records.
+    fn reply(
+        name: &[u8],
+        (qtype, qclass, rcode): (u16, u16, u8),
+        answers: &[Vec<u8>],
+        authorities: &[Vec<u8>],
+    ) -> Vec<u8> {
+        let mut message = vec![0, 0, 0x81, 0x80 | rcode, 0, 1];
+        for count in [answers.len(), authorities.len(), 0] {
+            message.extend_from_slice(&(count as u16).to_be_bytes());
+        }
+        message.extend_from_slice(name);
+        message.extend_from_slice(&qtype.to_be_bytes());
+        message.extend_from_slice(&qclass.to_be_bytes());
+        for rr in answers.iter().chain(authorities) {
+            message.extend_from_slice(rr);
+        }
+        message
+    }
+
+    fn assert_fallback_ttl_is_capped(message: &[u8]) {
+        let mut capped = message.to_vec();
+        cap_all_ttls(&mut capped, 5);
+        assert_ne!(capped, message, "a rejected reply must still be capped");
+    }
+
+    #[test]
+    fn cache_policy_requires_one_target_per_cname_owner() {
+        let name = b"\x05multi\x04test\0";
+        let cname = |target: &[u8]| record(name, TYPE_CNAME, 1, target);
+        let (first, second) = (b"\x03one\x04test\0", b"\x03two\x04test\0");
+        let a = |owner: &[u8]| record(owner, 1, 1, &[192, 0, 2, 1]);
+        for (answers, cached) in [
+            (vec![cname(first), cname(second)], false),
+            (vec![cname(first), a(first), cname(second)], false),
+            // Repeating a target, in any case, is redundant but consistent.
+            (
+                vec![cname(first), cname(b"\x03ONE\x04test\0"), a(first)],
+                true,
+            ),
+            // CERT (37) is ordinary data, unlike the DNSSEC types.
+            (vec![cname(first), record(name, 37, 1, &[0; 6])], false),
+            (vec![a(name), a(name)], true),
+        ] {
+            let message = reply(name, (1, 1, 0), &answers, &[]);
+            assert_eq!(cache_ttl(&message, 1).is_some(), cached, "{answers:?}");
+            assert_fallback_ttl_is_capped(&message);
+        }
     }
 
     #[test]
