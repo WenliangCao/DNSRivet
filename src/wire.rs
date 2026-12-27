@@ -908,7 +908,7 @@ pub fn encode_query(host: &str, qtype: u16) -> Result<Vec<u8>, String> {
     Ok(message)
 }
 
-/// Extract IN A and AAAA addresses and minimum RFC 2181 TTL from a DNS response.
+/// Extract requested IN A or AAAA addresses and their minimum RFC 2181 TTL.
 pub fn parse_bootstrap_ips(response: &[u8]) -> Result<(Vec<std::net::IpAddr>, u32), String> {
     if response.len() < HEADER_LEN {
         return Err("response shorter than DNS header".into());
@@ -917,10 +917,18 @@ pub fn parse_bootstrap_ips(response: &[u8]) -> Result<(Vec<std::net::IpAddr>, u3
     let answers = usize::from(u16::from_be_bytes([response[6], response[7]]));
     let authorities = usize::from(u16::from_be_bytes([response[8], response[9]]));
     let additionals = usize::from(u16::from_be_bytes([response[10], response[11]]));
-    let mut offset = questions_end(response).ok_or_else(|| "malformed DNS question".to_string())?;
-    let mut name = read_name(response, HEADER_LEN)
-        .ok_or_else(|| "malformed DNS question".to_string())?
-        .0;
+    if read_u16(response, 4) != Some(1) {
+        return Err("bootstrap response must have one question".into());
+    }
+    let (mut name, question_fields) =
+        read_name(response, HEADER_LEN).ok_or_else(|| "malformed DNS question".to_string())?;
+    let query_type = read_u16(response, question_fields)
+        .filter(|kind| matches!(*kind, 1 | 28))
+        .ok_or_else(|| "unsupported bootstrap query type".to_string())?;
+    if read_u16(response, question_fields + 2) != Some(1) {
+        return Err("bootstrap question class must be IN".into());
+    }
+    let mut offset = question_fields + 4;
     let mut records = Vec::new();
     let mut aliases = HashMap::new();
     for _ in 0..answers {
@@ -929,7 +937,7 @@ pub fn parse_bootstrap_ips(response: &[u8]) -> Result<(Vec<std::net::IpAddr>, u3
         let rr = parse_rr(response, offset).ok_or_else(|| "malformed DNS answer".to_string())?;
         if rr.class == 1 {
             match rr.kind {
-                1 => {
+                1 if query_type == 1 => {
                     if rr.rdlen != 4 {
                         return Err("invalid A record length".into());
                     }
@@ -942,7 +950,7 @@ pub fn parse_bootstrap_ips(response: &[u8]) -> Result<(Vec<std::net::IpAddr>, u3
                         rfc2181_ttl(rr.ttl),
                     ));
                 }
-                28 => {
+                28 if query_type == 28 => {
                     if rr.rdlen != 16 {
                         return Err("invalid AAAA record length".into());
                     }
@@ -2758,6 +2766,23 @@ mod tests {
         }
         let looped = bootstrap_reply(a, &[(a, 5, 300, b), (b, 5, 300, a), (c, 1, 300, &ip)]);
         assert!(parse_bootstrap_ips(&looped).unwrap().0.is_empty());
+    }
+
+    #[test]
+    fn bootstrap_ignores_the_other_address_family_and_its_ttl() {
+        let name = b"\x01a\0";
+        let (v4, v6) = ([192, 0, 2, 53], [0x20; 16]);
+        let mut reply = bootstrap_reply(name, &[(name, 1, 300, &v4), (name, 28, 1, &v6)]);
+        assert_eq!(parse_bootstrap_ips(&reply), Ok((vec![v4.into()], 300)));
+        let question_type = HEADER_LEN + name.len() + 1;
+        reply[question_type] = 28;
+        assert_eq!(parse_bootstrap_ips(&reply), Ok((vec![v6.into()], 1)));
+
+        for (offset, value) in [(question_type, 16), (question_type + 2, 3), (5, 0), (5, 2)] {
+            let mut invalid = reply.clone();
+            invalid[offset] = value;
+            assert!(parse_bootstrap_ips(&invalid).is_err(), "{offset}={value}");
+        }
     }
 
     #[test]
