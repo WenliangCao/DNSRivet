@@ -4,6 +4,7 @@
 Each entry reverts the deciding expression of a fix in a scratch copy, then runs
 the whole test suite. A survivor is a past defect that could return unnoticed.
 Survivors in KNOWN_GAPS are reported. Any other survivor fails the run.
+A new entry may say `pending` until its fix has a commit.
 """
 import argparse
 import json
@@ -90,7 +91,7 @@ HISTORY = [
     ('live-service-kept', 'takeover', 'e04533d', 'service/mod', 'return StartFailure::Retain(format!(\n                "{failure}; could not stop', 'return StartFailure::Stopped(format!(\n                "{failure}; could not stop'),
     ('config-rollback', 'takeover', 'e04533d', 'service/mod', 'if let Err(rollback_write_err) = install(previous) {', 'if let Err(rollback_write_err) = install(replacement) {'),
     ('stop-restores-first', 'takeover', '0ba9aaa', 'service/mod', '    let restored = release()?;\n    disable()?;\n    Ok((restored, bootout()?))', '    disable()?;\n    let stopped = bootout()?;\n    Ok((release()?, stopped))'),
-    ('takeover-after-probe', 'takeover', '0293cd7', 'service/mod', '    probe()\n        .map_err(|err| cleanup(format!("service started but failed its DNS probe: {err}")))?;\n', '    let _ = probe;\n'),
+    ('takeover-after-probe', 'takeover', '0293cd7', 'service/mod', '    probe().map_err(|err| cleanup(format!("service started but failed its DNS probe: {err}")))?;\n', '    let _ = probe;\n'),
     ('probe-any-answer', 'takeover', '0293cd7', 'service/mod', 'crate::probe::check_response(reply).map_err(str::to_owned)', 'Ok::<(), String>(())'),
     ('foreground-watchdog', 'takeover', '86f1c3d', 'proxy/mod', '    if !managed {\n        return None;\n    }\n', '    let _ = managed;\n'),
     ('watchdog-stamp', 'takeover', '0f84c49', 'osdns/macos', 'self.checked = self.seen;', 'self.checked = watchdog_stamp();'),
@@ -118,7 +119,7 @@ HISTORY = [
     ('mapped-listener', 'files', 'dd4b72c', 'config', '        let ip = ip.to_canonical();\n        if !ip.is_loopback()', '        if !ip.is_loopback()'),
     ('mapped-self-dial', 'files', '694b806', 'upstream/mod', '(listener.ip().to_canonical() == ip ||', '(listener.ip() == addr.ip() ||'),
     ('config-field-list', 'files', '8fe095f', 'config', '                    | "serve_stale_ttl"\n', ''),
-    ('split-odd-query', 'privacy', 'a46a969', 'proxy/mod', 'rule_index.match_query(query)', 'None::<usize>'),
+    ('split-odd-query', 'privacy', 'a46a969', 'proxy/mod', '= rules.match_query(query)', '= None::<SplitTarget>'),
     # Defects a fix introduced.
     ('zero-ttl-queue', 'regression', '067884a', 'upstream/bootstrap', '} => return Ok(ips),\n                    Plan::Refresh { stale: None, .. } => guard,', '} => {\n                        let _ = ips;\n                        guard\n                    }\n                    Plan::Refresh { stale: None, .. } => guard,'),
     ('late-servfail', 'regression', '0551034', 'proxy/mod', '                        && fresh[3] & 15 != 2\n', ''),
@@ -142,15 +143,13 @@ def production(code):
     return code.partition('mod tests {')[0]
 
 
-def apply(entry, root):
+def broken(entry):
     name, _, _, module, old, new = entry
-    path = root / f'src/{module}.rs'
     code = (ROOT / f'src/{module}.rs').read_text()
     count = production(code).count(old)
     if count != 1:
         raise SystemExit(f'Review {name}: its expression occurs {count} times in src/{module}.rs')
-    path.write_text(code.replace(old, new, 1))
-    return path, code
+    return code.replace(old, new, 1)
 
 
 def run_tests(root):
@@ -182,6 +181,10 @@ def main():
     if 'huacnlee/cargo' not in subprocess.check_output(['cargo', '-V'], text=True):
         raise SystemExit('expected huacnlee/cargo')
     entries = [e for e in HISTORY if not args.names or e[0] in args.names]
+    variants = [broken(entry) for entry in entries]
+    if args.check:
+        print(f'{len(entries)} past fixes are still in the source')
+        return
     gitdir = subprocess.check_output(['git', 'rev-parse', '--absolute-git-dir'], cwd=ROOT, text=True)
     scratch = Path(gitdir.strip()) / 'dnsrivet-checks'
     scratch.mkdir(exist_ok=True)
@@ -197,17 +200,18 @@ def main():
                 shutil.copytree(origin, scratch / item, dirs_exist_ok=True)
             elif origin.exists():
                 shutil.copyfile(origin, scratch / item)
-        if not args.check:
+        state, failed = run_tests(scratch)
+        if state != 'survived':
+            raise SystemExit(f'The unmodified copy does not pass: {state} {failed}')
+        for entry, variant in zip(entries, variants):
+            name, kind, fix, module, _, _ = entry
+            path = scratch / f'src/{module}.rs'
+            code = path.read_text()
+            path.write_text(variant)
             state, failed = run_tests(scratch)
-            if state != 'survived':
-                raise SystemExit(f'The unmodified copy does not pass: {state} {failed}')
-        for entry in entries:
-            path, code = apply(entry, scratch)
-            if not args.check:
-                state, failed = run_tests(scratch)
-                results.append(dict(name=entry[0], kind=entry[1], fix=entry[2], state=state, tests=failed))
-                print(f'{state:9} {entry[1]:10} {entry[0]:24} {" ".join(failed[:2])}', flush=True)
             path.write_text(code)
+            results.append(dict(name=name, kind=kind, fix=fix, state=state, tests=failed))
+            print(f'{state:9} {kind:10} {name:24} {" ".join(failed[:2])}', flush=True)
     finally:
         for item in ['src', *copies]:
             target = scratch / item
