@@ -1,7 +1,7 @@
 # DNSRivet verification
 
 Run these checks on macOS with Python 3.11 or later and the locked Rust
-dependencies. The runner verifies huacnlee/cargo before every Cargo test.
+dependencies. The runner requires huacnlee/cargo, except on GitHub Actions.
 The Python dependency is only needed for the arithmetic proof. Install it
 in a virtual environment. The recorded solver version is Z3 4.15.4.
 

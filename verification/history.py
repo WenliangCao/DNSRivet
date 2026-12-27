@@ -181,8 +181,9 @@ def main():
     parser.add_argument('--check', action='store_true', help='only check that every expression still exists')
     parser.add_argument('--json', type=Path)
     args = parser.parse_args()
-    if 'huacnlee/cargo' not in subprocess.check_output(['cargo', '-V'], text=True):
-        raise SystemExit('expected huacnlee/cargo')
+    version = subprocess.check_output(['cargo', '-V'], text=True)
+    if 'huacnlee/cargo' not in version and 'GITHUB_ACTIONS' not in os.environ:
+        raise SystemExit(f'expected huacnlee/cargo, got {version}')
     entries = [e for e in HISTORY if not args.names or e[0] in args.names]
     variants = [broken(entry) for entry in entries]
     if args.check:

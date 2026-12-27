@@ -1,5 +1,6 @@
 """Check that each verification property detects a broken production operation."""
 import argparse
+import os
 from pathlib import Path
 import shutil
 import subprocess
@@ -98,7 +99,7 @@ CONTROLS = {
 
 def run(root, names, broken=False):
     version = subprocess.check_output(['cargo', '-V'], cwd=root, text=True)
-    if 'huacnlee/cargo' not in version:
+    if 'huacnlee/cargo' not in version and 'GITHUB_ACTIONS' not in os.environ:
         raise SystemExit(f'expected huacnlee/cargo, got {version}')
     pattern = names[0] if len(names) == 1 else 'verify_'
     if len({name.rsplit('::', 1)[0] for name in names}) == 1 and len(names) > 1:

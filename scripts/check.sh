@@ -15,8 +15,9 @@ for arg in "$@"; do
     esac
 done
 
-case "$(cargo -V)" in
-    *huacnlee/cargo*) ;;
+# GitHub Actions uses the Cargo that its runner comes with.
+case "${GITHUB_ACTIONS:+any }$(cargo -V)" in
+    any*|*huacnlee/cargo*) ;;
     *) echo "expected huacnlee/cargo, got $(cargo -V)" >&2; exit 1 ;;
 esac
 

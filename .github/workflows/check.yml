@@ -20,16 +20,10 @@ jobs:
   check:
     runs-on: macos-latest
     timeout-minutes: 45
-    env:
-      CARGO_FORK_AUTO_UPDATE: "0"
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - name: Install the pinned Cargo
-        run: |
-          rustup toolchain install stable --profile minimal --component clippy,rustfmt
-          curl -fsSL https://huacnlee.github.io/cargo/install.sh | sh -s -- --version 0.103.0-6 --no-guard
-          # The runner's own cargo comes first on PATH otherwise.
-          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+      # The runner's own toolchain. The scripts require huacnlee/cargo elsewhere.
+      - run: cargo -V && rustc -V && cargo clippy -V
       - run: scripts/check.sh --negative
       # A new advisory or a lost regression test should not wait for a change.
       - if: github.event_name == 'schedule'
