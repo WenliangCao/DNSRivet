@@ -20,7 +20,7 @@ output. No privileged networking or system DNS changes are required.
 | --- | --- | --- |
 | [Cache](../.agents/skills/verify-dnsrivet-cache/SKILL.md) | proxy/cache | 720 ownership traces, 576 transitions, 7,986 timing traces, 1,200 reply comparisons, 2,187 ArenaLru sequences + wrap-around collisions |
 | [Proxy](../.agents/skills/verify-dnsrivet-proxy/SKILL.md) | proxy/mod | 65,536 length fields, every short-read/write cut, batched miss-write permit retention |
-| [DNS](../.agents/skills/verify-dnsrivet-wire/SKILL.md) | wire | 75,776 question comparisons, 4,665 route cases, 6,220 SuffixTable cases, 84 TTL offset aging cases, 1,197 encrypted query validation cases |
+| [DNS](../.agents/skills/verify-dnsrivet-wire/SKILL.md) | wire | 11,264 question comparisons, 4,665 route cases, 6,220 SuffixTable cases, 84 TTL offset aging cases, 1,197 encrypted query validation cases |
 | [Probe](../.agents/skills/verify-dnsrivet-probe/SKILL.md) | probe | 41,371 ordered A/CNAME replies |
 | [Admission](../.agents/skills/verify-dnsrivet-upstream/SKILL.md) | upstream/mod | 768 saturated dispatches and 16 storage traces |
 | [UDP](../.agents/skills/verify-dnsrivet-upstream/SKILL.md) | upstream/legacy | Two questions, two address families, two binding modes, shared immutable query storage and vectored payload bytes |

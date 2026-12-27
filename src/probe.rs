@@ -131,6 +131,17 @@ mod tests {
     }
 
     #[test]
+    fn rejects_probe_question_with_forward_compression_pointer() {
+        let mut response = QUERY[..12].to_vec();
+        response[2] |= 0x80;
+        response[6..8].copy_from_slice(&1u16.to_be_bytes());
+        response.extend_from_slice(&[0xc0, 18, 0, 1, 0, 1]);
+        let owner = b"\x07example\x03com\0";
+        append_rr(&mut response, owner, 1, 1, &[192, 0, 2, 1]);
+        assert_eq!(check_response(&response), Err("mismatched probe response"));
+    }
+
+    #[test]
     fn verify_alias_conflicts() {
         let names: [&[u8]; 3] = [
             b"\x07example\x03com\0",

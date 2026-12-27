@@ -1444,7 +1444,7 @@ fn walk_name(message: &[u8], start: usize, mut visit: impl FnMut(&[u8])) -> Opti
         if len & 0xc0 == 0xc0 {
             let next = *message.get(cursor + 1)?;
             let pointer = (usize::from(len & 0x3f) << 8) | usize::from(next);
-            if pointer >= message.len() || jumps >= 128 {
+            if pointer >= cursor || jumps >= 128 {
                 return None;
             }
             end.get_or_insert(cursor + 2);
@@ -1888,19 +1888,6 @@ mod tests {
         message
     }
 
-    fn compressed_question(name: &[u8], prefix_len: usize) -> Vec<u8> {
-        let mut message = named_question(&name[..prefix_len]);
-        message.truncate(HEADER_LEN + prefix_len);
-        // Point beyond QTYPE/QCLASS to a suffix stored later in the message.
-        // walk_name has always permitted both forward and backward pointers.
-        let suffix = message.len() + 6;
-        let pointer = 0xc000 | u16::try_from(suffix).unwrap();
-        message.extend_from_slice(&pointer.to_be_bytes());
-        message.extend_from_slice(&[0, 1, 0, 1]);
-        message.extend_from_slice(&name[prefix_len..]);
-        message
-    }
-
     #[test]
     fn verify_question_comparison() {
         // The reference expands both names, folds ASCII, then compares binary
@@ -1911,11 +1898,7 @@ mod tests {
             Some(name)
         }
         let name = b"\x03A.\xff\x01Z\0";
-        let encodings = [
-            named_question(name),
-            compressed_question(name, 0),
-            compressed_question(name, 4),
-        ];
+        let encodings = [named_question(name)];
         let mut checked = 0;
         let mut accepted = 0;
         for mut input in encodings.clone() {
@@ -1946,40 +1929,31 @@ mod tests {
                 assert_ne!(questions_match(cut, cut), Some(true));
             }
         }
-        assert_eq!(checked, (11 + 13 + 13) * 256 * 8);
+        assert_eq!(checked, 11 * 256 * 4);
         assert!(accepted > 0 && accepted < checked);
     }
 
     #[test]
-    fn validates_questions_across_compression_encodings() {
+    fn validates_questions_case_insensitively() {
         for name in [
             b"\0".as_slice(),
             b"\x07ExAmPlE\x03COM\0",
             b"\x03www\x07ExAmPlE\x03COM\0",
             b"\x03A\xffZ\0", // Only ASCII octets are folded.
         ] {
-            let encodings = [
-                named_question(name),
-                compressed_question(name, 0),
-                compressed_question(name, usize::from(name[0]) + usize::from(name[0] != 0)),
-            ];
-            for query in &encodings {
-                for encoded in &encodings {
-                    let mut response = encoded.clone();
-                    response[2] |= 0x80;
-                    // Fold only label payloads, not compression pointer bytes.
-                    let mut offset = HEADER_LEN;
-                    while response[offset] & 0xc0 == 0 {
-                        let len = usize::from(response[offset]);
-                        response[offset + 1..offset + 1 + len].make_ascii_lowercase();
-                        if len == 0 {
-                            break;
-                        }
-                        offset += 1 + len;
-                    }
-                    assert_eq!(validate_response(query, &response), Ok(()));
+            let query = named_question(name);
+            let mut response = query.clone();
+            response[2] |= 0x80;
+            let mut offset = HEADER_LEN;
+            while response[offset] & 0xc0 == 0 {
+                let len = usize::from(response[offset]);
+                response[offset + 1..offset + 1 + len].make_ascii_lowercase();
+                if len == 0 {
+                    break;
                 }
+                offset += 1 + len;
             }
+            assert_eq!(validate_response(&query, &response), Ok(()));
         }
     }
 
@@ -2065,32 +2039,29 @@ mod tests {
             } else {
                 Err(ValidationError::QuestionMismatch)
             };
-            for query in [named_question(&name), compressed_question(&name, 0)] {
-                for mut response in [named_question(&name), compressed_question(&name, 64)] {
-                    response[2] |= 0x80;
-                    assert_eq!(validate_response(&query, &response), expected);
-                }
-            }
+            let query = named_question(&name);
+            let mut response = query.clone();
+            response[2] |= 0x80;
+            assert_eq!(validate_response(&query, &response), expected);
         }
     }
 
     #[test]
-    fn validates_question_compression_jump_boundary() {
+    fn rejects_forward_question_compression_pointer() {
         let query = named_question(b"\0");
-        for (jumps, expected) in [(128, Ok(())), (129, Err(ValidationError::QuestionMismatch))] {
-            let mut compressed = compressed_question(b"\0", 0);
-            compressed.pop(); // Replace the suffix root with a forward pointer chain.
-            for _ in 1..jumps {
-                let pointer = 0xc000 | u16::try_from(compressed.len() + 2).unwrap();
-                compressed.extend_from_slice(&pointer.to_be_bytes());
-            }
-            compressed.push(0);
-            let mut response = query.clone();
-            response[2] |= 0x80;
-            assert_eq!(validate_response(&compressed, &response), expected);
-            compressed[2] |= 0x80;
-            assert_eq!(validate_response(&query, &compressed), expected);
-        }
+        let mut forward = query[..HEADER_LEN].to_vec();
+        forward.extend_from_slice(&[0xc0, 18, 0, 1, 0, 1, 0]);
+        let mut response = query.clone();
+        response[2] |= 0x80;
+        assert_eq!(
+            validate_response(&forward, &response),
+            Err(ValidationError::QuestionMismatch)
+        );
+        forward[2] |= 0x80;
+        assert_eq!(
+            validate_response(&query, &forward),
+            Err(ValidationError::QuestionMismatch)
+        );
     }
 
     #[test]
@@ -2138,36 +2109,27 @@ mod tests {
         long.push(0);
         for (name_kind, name) in [("short", short), ("long", long)] {
             let query = named_question(&name);
-            for (encoding, mut response) in [
-                ("uncompressed", query.clone()),
-                ("compressed", compressed_question(&name, 0)),
-                (
-                    "compressed-suffix",
-                    compressed_question(&name, usize::from(name[0]) + 1),
-                ),
-            ] {
-                response[2] |= 0x80;
-                assert_eq!(validate_response(&query, &response), Ok(()));
-                for _ in 0..100_000 {
+            let mut response = query.clone();
+            response[2] |= 0x80;
+            assert_eq!(validate_response(&query, &response), Ok(()));
+            for _ in 0..100_000 {
+                black_box(validate_response(black_box(&query), black_box(&response))).unwrap();
+            }
+            let mut samples = [0.0; SAMPLES];
+            for sample in &mut samples {
+                let start = Instant::now();
+                for _ in 0..ITERATIONS {
                     black_box(validate_response(black_box(&query), black_box(&response))).unwrap();
                 }
-                let mut samples = [0.0; SAMPLES];
-                for sample in &mut samples {
-                    let start = Instant::now();
-                    for _ in 0..ITERATIONS {
-                        black_box(validate_response(black_box(&query), black_box(&response)))
-                            .unwrap();
-                    }
-                    *sample = start.elapsed().as_nanos() as f64 / ITERATIONS as f64;
-                }
-                samples.sort_by(f64::total_cmp);
-                println!(
-                    "validate {name_kind} {encoding}: median={:.1} ns/op min={:.1} max={:.1}",
-                    samples[SAMPLES / 2],
-                    samples[0],
-                    samples[SAMPLES - 1]
-                );
+                *sample = start.elapsed().as_nanos() as f64 / ITERATIONS as f64;
             }
+            samples.sort_by(f64::total_cmp);
+            println!(
+                "validate {name_kind}: median={:.1} ns/op min={:.1} max={:.1}",
+                samples[SAMPLES / 2],
+                samples[0],
+                samples[SAMPLES - 1]
+            );
             let mut samples = [0.0; SAMPLES];
             for sample in &mut samples {
                 let start = Instant::now();
@@ -2428,12 +2390,6 @@ mod tests {
                             .collect();
                         assert_eq!(match_suffix(&dotted_name, &rules), expected);
                     }
-                    let mut offset = 0;
-                    for label in labels {
-                        let compressed = compressed_question(&name, offset);
-                        assert_eq!(match_domain_suffix(&compressed, &rules), expected);
-                        offset += 1 + label.len();
-                    }
                     cases += 1;
                 }
             }
@@ -2445,7 +2401,7 @@ mod tests {
     fn verify_suffix_table() {
         // Exhaustively verify SuffixTable against the independent label-by-label
         // oracle across empty, small linear (<=8), hashed (>8), duplicate rules,
-        // literal dots inside labels, non-UTF-8 octets, and compressed QNAMEs.
+        // literal dots inside labels, non-UTF-8 octets, and uncompressed QNAMEs.
         let alphabet: [&[u8]; 6] = [b"a", b"A", b"b", b"a.b", b".", b"\xff"];
         let mut cases = 0usize;
         for size in [0, 1, 8, 9] {
@@ -2481,12 +2437,6 @@ mod tests {
                     assert_eq!(table.match_key(meta.key()), expected, "{labels:?}");
                     assert_eq!(table.match_qname(meta.qname()), expected, "{labels:?}");
                     assert_eq!(table.match_query(&query), expected, "{labels:?}");
-                    let mut offset = 0;
-                    for label in labels {
-                        let compressed = compressed_question(&name, offset);
-                        assert_eq!(table.match_query(&compressed), expected);
-                        offset += 1 + label.len();
-                    }
                     cases += 1;
                 }
             }
@@ -2654,13 +2604,9 @@ mod tests {
             .collect::<Vec<_>>();
         for size in [1, 512] {
             let rules = &rules[..size];
-            for compressed in [false, true] {
+            {
                 let name = b"\x04HOST\x04R000\x04TeSt\0";
-                let q = if compressed {
-                    compressed_question(name, 5)
-                } else {
-                    named_question(name)
-                };
+                let q = named_question(name);
                 let mut samples = [0.0; 9];
                 for sample in &mut samples {
                     let start = std::time::Instant::now();
@@ -2673,10 +2619,7 @@ mod tests {
                     *sample = start.elapsed().as_nanos() as f64 / 100_000.;
                 }
                 samples.sort_by(f64::total_cmp);
-                println!(
-                    "rules={size} compressed={compressed} median={:.1} ns",
-                    samples[4]
-                );
+                println!("rules={size} median={:.1} ns", samples[4]);
             }
         }
     }
@@ -2729,9 +2672,6 @@ mod tests {
             assert_eq!(matched(b"\x04corp\x06x.corp\x04test\0"), Some("test"));
             assert_eq!(matched(b"\x09corp.test\0"), None);
             assert_eq!(matched(b"\x03a.b\x04corp\x04test\x40"), None);
-            let compressed = compressed_question(b"\x03a.b\x04corp\x04test\0", 4);
-            let index = match_domain_suffix(&compressed, &rules).unwrap();
-            assert_eq!(rules[index], "corp.test");
         }
     }
 
