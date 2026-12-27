@@ -204,7 +204,7 @@ preserving its configuration and DNS backup. If the restart or DNS probe fails
 
 ### Preview builds
 
-Preview versions such as `0.5.0-preview.2` are marked **Pre-release** on the
+Preview versions such as `0.5.0-preview.3` are marked **Pre-release** on the
 [releases page](https://github.com/WenliangCao/DNSRivet/releases). They are
 signed and notarized like stable versions, but have had less testing. The
 "latest release" link and Homebrew always stay on the stable version.
@@ -811,7 +811,7 @@ sudo dnsrivet start \
 
 ### 安装预览版
 
-`0.5.0-preview.2` 这类预览版在 [Releases 页面](https://github.com/WenliangCao/DNSRivet/releases)
+`0.5.0-preview.3` 这类预览版在 [Releases 页面](https://github.com/WenliangCao/DNSRivet/releases)
 标为 **Pre-release**。预览版与正式版一样经过签名和公证，但测试时间较短。
 “latest release” 链接和 Homebrew 始终指向正式版。
 

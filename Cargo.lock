@@ -110,7 +110,7 @@ dependencies = [
 
 [[package]]
 name = "dnsrivet"
-version = "0.5.0-preview.2"
+version = "0.5.0-preview.3"
 dependencies = [
  "aws-lc-rs",
  "bytes",
