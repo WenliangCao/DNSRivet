@@ -70,6 +70,17 @@ pub fn bind(path: &Path) -> Result<(UnixListener, SocketGuard), String> {
         std::fs::create_dir_all(parent)
             .map_err(|e| format!("create control socket directory {}: {e}", parent.display()))?;
     }
+    // Serialize stale-socket cleanup and binding across processes. The lock
+    // file must remain in place so every binder locks the same inode. Never
+    // wait for it: this runs on the only runtime thread, after the DNS
+    // listeners are up, and the control socket is optional.
+    let _bind_lock =
+        crate::osdns::lock::FsLock::try_acquire(&bind_lock_path(path))?.ok_or_else(|| {
+            format!(
+                "control socket {} is being bound by another process",
+                path.display()
+            )
+        })?;
     if let Ok(meta) = std::fs::symlink_metadata(path) {
         if !meta.file_type().is_socket() {
             return Err(format!(
@@ -120,6 +131,12 @@ pub fn bind(path: &Path) -> Result<(UnixListener, SocketGuard), String> {
             ino: meta.ino(),
         },
     ))
+}
+
+fn bind_lock_path(path: &Path) -> PathBuf {
+    let mut lock_path = path.as_os_str().to_os_string();
+    lock_path.push(".lock");
+    PathBuf::from(lock_path)
 }
 
 pub async fn serve(listener: UnixListener, controller: Arc<dyn Controller>) {
@@ -393,7 +410,9 @@ fn format_stats_json(s: &StatusSnapshot) -> String {
 mod tests {
     use super::*;
     use std::io::Cursor;
+    use std::os::unix::net::UnixListener as StdUnixListener;
     use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::{Arc, Barrier};
     use std::time::{SystemTime, UNIX_EPOCH};
 
     struct DummyController {
@@ -590,5 +609,74 @@ mod tests {
         server.abort();
         drop(guard1);
         assert!(!sock_path.exists());
+    }
+
+    #[test]
+    fn concurrent_stale_socket_binders_never_both_succeed() {
+        for attempt in 0..32 {
+            let stamp = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos();
+            let sock_path = std::env::temp_dir().join(format!(
+                "dr-race-{}-{stamp}-{attempt}.sock",
+                std::process::id()
+            ));
+            let stale = StdUnixListener::bind(&sock_path).unwrap();
+            drop(stale);
+
+            let barrier = Arc::new(Barrier::new(2));
+            let binders = (0..2)
+                .map(|_| {
+                    let path = sock_path.clone();
+                    let barrier = barrier.clone();
+                    std::thread::spawn(move || {
+                        barrier.wait();
+                        tokio::runtime::Builder::new_current_thread()
+                            .enable_all()
+                            .build()
+                            .unwrap()
+                            .block_on(async { bind(&path) })
+                    })
+                })
+                .collect::<Vec<_>>();
+            let results = binders
+                .into_iter()
+                .map(|binder| binder.join().unwrap())
+                .collect::<Vec<_>>();
+            let successes = results.iter().filter(|result| result.is_ok()).count();
+            assert_eq!(successes, 1, "attempt {attempt}");
+            drop(results);
+            assert!(!sock_path.exists(), "attempt {attempt}");
+            let lock_path = bind_lock_path(&sock_path);
+            std::fs::remove_file(lock_path).unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn bind_neither_waits_for_nor_follows_a_foreign_lock_file() {
+        let stamp = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!("dr-lock-{}-{stamp}", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+
+        let held = dir.join("held.sock");
+        let lock = std::fs::File::create(bind_lock_path(&held)).unwrap();
+        lock.lock().unwrap();
+        // Waiting here would hang the test, and in production the daemon.
+        let err = bind(&held).err().unwrap();
+        assert!(err.contains("being bound by another process"), "{err}");
+        drop(lock);
+        drop(bind(&held).unwrap());
+
+        let linked = dir.join("linked.sock");
+        let target = dir.join("target");
+        std::os::unix::fs::symlink(&target, bind_lock_path(&linked)).unwrap();
+        assert!(bind(&linked).is_err());
+        assert!(!target.exists());
+
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }
