@@ -53,6 +53,8 @@ CONTROLS = {
     },
     'probe': {
         'alias_conflicts': ('&& previous != answer', '&& false'),
+        'answer_readers_agree': ('Answer::Alias(target) => owner = target,',
+                                 'Answer::Alias(_) => return Err("alias"),'),
     },
     'upstream/mod': {
         'request_storage': ('query.clone()', 'Bytes::copy_from_slice(query)'),
@@ -160,7 +162,7 @@ def main():
     source = scratch / 'src'
     source.mkdir()
     try:
-        for file in ['Cargo.toml', 'Cargo.lock']:
+        for file in ['Cargo.toml', 'Cargo.lock', 'example.config.toml']:
             shutil.copyfile(ROOT / file, scratch / file)
         shutil.copytree(ROOT / 'src', source, dirs_exist_ok=True)
         for name, (file, old, new) in edits.items():
@@ -173,7 +175,7 @@ def main():
         run(scratch, names)
     finally:
         shutil.rmtree(source)
-        for file in ['Cargo.toml', 'Cargo.lock']:
+        for file in ['Cargo.toml', 'Cargo.lock', 'example.config.toml']:
             (scratch / file).unlink(missing_ok=True)
 
 
