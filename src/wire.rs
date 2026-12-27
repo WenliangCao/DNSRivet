@@ -6,12 +6,15 @@
 //! validation without allocating a full DNS message tree.
 
 use std::collections::hash_map::RandomState;
+use std::collections::{HashMap, HashSet};
 use std::hash::{BuildHasher, Hasher};
 
 const HEADER_LEN: usize = 12;
-const TYPE_SOA: u16 = 6;
 const TYPE_CNAME: u16 = 5;
+const TYPE_SOA: u16 = 6;
+const TYPE_DNAME: u16 = 39;
 const TYPE_OPT: u16 = 41;
+const TYPE_RRSIG: u16 = 46;
 // Bound negative caching to ten minutes, even for long-lived zone SOAs.
 pub const MAX_NEGATIVE_TTL: u32 = 600;
 
@@ -405,6 +408,11 @@ pub fn cache_policy(message: &[u8], query_type: u16) -> Option<CachePolicy> {
         return servfail_policy(message);
     }
     let records = response_ttls(message, query_type, message.len() <= 4096)?;
+    // Admission only. A rejected reply still goes to the client, so the TTL
+    // caps built on response_ttls must keep working for it.
+    if !answers_belong_to_question(message)? {
+        return None;
+    }
     let limit = records
         .negative
         .map_or(86_400, |soa| soa.min(MAX_NEGATIVE_TTL));
@@ -416,6 +424,56 @@ pub fn cache_policy(message: &[u8], query_type: u16) -> Option<CachePolicy> {
         opt_offset: records.opt_offset,
         ttl_offsets: records.ttl_offsets,
     })
+}
+
+/// True when every answer is owned by QNAME, by a name its CNAME chain
+/// reaches, or by a DNAME at or above one of those names (RFC 6672).
+fn answers_belong_to_question(message: &[u8]) -> Option<bool> {
+    let mut offset = questions_end(message)?;
+    let mut name = read_name(message, HEADER_LEN)?.0;
+    let mut aliases = HashMap::new();
+    let mut owners = HashSet::new();
+    let mut dnames = HashSet::new();
+    for _ in 0..read_u16(message, 6)? {
+        let owner = read_name(message, offset)?.0;
+        let rr = parse_rr(message, offset)?;
+        offset = rr.end;
+        let signs_dname = rr.kind == TYPE_RRSIG
+            && rr.rdlen >= 2
+            && read_u16(message, rr.rdata_offset) == Some(TYPE_DNAME);
+        if rr.kind == TYPE_DNAME || signs_dname {
+            dnames.insert(owner);
+            continue;
+        }
+        if rr.kind == TYPE_CNAME {
+            let (target, end) = read_name(message, rr.rdata_offset)?;
+            if end != rr.end {
+                return None;
+            }
+            aliases.entry(owner.clone()).or_insert(target);
+        }
+        owners.insert(owner);
+    }
+    // Each step consumes an alias, so the walk is linear and ends on a loop.
+    loop {
+        owners.remove(&name);
+        let mut ancestor = name.as_slice();
+        while !dnames.is_empty() {
+            dnames.remove(ancestor);
+            let len = usize::from(ancestor[0]);
+            if len == 0 {
+                break;
+            }
+            ancestor = &ancestor[1 + len..];
+        }
+        if owners.is_empty() && dnames.is_empty() {
+            return Some(true);
+        }
+        match aliases.remove(&name) {
+            Some(target) => name = target,
+            None => return Some(false),
+        }
+    }
 }
 
 struct ResponseTtls {
@@ -447,16 +505,8 @@ fn response_ttls(message: &[u8], query_type: u16, collect_ttls: bool) -> Option<
     let mut soa_offsets = Vec::new();
     let mut ttl_offsets = TtlOffsets::new();
     let mut has_requested_answer = false;
-    let query_name = read_name(message, HEADER_LEN)?.0;
-    let mut answer_names = Vec::with_capacity(answers);
 
     for index in 0..answers + authorities + additionals {
-        let in_answer = index < answers;
-        let owner = if in_answer {
-            Some(read_name(message, offset)?.0)
-        } else {
-            None
-        };
         let rr = parse_rr(message, offset)?;
         if rr.kind == TYPE_OPT {
             if index < answers + authorities
@@ -482,18 +532,11 @@ fn response_ttls(message: &[u8], query_type: u16, collect_ttls: bool) -> Option<
         if index >= answers + authorities && matches!(rr.kind, 24 | 250) {
             return None;
         }
+        let in_answer = index < answers;
         let in_authority = index >= answers && index < answers + authorities;
 
         if in_answer {
             has_requested_answer |= rr.kind == query_type;
-            let cname_target = if rr.kind == TYPE_CNAME {
-                let rdata_end = rr.rdata_offset.checked_add(rr.rdlen)?;
-                let (target, end) = read_name(message, rr.rdata_offset)?;
-                Some((end == rdata_end).then_some(target)?)
-            } else {
-                None
-            };
-            answer_names.push((owner?, cname_target));
         }
         if in_authority && rr.kind == TYPE_SOA {
             let minimum = soa_minimum(message, &rr)?;
@@ -504,9 +547,6 @@ fn response_ttls(message: &[u8], query_type: u16, collect_ttls: bool) -> Option<
         offset = rr.end;
     }
     if offset != message.len() {
-        return None;
-    }
-    if !answer_owners_reachable(&query_name, &answer_names) {
         return None;
     }
 
@@ -526,26 +566,6 @@ fn response_ttls(message: &[u8], query_type: u16, collect_ttls: bool) -> Option<
         opt_offset,
         ttl_offsets,
     })
-}
-
-fn answer_owners_reachable(query_name: &[u8], answers: &[(Vec<u8>, Option<Vec<u8>>)]) -> bool {
-    let mut reachable = vec![query_name.to_vec()];
-    let mut changed = true;
-    while changed {
-        changed = false;
-        for (owner, target) in answers {
-            if reachable.iter().any(|name| name == owner)
-                && let Some(target) = target
-                && !reachable.iter().any(|name| name == target)
-            {
-                reachable.push(target.clone());
-                changed = true;
-            }
-        }
-    }
-    answers
-        .iter()
-        .all(|(owner, _)| reachable.iter().any(|name| name == owner))
 }
 
 /// Cap the first split reply as well as future cache hits, preserving SOA.MINIMUM.
@@ -2338,14 +2358,93 @@ mod tests {
         assert_eq!(cache_ttl(&badvers, 1), None);
     }
 
+    fn record(owner: &[u8], kind: u16, class: u16, rdata: &[u8]) -> Vec<u8> {
+        let mut rr = owner.to_vec();
+        rr.extend_from_slice(&kind.to_be_bytes());
+        rr.extend_from_slice(&class.to_be_bytes());
+        rr.extend_from_slice(&300u32.to_be_bytes());
+        rr.extend_from_slice(&(rdata.len() as u16).to_be_bytes());
+        rr.extend_from_slice(rdata);
+        rr
+    }
+
+    /// A reply to `name` with the given QTYPE, QCLASS, RCODE and records.
+    fn reply(
+        name: &[u8],
+        (qtype, qclass, rcode): (u16, u16, u8),
+        answers: &[Vec<u8>],
+        authorities: &[Vec<u8>],
+    ) -> Vec<u8> {
+        let mut message = vec![0, 0, 0x81, 0x80 | rcode, 0, 1];
+        for count in [answers.len(), authorities.len(), 0] {
+            message.extend_from_slice(&(count as u16).to_be_bytes());
+        }
+        message.extend_from_slice(name);
+        message.extend_from_slice(&qtype.to_be_bytes());
+        message.extend_from_slice(&qclass.to_be_bytes());
+        for rr in answers.iter().chain(authorities) {
+            message.extend_from_slice(rr);
+        }
+        message
+    }
+
+    fn assert_fallback_ttl_is_capped(message: &[u8]) {
+        let mut capped = message.to_vec();
+        cap_all_ttls(&mut capped, 5);
+        assert_ne!(capped, message, "a rejected reply must still be capped");
+    }
+
     #[test]
-    fn cache_ttl_rejects_answers_owned_by_an_unrelated_name() {
-        let response = vec![
-            0, 1, 0x81, 0x80, 0, 1, 0, 1, 0, 0, 0, 0, 3, b'f', b'o', b'o', 4, b't', b'e', b's',
-            b't', 0, 0, 1, 0, 1, 3, b'b', b'a', b'r', 4, b't', b'e', b's', b't', 0, 0, 1, 0, 1, 0,
-            0, 1, 0x2c, 0, 4, 192, 0, 2, 1,
+    fn cache_ttl_requires_answers_reachable_from_the_question() {
+        let a = |owner: &[u8]| record(owner, 1, 1, &[192, 0, 2, 1]);
+        let cname = |owner: &[u8], target: &[u8]| record(owner, TYPE_CNAME, 1, target);
+        let (foo, bar, baz) = (b"\x03foo\0", b"\x03bar\0", b"\x03baz\0");
+        let old = b"\x03old\0";
+        let dname = record(old, TYPE_DNAME, 1, b"\x03new\0");
+        let dname_rrsig = record(old, TYPE_RRSIG, 1, &[0, TYPE_DNAME as u8]);
+        let (below_old, below_new) = (b"\x01x\x03old\0", b"\x01x\x03new\0");
+        let synthesized = vec![
+            dname.clone(),
+            dname_rrsig,
+            cname(below_old, below_new),
+            a(below_new),
         ];
-        assert_eq!(cache_ttl(&response, 1), None);
+        for (name, answers, cached) in [
+            (&foo[..], vec![a(b"\x03FOO\0")], true),
+            (foo, vec![a(bar)], false),
+            (foo, vec![a(foo), a(bar)], false),
+            // The chain need not be in order.
+            (foo, vec![a(baz), cname(bar, baz), cname(foo, bar)], true),
+            (foo, vec![cname(foo, bar), a(baz)], false),
+            (foo, vec![cname(foo, bar), cname(bar, foo)], true),
+            (foo, vec![cname(foo, bar), cname(bar, foo), a(baz)], false),
+            (below_old, synthesized, true),
+            (foo, vec![dname, a(foo)], false),
+        ] {
+            let message = reply(name, (1, 1, 0), &answers, &[]);
+            assert_eq!(cache_ttl(&message, 1).is_some(), cached, "{answers:?}");
+            assert_fallback_ttl_is_capped(&message);
+        }
+
+        let mut trailing = b"\x03bar\0".to_vec();
+        trailing.push(0);
+        let malformed = reply(foo, (1, 1, 0), &[cname(foo, &trailing)], &[]);
+        assert_eq!(cache_ttl(&malformed, 1), None);
+    }
+
+    #[test]
+    fn long_reversed_alias_chain_is_walked_in_linear_time() {
+        // Rescanning the records for each hop took over 20 seconds here and
+        // would stall the only runtime thread.
+        let name = |i: u32| format!("\x04{i:04}\0").into_bytes();
+        let answers: Vec<_> = (0..3_000)
+            .rev()
+            .map(|i| record(&name(i), TYPE_CNAME, 1, &name(i + 1)))
+            .collect();
+        let message = reply(&name(0), (TYPE_CNAME, 1, 0), &answers, &[]);
+        let start = std::time::Instant::now();
+        assert_eq!(cache_ttl(&message, TYPE_CNAME), Some(300));
+        assert!(start.elapsed() < std::time::Duration::from_secs(5));
     }
 
     #[test]
