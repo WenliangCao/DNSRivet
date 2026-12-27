@@ -452,8 +452,11 @@ A silent single-address legacy server or an established encrypted connection
 may leave requests waiting indefinitely and exhaust the 512 in-flight slots.
 Prefer the 5000 ms default.
 
-Failover is hedged: when an upstream has not answered within 300 ms, the next
-upstream is queried in parallel and the first valid non-SERVFAIL answer wins.
+Failover is hedged. Cold upstreams, and warm upstreams with fewer than four
+successful RTT samples, use a 300 ms hedge delay. After four RTT samples, a warm
+upstream uses an adaptive delay based on smoothed RTT and RTT variation, clamped
+to 50–300 ms. If it has not answered when that delay expires, the next upstream
+is queried in parallel and the first valid non-SERVFAIL answer wins.
 Losing legacy attempts are cancelled; detached encrypted hedge losers are
 deduplicated to at most one pioneer probe per `(upstream, generation)` so stalled
 connections still back off without exhausting the budget. Configured upstream
@@ -897,8 +900,10 @@ loopback 和自身监听地址会被过滤，避免形成递归自环。如果�
 或已建立的加密连接如果一直不应答，查询可能无限挂起并耗尽 512 项并发额度。
 建议保留默认值。
 
-故障转移带对冲：某个上游 300 毫秒内未应答时，会并发查询下一个上游，取先到的
-合法且非 `SERVFAIL` 的应答。落败的 legacy 请求会取消；落败的加密对冲按
+故障转移带对冲：冷连接或 RTT 样本不足四次的热连接使用 300 毫秒延迟。热连接
+积累四次成功 RTT 样本后，延迟根据平滑 RTT 和 RTT 波动自适应，并限制在 50–300 毫秒。
+延迟到期时若上游仍未应答，会并发查询下一个上游，取先到的合法且非 `SERVFAIL` 应答。
+落败的 legacy 请求会取消；落败的加密对冲按
 `(upstream, generation)` 去重，最多保留 1 个先锋探测继续运行至自身超时，让卡住的
 连接仍能断开并退避而不占满并发额度。所有配置上游尝试共用 512 项预算，而系统
 回退与 `system` 分流查询使用独立的 64 项预算，避免卡住的主上游探测饿死回退。
