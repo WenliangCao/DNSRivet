@@ -2728,19 +2728,9 @@ mod tests {
 
                 dns_req[2] |= 0x80;
                 dns_req[3] |= 0x80;
-                // :status 200 plus content-type: application/dns-message.
-                conn.write_plaintext(&h2_frame(
-                    1,
-                    0x04,
-                    req_stream,
-                    &[
-                        0x88, 0x0f, 0x10, 0x17, b'a', b'p', b'p', b'l', b'i', b'c', b'a', b't',
-                        b'i', b'o', b'n', b'/', b'd', b'n', b's', b'-', b'm', b'e', b's', b's',
-                        b'a', b'g', b'e',
-                    ],
-                ))
-                .await
-                .unwrap();
+                conn.write_plaintext(&h2_frame(1, 0x04, req_stream, &[0x88]))
+                    .await
+                    .unwrap();
                 conn.write_plaintext(&h2_frame(0, 0x01, req_stream, &dns_req))
                     .await
                     .unwrap();

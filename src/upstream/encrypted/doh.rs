@@ -280,15 +280,18 @@ fn classify_h2_error(err: h2::Error) -> SendFailure {
 }
 
 fn check_response_headers(parts: &Parts) -> Result<(Option<usize>, u64), SendFailure> {
-    if parts.status != StatusCode::OK {
+    // The POST asks for no range, so a 206 body is incomplete (RFC 9110 §15.3.7).
+    if !parts.status.is_success() || parts.status == StatusCode::PARTIAL_CONTENT {
         return Err(SendFailure::Request(RequestError::HttpStatus(
             parts.status.as_u16(),
         )));
     }
     let headers = &parts.headers;
+    // Every field counts: a second, different type contradicts the first.
     if headers
-        .get(header::CONTENT_TYPE)
-        .is_none_or(|value| value != &DNS_HEADER)
+        .get_all(header::CONTENT_TYPE)
+        .iter()
+        .any(|value| !value.as_bytes().eq_ignore_ascii_case(DNS.as_bytes()))
     {
         return Err(SendFailure::Request(RequestError::Static(
             "invalid content-type",
@@ -402,11 +405,7 @@ mod tests {
             for time in &mut times {
                 let start = Instant::now();
                 for _ in 0..iterations {
-                    let (parts, _) = http::Response::builder()
-                        .header(header::CONTENT_TYPE, DNS)
-                        .body(())
-                        .unwrap()
-                        .into_parts();
+                    let (parts, _) = http::Response::new(()).into_parts();
                     let answer = collect_response(&parts, &[black_box(&frame)]).unwrap();
                     black_box(answer);
                 }
@@ -476,7 +475,6 @@ mod tests {
                         let (parts, _) = http::Response::builder()
                             .header(header::AGE, format!("{age}, 123"))
                             .header(header::AGE, "888")
-                            .header(header::CONTENT_TYPE, DNS)
                             .header(header::CONTENT_LENGTH, dns.len())
                             .body(())
                             .unwrap()
@@ -533,27 +531,30 @@ mod tests {
     }
 
     #[test]
-    fn requires_status_ok_and_dns_message_content_type() {
-        let (missing, _) = http::Response::builder()
-            .status(200)
-            .body(())
-            .unwrap()
-            .into_parts();
-        assert!(check_response_headers(&missing).is_err());
-        let (partial, _) = http::Response::builder()
-            .status(206)
-            .header(header::CONTENT_TYPE, DNS)
-            .body(())
-            .unwrap()
-            .into_parts();
-        assert!(check_response_headers(&partial).is_err());
-        let (valid, _) = http::Response::builder()
-            .status(200)
-            .header(header::CONTENT_TYPE, DNS)
-            .body(())
-            .unwrap()
-            .into_parts();
-        assert!(check_response_headers(&valid).is_ok());
+    fn response_status_and_content_types_must_describe_a_complete_dns_message() {
+        for (status, content_types, accepted) in [
+            (200, &[DNS][..], true),
+            (203, &[DNS], true),
+            (206, &[DNS], false),
+            (404, &[DNS], false),
+            (200, &["Application/DNS-Message"], true),
+            (200, &["text/plain"], false),
+            (200, &[DNS, "text/plain"], false),
+            (200, &["text/plain", DNS], false),
+            // RFC 9110 §8.3 lets the recipient decide when the field is absent.
+            (200, &[], true),
+        ] {
+            let mut response = http::Response::builder().status(status);
+            for value in content_types {
+                response = response.header(header::CONTENT_TYPE, *value);
+            }
+            let (parts, _) = response.body(()).unwrap().into_parts();
+            assert_eq!(
+                check_response_headers(&parts).is_ok(),
+                accepted,
+                "{status} {content_types:?}"
+            );
+        }
     }
 
     #[test]
@@ -565,11 +566,7 @@ mod tests {
             .into_parts();
         assert!(collect_response(&parts, &[]).is_err());
 
-        let (parts, _) = http::Response::builder()
-            .header(header::CONTENT_TYPE, DNS)
-            .body(())
-            .unwrap()
-            .into_parts();
+        let (parts, _) = http::Response::new(()).into_parts();
         let exact = vec![0u8; MAX_DNS_MESSAGE];
         assert_eq!(
             collect_response(&parts, &[&exact]).unwrap().len(),
@@ -579,7 +576,6 @@ mod tests {
         assert!(collect_response(&parts, &[&[0; 11]]).is_err());
 
         let (parts, _) = http::Response::builder()
-            .header(header::CONTENT_TYPE, DNS)
             .header(header::CONTENT_LENGTH, 13)
             .body(())
             .unwrap()
