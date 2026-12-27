@@ -2964,7 +2964,11 @@ resolver #1
         assert!(fixture.path.exists());
 
         drop(guard);
-        let released = release_on_startup_failure_at(&lock_path, || Ok(true)).unwrap();
+        // A child forked by a parallel test can briefly keep the lock.
+        let released = (0..1000).any(|_| {
+            std::thread::sleep(std::time::Duration::from_millis(1));
+            release_on_startup_failure_at(&lock_path, || Ok(true)).unwrap()
+        });
         assert!(released);
     }
 }
