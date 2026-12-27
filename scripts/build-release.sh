@@ -68,7 +68,11 @@ case "$(uname -m)" in
     x86_64) native=x86_64-apple-darwin ;;
     *) echo "unsupported release host architecture" >&2; exit 1 ;;
 esac
-"$cargo" +stable test --all-targets --all-features --locked
+if [ -n "$(git status --porcelain)" ]; then
+    echo "release packages must be built from a clean commit" >&2
+    exit 1
+fi
+scripts/check.sh --negative --history
 for target in aarch64-apple-darwin x86_64-apple-darwin; do
     artifact=$(release_executable "$cargo" "$target" "$work_dir/$target.json")
     slice="$work_dir/dnsrivet-$target"
