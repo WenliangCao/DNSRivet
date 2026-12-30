@@ -141,7 +141,7 @@ impl UpstreamStats {
             proto,
             state,
             srtt_ms: (samples > 0).then(|| self.unpack_ewma().0 as f64 / 1000.0),
-            last_rtt_ms: (last > 0).then(|| last as f64 / 1000.0),
+            last_rtt_ms: (last > 0).then_some(last as f64 / 1000.0),
             ok: self.ok.load(Ordering::Relaxed),
             err: self.err.load(Ordering::Relaxed),
             servfail: self.servfail.load(Ordering::Relaxed),
