@@ -6,6 +6,9 @@ use std::process::{Command, Output};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
+#[path = "../src/test_dns.rs"]
+mod test_dns;
+
 struct TestDirectory(PathBuf);
 
 impl TestDirectory {
@@ -60,6 +63,104 @@ fn config_init_identifies_the_rejected_control_option() {
         // The general help printed below the error lists all options.
         let reason = stderr.lines().next().unwrap();
         assert!(reason.contains(args[0]), "{args:?} produced {reason:?}");
+    }
+}
+
+#[tokio::test]
+async fn disabled_system_fallback_logs_once_per_outage() {
+    use std::time::Duration;
+    use tokio::net::UdpSocket;
+    use tokio::time::timeout;
+
+    struct Daemon(std::process::Child);
+    impl Drop for Daemon {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+
+    let dir = TestDirectory::new();
+    let (addr, udp, tcp) = test_dns::bind_tokio("127.0.0.1:0");
+    let primary = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let backup = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let client = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    std::fs::write(
+        dir.0.join("dnsrivet.toml"),
+        format!(
+            "[service]\nsystem_fallback = false\ncache_enable = false\nlog_path = 'events.log'\n\
+             [listener.0]\nip = '127.0.0.1'\nport = {}\n\
+             [upstream.0]\nendpoint = '{}'\ntimeout = 100\n\
+             [upstream.1]\nendpoint = '{}'\ntimeout = 30\n",
+            addr.port(),
+            primary.local_addr().unwrap(),
+            backup.local_addr().unwrap()
+        ),
+    )
+    .unwrap();
+    drop((udp, tcp));
+    let mut daemon = Daemon(
+        Command::new(env!("CARGO_BIN_EXE_dnsrivet"))
+            .args(["run", "--config", "dnsrivet.toml"])
+            .env_remove("DNSRIVET_SERVICE")
+            .current_dir(&dir.0)
+            .spawn()
+            .unwrap(),
+    );
+    let log = || std::fs::read_to_string(dir.0.join("events.log")).unwrap_or_default();
+    timeout(Duration::from_secs(5), async {
+        while !log().contains("listening on") {
+            assert!(daemon.0.try_wait().unwrap().is_none(), "{}", log());
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+
+    // A SERVFAIL from the primary is not a recovery. Only a good answer
+    // ends the episode and allows the next outage to produce another warning.
+    client.connect(addr).await.unwrap();
+    let query = b"\x12\x34\x01\0\0\x01\0\0\0\0\0\0\x01a\0\0\x01\0\x01";
+    let mut expected = Vec::new();
+    let outage = "WARN  dnsrivet::upstream: all configured upstreams failed \
+                  (upstream.0: timeout after 100ms; upstream.1: timeout after 30ms); \
+                  system DNS fallback disabled; returning SERVFAIL";
+    let recovery =
+        "INFO  dnsrivet::upstream: configured DNS upstreams recovered after a SERVFAIL episode";
+    for _ in 0..2 {
+        for (rcode, event) in [
+            (None, Some(outage)),
+            (None, None),
+            (Some(2), None),
+            (None, None),
+            (Some(0), Some(recovery)),
+            (Some(0), None),
+        ] {
+            client.send(query).await.unwrap();
+            let mut buf = [0; 512];
+            let (n, peer) = timeout(Duration::from_secs(2), primary.recv_from(&mut buf))
+                .await
+                .unwrap()
+                .unwrap();
+            if let Some(rcode) = rcode {
+                buf[2] |= 0x80;
+                buf[3] = 0x80 | rcode;
+                primary.send_to(&buf[..n], peer).await.unwrap();
+            }
+            timeout(Duration::from_secs(2), client.recv(&mut buf))
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(buf[3] & 15, rcode.unwrap_or(2));
+            expected.extend(event);
+            let events = log();
+            let actual: Vec<_> = events
+                .lines()
+                .filter(|line| line.contains(" dnsrivet::upstream: "))
+                .map(|line| line.split_once(' ').unwrap().1)
+                .collect();
+            assert_eq!(actual, expected, "{events}");
+        }
     }
 }
 

@@ -46,6 +46,8 @@ pub struct Manager {
     /// Runtime-refreshable: the watchdog swaps in the current network's DNS
     /// when it recovers a lost takeover. Never persisted to the backup.
     system_fallback: watch::Sender<Vec<SocketAddr>>,
+    /// Automatic fallback only. Explicit system rules use the same server list.
+    pub system_fallback_enabled: bool,
     pub scoped: Option<watch::Sender<Vec<crate::osdns::ScopedRoute>>>,
     route_epoch: watch::Sender<u64>,
     fallback_active: AtomicBool,
@@ -192,6 +194,7 @@ impl Manager {
             attempts: Arc::new(Semaphore::new(MAX_ATTEMPTS)),
             system_attempts: Semaphore::new(MAX_SYSTEM_ATTEMPTS),
             system_fallback: watch::Sender::new(system_fallback),
+            system_fallback_enabled: true,
             scoped: None,
             route_epoch,
             fallback_active: AtomicBool::new(false),
@@ -313,6 +316,15 @@ impl Manager {
     }
 
     pub async fn forward_system_fallback(&self, query: &Bytes, client_tcp: bool) -> Option<Answer> {
+        if !self.system_fallback_enabled {
+            if !self.fallback_failed.swap(true, Ordering::Relaxed) {
+                log::warn!(
+                    "all configured upstreams failed ({}); system DNS fallback disabled; returning SERVFAIL",
+                    self.failure_summary()
+                );
+            }
+            return None;
+        }
         Box::pin(self.query_system_servers(query, client_tcp, true))
             .await
             .map(|bytes| Answer {

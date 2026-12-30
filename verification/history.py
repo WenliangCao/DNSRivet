@@ -104,6 +104,7 @@ HISTORY = [
     ('endpoint-in-error', 'privacy', '09e13f6', 'config', 'format!("{ctx} invalid endpoint host")', 'format!("{ctx} invalid endpoint host {hostport}")'),
     ('false-stopped', 'privacy', '3de8290', 'service/launchd', 'if loaded != Ok(false) {', 'if loaded == Ok(true) {'),
     # Counters.
+    ('disabled-fallback-warning', 'metrics', '5989b9e', 'upstream/mod', 'if !self.fallback_failed.swap(true, Ordering::Relaxed) {', 'if false {'),
     ('servfail-hit-fast', 'metrics', '2825cf7', 'proxy/mod', '            count_client_servfail(metrics, response);\n            return None;', '            return None;'),
     ('servfail-hit-split', 'metrics', '2825cf7', 'proxy/mod', '\n        count_client_servfail(metrics, response);\n        return None;', '\n        return None;'),
     ('servfail-coalesced', 'metrics', '2825cf7', 'proxy/mod', '            count_client_servfail(metrics, &reply);\n', ''),

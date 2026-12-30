@@ -8,7 +8,7 @@ pub(crate) use network::Route;
 
 #[cfg(test)]
 use crate::config::SplitRule;
-use crate::config::{Config, SplitRules, SplitTarget};
+use crate::config::{Config, Service, SplitRules, SplitTarget};
 use crate::control::{self, Controller, StatusSnapshot};
 use crate::metrics::Metrics;
 use crate::osdns::ScopedRoute;
@@ -79,7 +79,9 @@ pub async fn serve(
     let (system_fallback, saved) =
         match crate::osdns::fallback_servers(&config.listeners, managed, route.source()) {
             Ok(crate::osdns::Fallback { servers, saved }) => {
-                if servers.is_empty() {
+                if !config.service.system_fallback {
+                    log::info!("automatic system DNS fallback disabled");
+                } else if servers.is_empty() {
                     log::warn!("no usable system DNS fallback server was found");
                 } else {
                     log::info!("system DNS fallback ready: {servers:?}");
@@ -87,32 +89,23 @@ pub async fn serve(
                 (servers, saved)
             }
             Err(err) => {
-                log::warn!("system DNS fallback unavailable: {err}");
+                log::warn!("system DNS discovery failed: {err}");
                 (Vec::new(), false)
             }
         };
     let retry = saved || system_fallback.is_empty();
-    let flush = Arc::new(tokio::sync::Notify::new());
     let mut manager = Manager::new(config.upstreams, &config.listeners, system_fallback)?;
-    manager.set_recovery_flush(flush.clone());
     let options = network::Options::from(&config.service);
     if options.nat64 || options.vpn {
         let routes = network::discover(route, &config.listeners, options, &[])?;
         manager.scoped = Some(tokio::sync::watch::Sender::new(routes));
     }
-    let mut cache = Cache::new(config.service.cache_enable, config.service.cache_size);
-    cache.split_negative_ttl = config.service.split_negative_ttl;
-    cache.stale_ttl = config.service.serve_stale_ttl;
-    let resolver = Arc::new(Resolver {
-        manager: Arc::new(manager),
-        cache,
-        flush,
-        rules: SplitRules::new(config.split_dns),
-        inflight: Arc::new(Semaphore::new(MAX_INFLIGHT)),
-        metrics: Arc::new(Metrics::new()),
+    let resolver = Arc::new(Resolver::new(
+        manager,
+        &config.service,
+        SplitRules::new(config.split_dns),
         managed,
-        cache_enabled: config.service.cache_enable,
-    });
+    ));
     let tcp_connections = Arc::new(Semaphore::new(MAX_TCP_CONNECTIONS));
 
     for addr in &config.listeners {
@@ -262,10 +255,10 @@ async fn watchdog_loop(server: IpAddr, resolver: Arc<Resolver>) {
                 if let Some(captured) = captured
                     && current
                 {
-                    log::info!("runtime system DNS fallback refreshed: {captured:?}");
+                    log::info!("runtime system DNS servers refreshed: {captured:?}");
                     resolver.update_system(captured);
                 } else if let Some(reason) = capture_error {
-                    log::debug!("runtime system DNS fallback not refreshed: {reason}");
+                    log::debug!("runtime system DNS servers not refreshed: {reason}");
                 }
                 if flap.record_stable(Instant::now()) {
                     set_watchdog_interval(&mut interval, WATCHDOG_INTERVAL);
@@ -288,7 +281,7 @@ async fn watchdog_loop(server: IpAddr, resolver: Arc<Resolver>) {
                             .unwrap_or("no usable DNS server was reported")
                     );
                 } else if current {
-                    log::info!("runtime system DNS fallback refreshed: {captured:?}");
+                    log::info!("runtime system DNS servers refreshed: {captured:?}");
                     resolver.update_system(captured);
                 }
                 if flap.record_reassert(Instant::now()) {
@@ -388,7 +381,8 @@ impl Controller for Resolver {
             cache_entries,
             cache_capacity,
             serve_stale_ttl: self.cache.stale_ttl,
-            fallback_active: self.manager.fallback_active(),
+            system_fallback_enabled: self.manager.system_fallback_enabled,
+            fallback_active: self.manager.system_fallback_enabled && self.manager.fallback_active(),
             system_fallback_queries: self.manager.system_fallback_queries(),
             split_rules: self.rules.len(),
             scoped_routes,
@@ -407,6 +401,25 @@ impl Controller for Resolver {
 }
 
 impl Resolver {
+    fn new(mut manager: Manager, service: &Service, rules: SplitRules, managed: bool) -> Self {
+        let flush = Arc::new(tokio::sync::Notify::new());
+        manager.system_fallback_enabled = service.system_fallback;
+        manager.set_recovery_flush(flush.clone());
+        let mut cache = Cache::new(service.cache_enable, service.cache_size);
+        cache.split_negative_ttl = service.split_negative_ttl;
+        cache.stale_ttl = service.serve_stale_ttl;
+        Self {
+            manager: Arc::new(manager),
+            cache,
+            flush,
+            rules,
+            inflight: Arc::new(Semaphore::new(MAX_INFLIGHT)),
+            metrics: Arc::new(Metrics::new()),
+            managed,
+            cache_enabled: service.cache_enable,
+        }
+    }
+
     fn update_scoped(&self, next: Vec<crate::osdns::ScopedRoute>) {
         let Some(active) = &self.manager.scoped else {
             return;
@@ -3191,6 +3204,111 @@ mod tests {
         for t in [t1, t2, t3] {
             t.abort();
         }
+    }
+
+    #[tokio::test]
+    async fn disabled_system_fallback_sends_no_packets_but_keeps_stale_and_system_rules() {
+        let tls = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let peer = tls.local_addr().unwrap();
+        let loaded = crate::config::load_text(&format!(
+            "[service]\nsystem_fallback = false\n\
+             [upstream.0]\nendpoint = 'tls://{peer}'\n\
+             [upstream.1]\nendpoint = 'https://{peer}/dns-query'\n\
+             [split_dns]\n'internal.test' = 'system'\n"
+        ))
+        .unwrap();
+        assert!(loaded.warnings.is_empty(), "{:?}", loaded.warnings);
+        let config = loaded.config;
+        assert!(
+            config
+                .explain("a.test")
+                .unwrap()
+                .contains("Fallback     disabled")
+        );
+        let (addr, udp, tcp) = crate::test_dns::bind("127.0.0.1:0");
+        udp.set_nonblocking(true).unwrap();
+        tcp.set_nonblocking(true).unwrap();
+        let manager = Manager::new(config.upstreams, &config.listeners, vec![addr]).unwrap();
+        let resolver = Resolver::new(
+            manager,
+            &config.service,
+            SplitRules::new(config.split_dns),
+            false,
+        );
+        let resolve = |query, client_tcp| {
+            resolve_query(
+                &resolver.manager,
+                &resolver.cache,
+                &resolver.rules,
+                query,
+                client_tcp,
+            )
+        };
+
+        // Close each connection after its ClientHello. Both encrypted upstreams must be tried.
+        let failures = tokio::spawn(async move {
+            for _ in 0..2 {
+                let (mut stream, _) = tls.accept().await.unwrap();
+                assert_eq!(stream.read_u8().await.unwrap(), 22);
+            }
+        });
+        let miss = named_a_query(1, &[b"a", b"test"]);
+        let fail = wire::servfail_response(&miss);
+        assert_eq!(resolve(&miss, false).await, fail);
+        tokio::time::timeout(Duration::from_secs(2), failures)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            udp.recv_from(&mut [0; 512]).unwrap_err().kind(),
+            std::io::ErrorKind::WouldBlock
+        );
+
+        // Refreshing the resolver list must never re-enable automatic fallback.
+        resolver.update_system(Vec::new());
+        resolver.update_system(vec![addr]);
+        assert_eq!(resolve(&miss, true).await, fail);
+        let stale = named_a_query(2, &[b"stale", b"test"]);
+        let mut answer = stale.clone();
+        answer[2..4].copy_from_slice(&[0x81, 0x80]);
+        answer[7] = 1;
+        answer.extend_from_slice(&[0xc0, 12, 0, 1, 0, 1, 0, 0, 0, 1, 0, 4, 192, 0, 2, 1]);
+        resolver
+            .cache
+            .insert(&wire::parse_query_meta(&stale).unwrap(), &answer);
+        tokio::time::sleep(Duration::from_millis(1100)).await;
+        let ttl = stale.len() + 6;
+        answer[ttl..ttl + 4].copy_from_slice(&cache::STALE_REPLY_TTL.to_be_bytes());
+        assert_eq!(resolve(&stale, false).await, answer);
+        let status = resolver.snapshot();
+        assert!(!status.system_fallback_enabled);
+        assert!(!status.fallback_active);
+        assert_eq!(
+            udp.recv_from(&mut [0; 512]).unwrap_err().kind(),
+            std::io::ErrorKind::WouldBlock
+        );
+        assert_eq!(
+            tcp.accept().unwrap_err().kind(),
+            std::io::ErrorKind::WouldBlock
+        );
+
+        // Positive control on the very same socket, with fallback still disabled.
+        let hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let responder = tokio::spawn(counting_responder(
+            Arc::new(UdpSocket::from_std(udp).unwrap()),
+            0,
+            60,
+            hits.clone(),
+        ));
+        let split = named_a_query(3, &[b"internal", b"test"]);
+        for client_tcp in [false, true] {
+            let reply = resolve(&split, client_tcp).await;
+            wire::validate_response(&split, &reply).unwrap();
+            assert_eq!(reply[3] & 15, 0);
+        }
+        assert_eq!(hits.load(Ordering::Relaxed), 2);
+        assert_eq!(resolver.manager.system_fallback_queries(), 0);
+        responder.abort();
     }
 
     #[tokio::test]

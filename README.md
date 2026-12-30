@@ -27,7 +27,7 @@ Only root can open that socket, so run them with `sudo`.
 - Post-quantum hybrid TLS key exchange (X25519MLKEM768) via aws-lc-rs, with classical fallback
 - Ordered failover with hedging, per-upstream timeouts, and exponential reconnect backoff
 - Split-DNS suffix routing to `system`, a named upstream, or a direct `IP[:PORT]` resolver (`[split_dns]` / `--split-dns`)
-- Direct fallback to system DNS only when every configured upstream fails to return a DNS response
+- Optional system DNS fallback when no configured upstream answers (`system_fallback`, on by default)
 - Bootstrap resolution that bypasses the system resolver to prevent loops
 - Local UDP and pipelined TCP listeners with bounded concurrency
 - 4,096-entry LRU cache by default, with wire-level TTL aging
@@ -49,6 +49,9 @@ Available as a [preview build](#preview-builds). Changes since 0.4.3:
   on warm upstreams.
 - When no configured upstream responds, answer from cache entries for up to
   300 seconds after they expire (`serve_stale_ttl`, `0` disables this).
+- Set `system_fallback = false` under `[service]` to return `SERVFAIL` when no
+  upstream answers and no cached reply is usable. The default is `true`.
+  Explicit `system` split rules still apply.
 - Add opt-in `vpn_split_dns`, `nat64_discovery` and `split_negative_ttl`.
 - Cache only replies that answer their question.
 - Restore the previous configuration after a failed `restart --config` even if
@@ -407,13 +410,14 @@ sudo dnsrivet restart --config dnsrivet.toml
 If the new service fails its DNS probe or cannot verify an active system DNS
 takeover, DNSRivet restores the previous config and restarts it.
 
-Before taking over macOS DNS, DNSRivet snapshots the effective system DNS
-servers. If every configured upstream fails to return a DNS response, it queries those
-servers directly with a two-second bound per server. A configured SERVFAIL is
-returned if no other configured upstream succeeds; it never triggers system
-fallback. Answers from system fallback are not cached. Loopback and self-listener addresses are
-discarded, so the fallback cannot recurse through DNSRivet. If no usable
-pre-takeover server exists, exhaustion still returns `SERVFAIL`.
+Before taking over macOS DNS, DNSRivet records the current system DNS servers,
+excluding loopback and its own listeners. If no configured upstream answers a
+default-route query, DNSRivet first tries an eligible stale cache entry. If none
+is available and system fallback is enabled, it queries the recorded servers
+directly, allowing two seconds per server. These replies bypass the cache. If
+no server answers, the client receives `SERVFAIL`. A configured upstream's
+`SERVFAIL` counts as a DNS response and is returned if no other configured
+upstream succeeds.
 
 While the service runs, a takeover watchdog re-checks every two minutes
 (immediately on daemon start) that each backed-up network service still
@@ -460,6 +464,7 @@ log_level = "info"
 log_path = ""
 cache_enable = true
 cache_size = 4096
+system_fallback = true
 
 [listener.0]
 ip = "127.0.0.1"
@@ -473,6 +478,12 @@ bootstrap_ip = ""
 timeout = 5000 # milliseconds; omitted = 5000
 ip_stack = "both" # both | v4 | v6
 ```
+
+Set `system_fallback = false` under `[service]` to disable automatic fallback
+to system DNS (default `true`). If no configured upstream answers,
+DNSRivet can still serve an eligible stale answer within `serve_stale_ttl`.
+Otherwise it returns `SERVFAIL` without sending the query to system DNS.
+Explicit `[split_dns]` rules targeting `system` still use those servers.
 
 For foreground listeners reachable from other hosts, bind a specific interface
 address instead of `0.0.0.0` or `::`; wildcard UDP listeners may reply from a
@@ -657,7 +668,7 @@ DNSRivet 是一个以 Rust 编写的小型单进程 DNS 守护程序。它接收
 - 通过 aws-lc-rs 使用后量子混合 TLS 密钥交换（X25519MLKEM768），服务器不支持时回落到传统算法
 - 带对冲的顺序故障转移、独立超时和指数退避重连
 - 按域名后缀分流到 `system`、指定上游或直连 `IP[:PORT]`（`[split_dns]` / `--split-dns`）
-- 所有配置上游均未返回 DNS 应答时，才直接回退到系统 DNS
+- 所有配置上游均未应答时，可回退到系统 DNS（`system_fallback` 默认开启）
 - bootstrap 解析绕过系统 resolver，避免 DNS 自环
 - UDP/TCP 本地监听、有界并发及 TCP 查询流水线
 - 默认 4,096 项 LRU 缓存，直接在 DNS wire 层递减 TTL
@@ -675,6 +686,8 @@ DNSRivet 是一个以 Rust 编写的小型单进程 DNS 守护程序。它接收
 - 通过 macOS 内核事件感知网络变化，路由变化时重试在途的加密查询。
 - 错开时间依次连接 IPv4 和 IPv6 地址，并对热上游自适应调整对冲延迟。
 - 所有配置上游都无响应时，缓存应答过期后最多还能使用 300 秒（`serve_stale_ttl`，设为 `0` 可关闭）。
+- 新增 `[service]` 下的 `system_fallback`（默认 `true`）。设为 `false` 后，所有上游均未应答且没有可用缓存时，
+  直接返回 `SERVFAIL`。显式配置的 `system` 分流仍然生效。
 - 新增可选配置 `vpn_split_dns`、`nat64_discovery` 和 `split_negative_ttl`。
 - 只缓存确实回答了查询的应答。
 - `restart --config` 失败时，即使 launchd 拒绝注册新任务，也会恢复原配置。配置无效时
@@ -938,11 +951,11 @@ sudo dnsrivet restart --config dnsrivet.toml
 如果新服务未通过 DNS 探活，或无法验证活动的系统 DNS 接管，DNSRivet 会恢复旧配置
 并重新启动。
 
-接管 macOS DNS 前，DNSRivet 会记录当时实际生效的系统 DNS。所有配置上游均未返回
-DNS 应答时，才直接查询这些服务器，每台最多等待两秒。配置上游的 SERVFAIL 会在
-其他配置上游均未成功时返回给客户端，不触发系统回退；回退得到的答案不进缓存。
-loopback 和自身监听地址会被过滤，避免形成递归自环。如果没有可用的接管前服务器，
-最终仍返回 `SERVFAIL`。
+接管 macOS DNS 前，DNSRivet 会记录当时生效的系统 DNS，过滤回环地址和自身监听地址。
+对于走默认路由的查询，如果所有配置上游均未应答，DNSRivet 会先尝试使用符合条件的过期缓存。
+缓存不可用且已启用系统回退时，DNSRivet 会直接查询记录的系统 DNS，每台最多等待两秒。
+回退应答不进缓存。没有可用应答时返回 `SERVFAIL`。配置上游返回的 `SERVFAIL` 也算
+DNS 应答，其他配置上游均未成功时会将其返回给客户端。
 
 服务运行期间，接管看门狗每两分钟（守护进程启动时立即执行一次）核对备份内每个
 网络服务是否仍严格指向接管地址。macOS 更新可能重写网络偏好、静默清除接管；
@@ -956,6 +969,11 @@ loopback 和自身监听地址会被过滤，避免形成递归自环。如果�
 
 完整配置见 [`example.config.toml`](example.config.toml)。DoH/DoH3 默认端口为
 443，DoT/DoQ 为 853，传统 DNS 为 53。
+
+在 `[service]` 下设置 `system_fallback = false` 可关闭自动回退到系统 DNS 的功能
+（默认为 `true`）。所有配置上游均未应答时，DNSRivet 仍可在 `serve_stale_ttl`
+规定的时间内使用符合条件的过期缓存。无可用缓存时直接返回 `SERVFAIL`，查询不会
+发往系统 DNS。`[split_dns]` 中显式指向 `system` 的规则仍按配置查询系统 DNS。
 
 前台模式若需向其他主机提供 DNS，应绑定具体接口地址，避免 `0.0.0.0` 或 `::`
 通配监听在多接口环境中用错误的源地址应答。配置校验会对非 loopback 监听发出警告。
