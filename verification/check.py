@@ -95,6 +95,10 @@ CONTROLS = {
         'restore_inventories': ('if backup.location_id.is_some() && list(&backup)? != services {',
                                 'if false {'),
     },
+    'service/mod': {
+        'restart_transaction': ('let rollback = reload().and_then(|()| verify());',
+                                'let rollback = reload();'),
+    },
 }
 
 

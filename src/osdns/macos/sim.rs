@@ -336,6 +336,32 @@ fn one_failure_during_release_can_always_be_retried() {
 }
 
 #[test]
+fn interrupted_restore_is_safe_to_interrupt_again() {
+    // After each fault, kill the retried restore immediately after the same
+    // step (if still reached). A final clean restore must be idempotent.
+    let mut interrupted_twice = 0;
+    at_every_step(&FAILURES, |at, first| {
+        let _mac = boot(typical());
+        take_over(PROXY).unwrap();
+        let (result, steps) = strike(at, first, release);
+        let context = format!("{first:?} at {at}, {result:?}");
+        assert_recoverable(&context);
+        if backup_exists() {
+            let (retry, _) = strike(at, Fault::DieAfter, release);
+            interrupted_twice += usize::from(retry.is_none());
+            assert_recoverable(&format!("{context}, retry {retry:?}"));
+        }
+        release().unwrap_or_else(|e| panic!("{context}: {e}"));
+        assert_eq!(ports(), typical(), "{context}");
+        assert_eq!(takeover_state(), TakeoverState::NotTakenOver);
+        assert!(!release().unwrap(), "{context}");
+        assert_eq!(ports(), typical(), "{context}");
+        steps
+    });
+    assert!(interrupted_twice > 0);
+}
+
+#[test]
 fn a_takeover_never_commits_a_changed_network() {
     at_every_step(&[Fault::AddService, Fault::MoveLocation], |at, fault| {
         let _mac = boot(typical());

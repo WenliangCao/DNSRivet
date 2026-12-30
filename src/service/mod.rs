@@ -185,13 +185,15 @@ pub fn restart(
     if let Some(warning) = launchd::migration_warning(None) {
         eprintln!("warning: {warning}");
     }
-    // Reject a bad configuration before replacing the installed executable.
-    if let Some((replacement, _)) = config_candidate(config_path, generated_config)? {
-        refresh_installed_binary()?;
-        return restart_with_config(&replacement);
-    }
-    let addr = installed_probe_address()?;
-    refresh_installed_binary()?;
+    let addr = match prepare_restart(
+        config_path,
+        generated_config,
+        installed_probe_address,
+        refresh_installed_binary,
+    )? {
+        Restart::Installed(addr) => addr,
+        Restart::Replacement(bytes) => return restart_with_config(&bytes),
+    };
     launchd::restart().map_err(launchd::explain_if_stopped)?;
     wait_for_dns(addr, Duration::from_secs(15))?;
     // The restarted daemon reconciles the takeover itself on its immediate
@@ -216,6 +218,26 @@ pub fn restart(
     })
 }
 
+enum Restart {
+    Installed(SocketAddr),
+    Replacement(Vec<u8>),
+}
+
+fn prepare_restart(
+    config_path: Option<PathBuf>,
+    generated_config: Option<String>,
+    installed: impl FnOnce() -> Result<SocketAddr, String>,
+    refresh: impl FnOnce() -> Result<(), String>,
+) -> Result<Restart, String> {
+    // Either source must have a usable listener before replacing the executable.
+    let plan = match config_candidate(config_path, generated_config)? {
+        Some((bytes, _)) => Restart::Replacement(bytes),
+        None => Restart::Installed(installed()?),
+    };
+    refresh()?;
+    Ok(plan)
+}
+
 /// Poll until every backed-up service points exactly at the takeover address
 /// again (the daemon's first watchdog tick performs the actual reassert).
 fn wait_for_reassertion(server: IpAddr, timeout: Duration) -> bool {
@@ -236,7 +258,21 @@ fn wait_for_reassertion(server: IpAddr, timeout: Duration) -> bool {
 /// the system DNS can already be drifted — so when the installed config and
 /// backup are readable (root), verify the actual per-service DNS lists too.
 pub(crate) fn takeover_status() -> Result<String, String> {
-    match osdns::takeover_state() {
+    report_takeover(
+        osdns::takeover_state(),
+        nix::unistd::geteuid().is_root(),
+        installed_probe_address,
+        osdns::takeover_intact,
+    )
+}
+
+fn report_takeover(
+    state: osdns::TakeoverState,
+    root: bool,
+    installed: impl FnOnce() -> Result<SocketAddr, String>,
+    intact: impl FnOnce(IpAddr) -> Result<bool, String>,
+) -> Result<String, String> {
+    match state {
         osdns::TakeoverState::NotTakenOver => Ok("takeover: not active".into()),
         osdns::TakeoverState::Indeterminate => Err(
             "takeover: indeterminate (backup without marker); watchdog paused; run `sudo dnsrivet stop`".into()
@@ -244,14 +280,14 @@ pub(crate) fn takeover_status() -> Result<String, String> {
         osdns::TakeoverState::Corrupted => Err(
             "takeover: state corrupted (marker without backup); run `sudo dnsrivet stop`".into()
         ),
-        osdns::TakeoverState::Active => match installed_probe_address() {
-            Ok(addr) => match osdns::takeover_intact(addr.ip()) {
+        osdns::TakeoverState::Active => match installed() {
+            Ok(addr) => match intact(addr.ip()) {
                 Ok(true) => Ok("takeover: active".into()),
                 Ok(false) => Err("takeover: armed but drifted (system DNS is not pointing at the proxy); the watchdog reasserts it within its check interval".into()),
                 Err(err) => Err(format!("takeover: armed (verification failed: {err})")),
             },
             // Non-root callers may be unable to inspect a healthy takeover.
-            Err(_) if !nix::unistd::geteuid().is_root() => Ok("takeover: armed (rerun with sudo to verify the system DNS)".into()),
+            Err(_) if !root => Ok("takeover: armed (rerun with sudo to verify the system DNS)".into()),
             Err(err) => Err(format!("takeover: armed (installed configuration unavailable: {err})")),
         },
     }
@@ -269,10 +305,22 @@ pub fn status() -> Result<String, String> {
             }
         ));
     }
-    let addresses = match installed_probe_address() {
+    loaded_status(
+        takeover,
+        installed_probe_address(),
+        osdns::current_loopback_dns,
+    )
+}
+
+fn loaded_status(
+    takeover: String,
+    installed: Result<SocketAddr, String>,
+    loopbacks: impl FnOnce() -> Result<Vec<SocketAddr>, String>,
+) -> Result<String, String> {
+    let addresses = match installed {
         Ok(addr) => vec![addr],
         Err(config_err) => {
-            let addresses = osdns::current_loopback_dns()?;
+            let addresses = loopbacks()?;
             if addresses.is_empty() {
                 // No readable config and no loopback resolver to probe —
                 // exactly the drifted-takeover situation where diagnostics
@@ -761,6 +809,143 @@ mod tests {
     use super::*;
 
     #[test]
+    fn restart_validates_both_sources_before_refreshing_the_executable() {
+        let address: SocketAddr = "127.0.0.1:53".parse().unwrap();
+        for port in [0, 53, 5354] {
+            let config = format!(
+                "[listener.0]\nip='127.0.0.1'\nport={port}\n[upstream.0]\nendpoint='192.0.2.1'"
+            );
+            let refreshed = std::cell::Cell::new(false);
+            let result = prepare_restart(
+                None,
+                Some(config.clone()),
+                || panic!("read installed config"),
+                || {
+                    refreshed.set(true);
+                    Ok(())
+                },
+            );
+            assert_eq!(refreshed.get(), port == 53);
+            match result {
+                Ok(Restart::Replacement(bytes)) => assert_eq!(bytes, config.as_bytes()),
+                Err(_) if port != 53 => {}
+                _ => panic!("wrong plan for port {port}"),
+            }
+        }
+        let result = prepare_restart(None, None, || Err("invalid".into()), || panic!("refreshed"));
+        assert!(matches!(result, Err(e) if e == "invalid"));
+        let result = prepare_restart(None, None, || Ok(address), || Ok(()));
+        assert!(matches!(result, Ok(Restart::Installed(addr)) if addr == address));
+        let result = prepare_restart(None, None, || Ok(address), || Err("copy".into()));
+        assert!(matches!(result, Err(e) if e == "copy"));
+    }
+
+    #[test]
+    fn status_distinguishes_a_marker_from_verified_takeover_and_private_config() {
+        use osdns::TakeoverState::*;
+        for (state, ok, detail) in [
+            (NotTakenOver, true, "not active"),
+            (Indeterminate, false, "watchdog paused"),
+            (Corrupted, false, "marker without backup"),
+        ] {
+            let result = report_takeover(state, true, || unreachable!(), |_| unreachable!());
+            assert_eq!(result.is_ok(), ok);
+            assert!(result.unwrap_or_else(|e| e).contains(detail));
+        }
+        let address: SocketAddr = "127.0.0.2:53".parse().unwrap();
+        for (check, active, detail) in [
+            (Ok(true), true, "takeover: active"),
+            (Ok(false), false, "drifted"),
+            (Err("unreadable".into()), false, "verification failed"),
+        ] {
+            let result = report_takeover(
+                Active,
+                true,
+                || Ok(address),
+                |ip| {
+                    assert_eq!(ip, address.ip());
+                    check
+                },
+            );
+            assert_eq!(result.is_ok(), active);
+            assert!(result.unwrap_or_else(|e| e).contains(detail));
+        }
+        for root in [false, true] {
+            let result =
+                report_takeover(Active, root, || Err("private".into()), |_| unreachable!());
+            assert_eq!(result.is_err(), root);
+            let note = result.unwrap_or_else(|e| e);
+            assert!(note.contains(if root { "unavailable" } else { "sudo" }));
+            let report = loaded_status(note.clone(), Err("private".into()), || Ok(vec![])).unwrap();
+            assert!(report.contains("loaded") && report.contains("probe unavailable"));
+            assert!(report.contains(&note) && !report.contains("takeover: active"));
+        }
+    }
+
+    #[test]
+    fn verify_restart_transaction() {
+        use std::cell::{Cell, RefCell};
+
+        // A transaction is a prefix of write, reload, verify. Only a failure
+        // after publication starts a second transaction with the old bytes.
+        let prefixes = ["W", "WR", "WRV", "WRV"];
+        for activate in 0..=3 {
+            for restore in 0..=3 {
+                let trace = RefCell::new(String::new());
+                let previous = Cell::new(true);
+                let step = |action: char, index: usize, rollback: bool| {
+                    trace.borrow_mut().push(if rollback {
+                        action.to_ascii_lowercase()
+                    } else {
+                        action
+                    });
+                    let (fail, problem) = if rollback {
+                        (restore, "fault-B")
+                    } else {
+                        (activate, "fault-A")
+                    };
+                    (fail != index)
+                        .then_some(())
+                        .ok_or_else(|| problem.to_string())
+                };
+                let result = restart_config_transaction(
+                    b"old",
+                    b"new",
+                    |bytes| {
+                        assert!(bytes == b"old" || bytes == b"new");
+                        let rollback = bytes == b"old";
+                        step('W', 0, rollback)?;
+                        previous.set(rollback);
+                        Ok(())
+                    },
+                    || step('R', 1, previous.get()),
+                    || step('V', 2, previous.get()),
+                );
+                let rollback = matches!(activate, 1 | 2);
+                let mut expected = prefixes[activate].to_owned();
+                if rollback {
+                    expected += &prefixes[restore].to_ascii_lowercase();
+                }
+                assert_eq!(
+                    *trace.borrow(),
+                    expected,
+                    "activate={activate} restore={restore}"
+                );
+                assert_eq!(previous.get(), activate == 0 || (rollback && restore != 0));
+                assert_eq!(result.is_ok(), activate == 3);
+                if let Err(error) = result {
+                    assert!(error.contains("fault-A"), "{error}");
+                    assert_eq!(
+                        error.contains("fault-B"),
+                        rollback && restore != 3,
+                        "{error}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
     fn dns_probe_waits_for_a_matching_complete_answer() {
         let socket = UdpSocket::bind("127.0.0.1:0").unwrap();
         let addr = socket.local_addr().unwrap();
@@ -1123,6 +1308,11 @@ mod tests {
         assert_eq!(read(), new);
         start_config_transaction(&path, Some(old), || Ok(())).unwrap();
         assert_eq!(read(), old);
+        use std::os::unix::fs::PermissionsExt;
+        assert_eq!(
+            std::fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
         std::fs::remove_dir_all(root).unwrap();
     }
 
