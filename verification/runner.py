@@ -13,7 +13,7 @@ ROOT = Path(__file__).resolve().parents[1]
 
 def cargo(root, *args, timeout=600):
     version = subprocess.check_output(['cargo', '-V'], cwd=root, text=True).strip()
-    if 'huacnlee/cargo' not in version:
+    if os.environ.get('GITHUB_ACTIONS') != 'true' and 'huacnlee/cargo' not in version:
         raise SystemExit(f'expected huacnlee/cargo, got {version}')
     # A timed out test may outlive Cargo and keep its stdout pipe open.
     process = subprocess.Popen(['cargo', *args], cwd=root, start_new_session=True,

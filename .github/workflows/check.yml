@@ -22,11 +22,38 @@ jobs:
     timeout-minutes: 45
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      # The runner's own toolchain. The scripts require huacnlee/cargo elsewhere.
-      - run: cargo -V && rustc -V && cargo clippy -V
-      - run: scripts/check.sh --negative
-      # A new advisory or a lost regression test should not wait for a change.
-      - if: github.event_name == 'schedule'
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: '3.13'
+      - name: Preserve the base branch's verification obligations
+        if: github.event_name == 'pull_request'
+        env:
+          BASE: ${{ github.event.pull_request.base.sha }}
         run: |
-          scripts/check.sh --history
-          cargo install cargo-audit --locked && cargo audit
+          guard=verification/preserve.py
+          if git cat-file -e "$BASE:$guard" 2>/dev/null; then
+            git show "$BASE:$guard" > "$RUNNER_TEMP/preserve.py"
+            guard="$RUNNER_TEMP/preserve.py"
+          fi
+          python3 -IB "$guard" "$BASE"
+      - name: Check the formal models and their counterexamples
+        run: |
+          python3 -m pip install --only-binary=:all: --no-deps 'z3-solver==4.15.4'
+          python3 -IB verification/invariants.py
+      - name: Show the runner's Rust toolchain
+        run: |
+          cargo -V
+          rustc -V
+          cargo clippy -V
+      - if: github.event_name != 'schedule'
+        run: scripts/check.sh --negative
+      - if: github.event_name == 'schedule'
+        run: scripts/check.sh --negative --history
+      - name: Audit dependencies
+        if: github.event_name == 'schedule'
+        run: |
+          cargo install cargo-audit --locked
+          cargo audit

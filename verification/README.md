@@ -1,9 +1,12 @@
 # DNSRivet verification
 
-Run on macOS with huacnlee/cargo, Python 3.11+ and the Swift command line tools. The
-full CI run adds the existing Z3 dependency. Install it in a Python environment.
+Local checks require macOS, huacnlee/cargo, Python 3.11+ and the Swift command line
+tools. GitHub Actions uses the runner's Cargo. Pull requests run the negative
+controls, Z3 and the base-branch retention check. The weekly run and the release
+build script use `--negative --history` to replay all registered mutations.
 
     scripts/check.sh
+    scripts/check.sh --negative
     scripts/check.sh --negative --history
     python3 -m pip install 'z3-solver==4.15.4'
     python3 -IB verification/invariants.py
@@ -11,8 +14,9 @@ full CI run adds the existing Z3 dependency. Install it in a Python environment.
 
 The first command checks the verifier, offline Swift snapshot comparisons, formatting,
 Clippy, all locked Rust targets and the foreground executable. It checks the executed
-names against the regression ledger and property controls. The second command also
-reverses production decisions in a private copy inside the Git directory. Run a single
+names against the regression ledger and property controls. `--negative` reverses each
+property's production decision in a private copy inside the Git directory. `--history`
+adds the recorded historical mutations to that run. Run a single
 history edit with `python3 -B verification/history.py bad-a-length`. Run the properties
 alone with `scripts/verify-proxy-fill.sh` or append `wire --negative` for one area.
 
@@ -61,9 +65,8 @@ Only a completed failure from a designated witness counts. Compilation errors, m
 or ambiguous tests, abnormal exits, timeouts and surviving mutations fail the gate.
 CI compares the candidate against the base branch's retention checker when available.
 Keep historical mutation and property IDs, packet cases and regression obligations.
-Review changes to adapters and oracles with the verification code owner. Source edits
-in `history.py` and `check.py` are specific to this implementation. Update their
-anchors and rerun the corresponding negative controls when moving code.
+Source edits in `history.py` and `check.py` are specific to this implementation.
+Update their anchors and rerun the corresponding negative controls when moving code.
 
 Z3 checks satisfiable premises, the negated claim and a deliberately wrong alternative.
 It models TTL arithmetic, ring deletion, label boundaries, permit conservation,
