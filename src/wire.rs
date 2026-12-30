@@ -5,6 +5,8 @@
 //! aging, UDP response truncation, suffix routing, and RFC 5452 / RFC 8484
 //! validation without allocating a full DNS message tree.
 
+#![cfg_attr(kani, feature(stmt_expr_attributes, proc_macro_hygiene))]
+
 use std::collections::hash_map::RandomState;
 use std::collections::{HashMap, HashSet};
 use std::hash::{BuildHasher, Hasher};
@@ -207,6 +209,7 @@ fn parse_edns(message: &[u8], mut offset: usize) -> Option<EdnsMeta> {
         present: false,
         cacheable: true,
     };
+    #[cfg_attr(kani, kani::loop_invariant(offset <= message.len()))]
     for _ in 0..read_u16(message, 10)? {
         let owner = offset;
         let rr = parse_rr(message, offset)?;
@@ -1622,6 +1625,10 @@ fn walk_name(message: &[u8], start: usize, mut visit: impl FnMut(&[u8])) -> Opti
     let mut end = None;
     let mut jumps = 0usize;
     let mut name_len = 0usize;
+    #[cfg_attr(kani, kani::loop_invariant(
+        name_len < 255 && jumps <= 128 && proofs::valid_position(start, cursor, &end, message.len())
+    ))]
+    #[cfg_attr(kani, kani::loop_modifies(&cursor, &end, &jumps, &name_len))]
     loop {
         let len = *message.get(cursor)?;
         if len & 0xc0 == 0xc0 {
@@ -1662,6 +1669,10 @@ fn read_u16(message: &[u8], offset: usize) -> Option<u16> {
 fn read_u32(message: &[u8], offset: usize) -> Option<u32> {
     Some(u32::from_be_bytes(*message.get(offset..)?.first_chunk()?))
 }
+
+#[cfg(kani)]
+#[path = "../verification/wire_kani.rs"]
+mod proofs;
 
 #[cfg(test)]
 mod tests {
