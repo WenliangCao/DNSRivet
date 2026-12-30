@@ -1,11 +1,9 @@
-"""Check that each verification property detects a broken production operation."""
+"""Check that each verification property detects its own production mutation."""
 import argparse
-import os
 from pathlib import Path
-import shutil
-import subprocess
 
-ROOT = Path(__file__).resolve().parents[1]
+import history
+from runner import Mutation, ROOT, cargo, mutate, tests
 
 # Each edit must match once, before the test module. Changes to the production
 # expression force a review here. Never patch the assertion or its oracle.
@@ -95,90 +93,69 @@ CONTROLS = {
         'restore_inventories': ('if backup.location_id.is_some() && list(&backup)? != services {',
                                 'if false {'),
     },
+    'service/mod': {
+        'restart_transaction': ('let rollback = reload().and_then(|()| verify());',
+                                'let rollback = reload();'),
+    },
 }
 
 
-def run(root, names, broken=False):
-    version = subprocess.check_output(['cargo', '-V'], cwd=root, text=True)
-    if 'huacnlee/cargo' not in version and 'GITHUB_ACTIONS' not in os.environ:
-        raise SystemExit(f'expected huacnlee/cargo, got {version}')
-    pattern = names[0] if len(names) == 1 else 'verify_'
-    if len({name.rsplit('::', 1)[0] for name in names}) == 1 and len(names) > 1:
-        pattern = names[0].rsplit('::', 1)[0] + '::verify_'
-    result = subprocess.run(
-        ['cargo', 'test', '--locked', '--bin', 'dnsrivet', pattern, '--', '--format', 'pretty'],
-        cwd=root, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
-    )
-    lines = result.stdout.splitlines()
-    expected = 'FAILED' if broken else 'ok'
-    if (result.returncode != (101 if broken else 0)
-            or any(f'test {test} ... {expected}' not in lines for test in names)):
-        raise SystemExit(result.stdout + f'\nExpected {expected} for {names}')
-    if not broken:
-        for line in lines:
-            if line.startswith('test ') and '::verify_' in line and line.split()[1] not in names:
-                raise SystemExit(f'Add the missing negative control for {line}')
-    if broken:
-        panic = next(line for line in lines if 'panicked at' in line)
-        print(f'DETECTED {panic}', flush=True)
-    else:
-        print(next(line for line in lines if line.startswith('test result:')), flush=True)
+def controls(module=None):
+    edits = []
+    for path, mutations in CONTROLS.items():
+        if module and path != module:
+            continue
+        prefix = path.removesuffix('/mod').replace('/', '::')
+        for name, (old, new) in mutations.items():
+            test = f'{prefix}::tests::verify_{name}'
+            edit = Mutation(test, Path(f'src/{path}.rs'), old, new, (test,))
+            edit.source()
+            edits.append(edit)
+    if not edits:
+        raise SystemExit('No verification properties selected')
+    return edits
 
 
-def validate_documented_count():
-    count = sum(len(mutations) for mutations in CONTROLS.values())
-    guide = ' '.join((ROOT / 'verification/README.md').read_text().split())
-    expected = (
-        f'The primary correctness evidence comes from the {count} production Rust verification '
-        f'properties (with {count} negative-control mutations in `verification/check.py`) that'
-    )
-    if expected not in guide:
-        raise SystemExit(
-            'Update verification/README.md property and negative-control counts to match '
-            'verification/check.py'
-        )
+def check_properties(edits, ran):
+    expected = {edit.name for edit in edits}
+    actual = {name for name in ran if name.split('::')[-1].startswith('verify_')}
+    if expected != actual:
+        raise SystemExit(f'Properties missing or without a control: {sorted(expected ^ actual)}')
+    print(f'{len(expected)} properties executed with registered negative controls')
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('module', nargs='?', choices=list(CONTROLS))
-    parser.add_argument('--negative', action='store_true', help='also run each change on a scratch copy')
+    parser.add_argument('--negative', action='store_true', help='also run each mutation')
+    parser.add_argument('--suite', action='store_true', help='lint and run all targets and contracts')
+    parser.add_argument('--history', action='store_true', help='also replay historical regressions')
     args = parser.parse_args()
-    validate_documented_count()
-    edits = {}
-    for module, mutations in CONTROLS.items():
-        if args.module and module != args.module:
-            continue
-        prefix = module.removesuffix('/mod').replace('/', '::')
-        for name, (old, new) in mutations.items():
-            edits[f'{prefix}::tests::verify_{name}'] = (Path(f'src/{module}.rs'), old, new)
-    names = list(edits)
-    run(ROOT, names)
-    if not args.negative:
-        return
-    # Only delete files we copy. Leave Cargo-managed output alone.
-    gitdir = subprocess.check_output(['git', 'rev-parse', '--absolute-git-dir'], cwd=ROOT, text=True)
-    scratch = Path(gitdir.strip()) / 'dnsrivet-checks'
-    scratch.mkdir(exist_ok=True)
-    # Claim only a fresh source directory, even when another suite is running.
-    source = scratch / 'src'
-    source.mkdir()
-    try:
-        for file in ['Cargo.toml', 'Cargo.lock', 'example.config.toml']:
-            shutil.copyfile(ROOT / file, scratch / file)
-        shutil.copytree(ROOT / 'src', source, dirs_exist_ok=True)
-        for name, (file, old, new) in edits.items():
-            code = (ROOT / file).read_text()
-            if code.count(old) != 1 or old not in code.partition('mod tests {')[0]:
-                raise SystemExit(f'Review {name} against {file}. Production expression changed.')
-            (scratch / file).write_text(code.replace(old, new))
-            run(scratch, [name], broken=True)
-            (scratch / file).write_text(code)
-        run(scratch, names)
-    finally:
-        shutil.rmtree(source)
-        for file in ['Cargo.toml', 'Cargo.lock', 'example.config.toml']:
-            (scratch / file).unlink(missing_ok=True)
+    if args.module and (args.suite or args.history):
+        parser.error('select a single module or the repository suite')
+    edits = controls(args.module)
+    selected = edits.copy() if args.negative else []
+    if args.suite or args.history:
+        cases = history.regressions()
+        variants = history.variants(cases)
+        for command in [('fmt', '--check'), ('clippy', '--all-targets', '--locked', '--', '-D', 'warnings')]:
+            status, output = cargo(ROOT, *command)
+            if status:
+                raise SystemExit(output)
+        ran = tests(ROOT)
+        history.check_regressions(cases, ran)
+        if args.history:
+            selected.extend(variants)
+    else:
+        prefix = edits[0].name.rsplit('::', 1)[0] + '::verify_' if args.module else 'verify_'
+        ran = tests(ROOT, pattern=prefix)
+    check_properties(edits, ran)
+    if selected:
+        results = mutate(selected, ran)
+        survivors = [name for name, failed in results.items() if not failed]
+        if survivors:
+            raise SystemExit(f'Undetected negative controls: {survivors}')
+        print(f'{len(selected)} mutations detected by registered witnesses')
 
 
 if __name__ == '__main__':

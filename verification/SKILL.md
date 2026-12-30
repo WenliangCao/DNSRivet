@@ -12,15 +12,14 @@ its own command, property, bound, counterexample and maintenance record.
 Install Z3 as described in [README.md](README.md) and run the complete suite
 from the repository root.
 
-    scripts/verify-proxy-fill.sh
-    scripts/verify-proxy-fill.sh --negative
+    scripts/check.sh --negative --history
     python3 verification/invariants.py
 
 Read verification/README.md for the subsystem matrix and assumptions. The
 runner executes production Rust functions, checks all registered property names, and
 compiles every listed production mutation in the negative run. `verification/invariants.py`
-adds seven standalone arithmetic and bitvector model checks with satisfiable
-negative controls; they are not mechanically linked to Rust code.
+checks arithmetic, bitvector and state-transition models with satisfiable
+negative controls. Review the assumptions against the implementation on each change.
 
 The checks are bounded. They do not prove arbitrary client counts, weak memory,
 all kernel schedules, TLS internals, operating system behavior, or the

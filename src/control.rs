@@ -695,10 +695,18 @@ mod tests {
         let held = dir.join("held.sock");
         let lock = std::fs::File::create(bind_lock_path(&held)).unwrap();
         lock.lock().unwrap();
-        // Waiting here would hang the test, and in production the daemon.
-        let err = bind(&held).err().unwrap();
+        // Release even if a regression blocks the reactor in flock. The
+        // observed bind result, never an external suite timeout, is evidence.
+        let (finished, release) = std::sync::mpsc::channel::<()>();
+        let holder = std::thread::spawn(move || {
+            let _ = release.recv_timeout(std::time::Duration::from_secs(5));
+            drop(lock);
+        });
+        let result = bind(&held);
+        drop(finished);
+        holder.join().unwrap();
+        let err = result.err().expect("contended bind must fail immediately");
         assert!(err.contains("being bound by another process"), "{err}");
-        drop(lock);
         drop(bind(&held).unwrap());
 
         let linked = dir.join("linked.sock");

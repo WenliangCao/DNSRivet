@@ -1,21 +1,12 @@
 #!/usr/bin/env python3
-"""Undo past fixes one at a time and record which tests notice.
-
-Each entry reverts the deciding expression of a fix in a scratch copy, then runs
-the whole test suite. A survivor is a past defect that could return unnoticed.
-Survivors in KNOWN_GAPS are reported. Any other survivor fails the run.
-A new entry may say `pending` until its fix has a commit.
-"""
+"""Replay individual past defects against their registered behavioral witnesses."""
 import argparse
+import csv
 import json
-import os
 from pathlib import Path
 import re
-import shutil
-import signal
-import subprocess
 
-ROOT = Path(__file__).resolve().parents[1]
+from runner import Mutation, ROOT, mutate, resolve, tests
 
 # (id, defect class, fix, file, current expression, reverted expression)
 HISTORY = [
@@ -26,6 +17,7 @@ HISTORY = [
     ('stray-owner', 'answer', 'acc71d4', 'wire', 'if !owners.is_empty() || !dnames.is_empty() {', 'if false {'),
     ('nxdomain-answer', 'answer', '1ee4462', 'wire', 'if rcode == 3 && has_requested_answer {', 'if false {'),
     ('bad-a-length', 'answer', 'f3d6c1a', 'wire', 'TYPE_A if rr.rdlen != 4 => return None,', ''),
+    ('bad-aaaa-length', 'answer', 'f3d6c1a', 'wire', 'TYPE_AAAA if rr.rdlen != 16 => return None,', ''),
     ('duplicate-alias-ttl', 'answer', '90517d5', 'wire', '*lifetime = (*lifetime).min(ttl);', 'let _ = lifetime;'),
     ('bootstrap-owner', 'answer', '13ff7ae', 'wire', 'if reachable.contains(&owner) {', 'if true {'),
     ('bootstrap-trailing', 'answer', '68d3c59', 'wire', 'if offset != response.len() {', 'if false {'),
@@ -56,11 +48,11 @@ HISTORY = [
     ('route-retires-system', 'network', 'e983be4', 'proxy/mod', '        self.manager.set_system_fallback(Vec::new());\n', ''),
     ('route-wakes-queries', 'network', 'ea324f1', 'proxy/mod', '        self.manager.notify_route_change();\n', ''),
     ('route-retires-cache', 'network', 'a13374e', 'proxy/mod', '        self.route_changed();\n', ''),
-    ('old-scan-dropped', 'network', '828f33d', 'proxy/network', '&& scoped_generation == link_generation', ''),
-    ('old-probe-dropped', 'network', 'e983be4', 'proxy/network', '&& generation == discovery.generation', ''),
+    ('old-scan-dropped', 'network', '828f33d', 'proxy/network', 'if started == self.link_generation {', 'if true {'),
+    ('old-probe-dropped', 'network', 'e983be4', 'proxy/network', 'if started != self.generation {', 'if false {'),
     ('watchdog-old-route', 'network', 'fa14e21', 'proxy/mod', 'if self.route.source().is_some()', 'if true || self.route.source().is_some()'),
     ('watchdog-round-trip', 'network', '224d088', 'proxy/mod', '&& matches!(self.routes.has_changed(), Ok(false))', ''),
-    ('sleep-clock', 'network', '3c01948', 'main', 'ClockId::CLOCK_MONOTONIC)', 'ClockId::from_raw(nix::libc::CLOCK_UPTIME_RAW))'),
+    ('sleep-clock', 'network', '3c01948', 'main', '= nix::time::ClockId::CLOCK_MONOTONIC;', '= nix::time::ClockId::from_raw(nix::libc::CLOCK_UPTIME_RAW);'),
     # Racing, budgets and overload.
     ('stagger-spin', 'budget', '285d9df', 'upstream/encrypted', 'stagger_at.filter(|_| set.len() < MAX_CONCURRENT_DIALS)', 'stagger_at'),
     ('overload-plaintext', 'budget', '2b5f49e', 'upstream/mod', 'ConfiguredOutcome::Incomplete => ForwardDecision::Failed,', 'ConfiguredOutcome::Incomplete => ForwardDecision::FallbackNeeded,'),
@@ -70,7 +62,7 @@ HISTORY = [
     ('partial-servfail', 'budget', '91f4397', 'upstream/mod', 'if self.reusable == configured {', 'if true {'),
     ('pioneer-detach', 'budget', '36c4435', 'upstream/mod', 'attempts.detach_all();', ''),
     ('watcher-spin', 'budget', '0f84c49', 'proxy/events', '.is_some_and(|first| now.saturating_duration_since(first) <= WATCHER_ERROR_WINDOW)', '.is_some_and(|_| false)'),
-    ('recv-error-spin', 'budget', '0f84c49', 'proxy/mod', 'log::warn!("udp recv error: {err}");\n            }\n            tokio::time::sleep(Duration::from_millis(50)).await;\n            continue;', 'log::warn!("udp recv error: {err}");\n            }\n            continue;'),
+    ('recv-error-spin', 'budget', '0f84c49', 'proxy/mod', '    tokio::time::sleep(Duration::from_millis(50)).await;\n}', '}'),
     # Ownership and restoration of the system DNS settings.
     ('loopback-snapshot', 'takeover', 'ad5bcc6', 'osdns/macos', 'parse_dns_socket(existing).is_ok_and(|addr| addr.ip().to_canonical() == server)', 'parse_dns_socket(existing).is_ok_and(|_| false)'),
     ('rollback-count', 'takeover', '617599c', 'osdns/macos', '            attempted += 1;\n            set(&service.service)\n', '            set(&service.service)?;\n            attempted += 1;\n            Ok(())\n'),
@@ -98,7 +90,7 @@ HISTORY = [
     ('takeover-after-probe', 'takeover', '0293cd7', 'service/mod', '    probe().map_err(|err| cleanup(format!("service started but failed its DNS probe: {err}")))?;\n', '    let _ = probe;\n'),
     ('probe-any-answer', 'takeover', '0293cd7', 'service/mod', 'crate::probe::check_response(reply).map_err(str::to_owned)', 'Ok::<(), String>(())'),
     ('foreground-watchdog', 'takeover', '86f1c3d', 'proxy/mod', '    if !managed {\n        return None;\n    }\n', '    let _ = managed;\n'),
-    ('watchdog-stamp', 'takeover', '0f84c49', 'osdns/macos', 'self.checked = self.seen;', 'self.checked = watchdog_stamp();'),
+    ('watchdog-stamp', 'takeover', '08bb1e7', 'osdns/macos', 'self.checked = self.seen;', 'self.checked = watchdog_stamp();'),
     # Private data in logs and errors.
     ('log-redaction', 'privacy', '09e13f6', 'logger', '        if let Cow::Owned(safe) = redact(&line) {\n            line = safe;\n        }\n', ''),
     ('log-escaping', 'privacy', '1303b4a', 'logger', 'let mut line = escape_control_characters(&format!(', 'let mut line = std::convert::identity(format!('),
@@ -120,7 +112,7 @@ HISTORY = [
     ('log-symlink', 'files', 'c05c1f0', 'logger', '                .custom_flags(nix::fcntl::OFlag::O_NOFOLLOW.bits())\n', ''),
     ('bind-lock-waits', 'files', '43d8349', 'control', 'crate::osdns::lock::FsLock::try_acquire(&bind_lock_path(path))?', 'crate::osdns::lock::FsLock::acquire(&bind_lock_path(path)).map(Some)?'),
     ('foreign-socket', 'files', 'e5d2c3d', 'control', '            && meta.ino() == self.ino\n', ''),
-    ('directory-sync', 'files', '8b6c700', 'atomic_file', '    if let Some(parent) = temporary.path.parent()\n        && let Err(err)', '    if let Some(parent) = temporary.path.parent()\n        && false\n        && let Err(err)'),
+    ('directory-sync', 'files', '8b6c700', 'atomic_file', '&& let Err(err) = sync(&parent)', '&& false && let Err(err) = sync(&parent)'),
     ('mapped-listener', 'files', 'dd4b72c', 'config', '        let ip = ip.to_canonical();\n        if !ip.is_loopback()', '        if !ip.is_loopback()'),
     ('mapped-self-dial', 'files', '694b806', 'upstream/mod', '(listener.ip().to_canonical() == ip ||', '(listener.ip() == addr.ip() ||'),
     ('config-field-list', 'files', '8fe095f', 'config', '                    | "serve_stale_ttl"\n', ''),
@@ -132,113 +124,67 @@ HISTORY = [
     ('candidate-quadratic', 'regression', '7ccc1f0', 'upstream/bootstrap', 'if unique == 16 && ips.len() > 32 {', 'if false {'),
 ]
 
-# Nothing in the test suite can observe these. Each needs what the note says.
-KNOWN_GAPS = {
-    'directory-sync': 'power loss after a rename',
-    'candidate-quadratic': 'a cost, not a result: benchmark_candidate_order',
-    'recv-error-spin': 'a listener socket that fails',
-    'sleep-clock': 'a Mac that has slept since boot',
-    'old-scan-dropped': 'refresh_loop without the OS',
-    'old-probe-dropped': 'refresh_loop without the OS',
-}
 
-# These block forever when reverted. Any other timeout says only that the Mac was busy.
-HANGS = {'bind-lock-waits'}
-
-
-def production(code):
-    return code.partition('mod tests {')[0]
+def regressions():
+    cases = {}
+    with (ROOT / 'verification/regressions.tsv').open() as source:
+        for row in csv.DictReader(source, delimiter='\t'):
+            key = row['id']
+            if (key in cases or not re.fullmatch('[a-z0-9-]+', key) or not row['guarantee'].strip()
+                    or not row['area'] or not row['checks'].split() or None in row):
+                raise SystemExit(f'Invalid or duplicate regression: {row}')
+            cases[key] = row['checks'].split()
+    if not cases:
+        raise SystemExit('No historical regressions')
+    return cases
 
 
-def broken(entry):
-    name, _, _, module, old, new = entry
-    code = (ROOT / f'src/{module}.rs').read_text()
-    count = production(code).count(old)
-    if count != 1:
-        raise SystemExit(f'Review {name}: its expression occurs {count} times in src/{module}.rs')
-    return code.replace(old, new, 1)
+def variants(cases, names=()):
+    edits = []
+    seen = set()
+    for name, _, key, module, old, new in HISTORY:
+        if name in seen or key not in cases:
+            raise SystemExit(f'Duplicate or unregistered historical mutation {name}: {key}')
+        seen.add(name)
+        if not names or name in names:
+            path = Path(module) if module.startswith('scripts/') else Path(f'src/{module}.rs')
+            edit = Mutation(name, path, old, new, tuple(cases[key]))
+            edit.source()
+            edits.append(edit)
+    if not edits or (names and len(names) != len(edits)):
+        raise SystemExit(f'Empty, unknown or repeated mutation selection: {names}')
+    return edits
 
 
-def run_tests(root):
-    # A hung test outlives cargo and keeps the pipe open. Stop the whole group.
-    child = subprocess.Popen(
-        ['cargo', 'test', '--locked', '--no-fail-fast',
-         '--bin', 'dnsrivet', '--test', 'config_init'],
-        cwd=root, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
-        start_new_session=True)
-    try:
-        out = child.communicate(timeout=90)[0]
-    except subprocess.TimeoutExpired:
-        os.killpg(child.pid, signal.SIGKILL)
-        child.communicate()
-        return 'hang', []
-    if 'could not compile' in out:
-        return 'compile', [line for line in out.splitlines() if line.startswith('error')][:3]
-    failed = sorted(set(re.findall(r'^test (\S+) \.\.\. FAILED', out, re.M))
-                    | set(re.findall(r'^    (\S+::\S+)$', out, re.M)))
-    return ('caught' if child.returncode else 'survived'), failed
+def check_regressions(cases, ran):
+    for names in cases.values():
+        resolve(names, ran)
+    print(f'{len(cases)} regressions have executed witnesses')
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('names', nargs='*')
-    parser.add_argument('--check', action='store_true', help='only check that every expression still exists')
+    parser.add_argument('--check', action='store_true', help='only check registry and edit anchors')
     parser.add_argument('--json', type=Path)
     args = parser.parse_args()
-    version = subprocess.check_output(['cargo', '-V'], text=True)
-    if 'huacnlee/cargo' not in version and 'GITHUB_ACTIONS' not in os.environ:
-        raise SystemExit(f'expected huacnlee/cargo, got {version}')
-    entries = [e for e in HISTORY if not args.names or e[0] in args.names]
-    variants = [broken(entry) for entry in entries]
+    cases = regressions()
+    edits = variants(cases, args.names)
     if args.check:
-        print(f'{len(entries)} past fixes are still in the source')
+        print(f'{len(edits)} past defects still have a distinct production mutation')
         return
-    gitdir = subprocess.check_output(['git', 'rev-parse', '--absolute-git-dir'], cwd=ROOT, text=True)
-    scratch = Path(gitdir.strip()) / 'dnsrivet-checks'
-    scratch.mkdir(exist_ok=True)
-    source = scratch / 'src'
-    source.mkdir()  # Fails while another run owns the directory.
-    copies = ['tests', 'Cargo.toml', 'Cargo.lock', 'example.config.toml']
-    results = []
-    try:
-        shutil.copytree(ROOT / 'src', source, dirs_exist_ok=True)
-        for item in copies:
-            origin = ROOT / item
-            if origin.is_dir():
-                shutil.copytree(origin, scratch / item, dirs_exist_ok=True)
-            elif origin.exists():
-                shutil.copyfile(origin, scratch / item)
-        state, failed = run_tests(scratch)
-        if state != 'survived':
-            raise SystemExit(f'The unmodified copy does not pass: {state} {failed}')
-        for entry, variant in zip(entries, variants):
-            name, kind, fix, module, _, _ = entry
-            path = scratch / f'src/{module}.rs'
-            code = path.read_text()
-            path.write_text(variant)
-            state, failed = run_tests(scratch)
-            path.write_text(code)
-            results.append(dict(name=name, kind=kind, fix=fix, state=state, tests=failed))
-            print(f'{state:9} {kind:10} {name:24} {" ".join(failed[:2])}', flush=True)
-    finally:
-        for item in ['src', *copies]:
-            target = scratch / item
-            if target.is_dir():
-                shutil.rmtree(target)
-            else:
-                target.unlink(missing_ok=True)
+    ran = tests(ROOT)
+    check_regressions(cases, ran)
+    failures = mutate(edits, ran)
     if args.json:
-        args.json.write_text(json.dumps(results, indent=1))
-    slow = [r['name'] for r in results if r['state'] == 'hang' and r['name'] not in HANGS]
-    if slow:
-        raise SystemExit(f'Timed out, run again: {", ".join(slow)}')
-    gaps = [r['name'] for r in results if r['state'] == 'survived' and r['name'] not in KNOWN_GAPS]
-    if gaps:
-        raise SystemExit(f'Nothing detects the return of: {", ".join(gaps)}')
-    closed = [r['name'] for r in results if r['state'] != 'survived' and r['name'] in KNOWN_GAPS]
-    if closed:
-        raise SystemExit(f'No longer a gap: {", ".join(closed)}')
-    print(f'{len(entries)} past fixes checked')
+        results = [dict(name=name, kind=kind, fix=key, tests=failures[name],
+                        state='caught' if failures[name] else 'survived')
+                   for name, kind, key, *_ in HISTORY if name in failures]
+        args.json.write_text(json.dumps(results, indent=1) + '\n')
+    survivors = [name for name, failed in failures.items() if not failed]
+    if survivors:
+        raise SystemExit(f'Undetected historical regressions: {survivors}')
+    print(f'{len(edits)} historical mutations detected')
 
 
 if __name__ == '__main__':
