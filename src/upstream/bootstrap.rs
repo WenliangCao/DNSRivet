@@ -339,6 +339,10 @@ fn order_candidates(ips: &mut Vec<IpAddr>) {
     // Prefer IPv4 while preserving the resolver's order within each family.
     // Even non-adjacent repeats must consume just one share of the deadline.
     ips.sort_by_key(IpAddr::is_ipv6);
+    deduplicate(ips);
+}
+
+fn deduplicate<T: Copy + Eq + std::hash::Hash>(ips: &mut Vec<T>) {
     let mut unique = 0;
     for index in 0..ips.len() {
         // Keep small and repetitive answers allocation-free. Once a linear
@@ -614,6 +618,43 @@ mod tests {
                 if distinct == count && count <= 4 {
                     break;
                 }
+            }
+        }
+    }
+
+    #[test]
+    fn large_candidate_lists_have_a_linear_comparison_budget() {
+        use std::cell::Cell;
+        use std::hash::{Hash, Hasher};
+
+        #[derive(Clone, Copy, Eq)]
+        struct Address<'a>(usize, &'a Cell<usize>);
+        impl PartialEq for Address<'_> {
+            fn eq(&self, other: &Self) -> bool {
+                self.1.set(self.1.get() + 1);
+                self.0 == other.0
+            }
+        }
+        impl Hash for Address<'_> {
+            fn hash<H: Hasher>(&self, state: &mut H) {
+                self.0.hash(state);
+            }
+        }
+
+        for size in [32, 256, 4096] {
+            for distinct in [4, 16, size / 2, size] {
+                let comparisons = Cell::new(0);
+                let mut ips: Vec<_> = (0..size)
+                    .map(|i| Address(i % distinct, &comparisons))
+                    .collect();
+                deduplicate(&mut ips);
+                assert!(ips.iter().map(|ip| ip.0).eq(0..distinct));
+                // Allow the small linear prefix and ample room for hash collisions.
+                assert!(
+                    comparisons.get() <= 32 * size,
+                    "{size}/{distinct}: {} comparisons",
+                    comparisons.get()
+                );
             }
         }
     }

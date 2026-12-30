@@ -483,6 +483,13 @@ impl Resolver {
     }
 }
 
+async fn udp_receive_error(last_warning: &mut Option<Instant>, err: std::io::Error) {
+    if warning_due(last_warning) {
+        log::warn!("udp recv error: {err}");
+    }
+    tokio::time::sleep(Duration::from_millis(50)).await;
+}
+
 async fn udp_loop(sock: Arc<UdpSocket>, resolver: Arc<Resolver>) {
     // The extra byte detects datagrams clipped by recv_from. Oversized input
     // must not be forwarded as if it were a complete, valid 4 KiB query.
@@ -491,10 +498,7 @@ async fn udp_loop(sock: Arc<UdpSocket>, resolver: Arc<Resolver>) {
     let mut last_warning = None;
     loop {
         if let Err(err) = sock.readable().await {
-            if warning_due(&mut last_warning) {
-                log::warn!("udp recv error: {err}");
-            }
-            tokio::time::sleep(Duration::from_millis(50)).await;
+            udp_receive_error(&mut last_warning, err).await;
             continue;
         }
         for _ in 0..UDP_BATCH_LIMIT {
@@ -502,10 +506,7 @@ async fn udp_loop(sock: Arc<UdpSocket>, resolver: Arc<Resolver>) {
                 Ok(received) => received,
                 Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => break,
                 Err(err) => {
-                    if warning_due(&mut last_warning) {
-                        log::warn!("udp recv error: {err}");
-                    }
-                    tokio::time::sleep(Duration::from_millis(50)).await;
+                    udp_receive_error(&mut last_warning, err).await;
                     break;
                 }
             };
@@ -1367,6 +1368,16 @@ async fn wait_for_shutdown() {
 mod tests {
     use super::*;
 
+    #[tokio::test(start_paused = true)]
+    async fn persistent_udp_errors_yield_even_while_log_messages_are_suppressed() {
+        let mut warning = None;
+        for _ in 0..20 {
+            let start = tokio::time::Instant::now();
+            udp_receive_error(&mut warning, std::io::Error::other("injected")).await;
+            assert!(start.elapsed() >= Duration::from_millis(50));
+        }
+    }
+
     #[test]
     fn only_a_managed_service_can_start_the_takeover_watchdog() {
         let listeners = ["127.0.0.2:53".parse().unwrap()];
@@ -1379,7 +1390,7 @@ mod tests {
     }
     use crate::config::{IpStack, Proto, Upstream};
 
-    fn test_resolver(
+    pub(super) fn test_resolver(
         manager: Arc<Manager>,
         cache: Cache,
         inflight: Arc<Semaphore>,

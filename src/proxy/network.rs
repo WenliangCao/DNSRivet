@@ -136,6 +136,8 @@ const DELAYS: [u64; 4] = [1, 2, 5, 30];
 struct Discovery {
     route: Route,
     generation: u64,
+    links: Option<Vec<u32>>,
+    link_generation: u64,
     failures: usize,
     due: Option<Duration>,
 }
@@ -155,6 +157,49 @@ impl Discovery {
     fn failed(&mut self, now: Duration) {
         self.due = Some(now + Duration::from_secs(DELAYS[self.failures]));
         self.failures = (self.failures + 1).min(DELAYS.len() - 1);
+    }
+
+    fn observe_links(&mut self, links: Option<Vec<u32>>, moved: bool) -> bool {
+        if !moved && self.links == links {
+            return false;
+        }
+        self.links = links;
+        self.link_generation += 1;
+        true
+    }
+
+    fn finish_scan(
+        &self,
+        resolver: &Resolver,
+        options: Options,
+        started: u64,
+        scan: Result<Vec<ScopedRoute>, String>,
+    ) {
+        if started == self.link_generation {
+            apply_scan(resolver, self.route, options, scan);
+        }
+    }
+
+    fn finish_probe(
+        &mut self,
+        resolver: &Resolver,
+        started: u64,
+        result: Result<Vec<SocketAddr>, String>,
+        now: Duration,
+    ) {
+        if started != self.generation {
+            return;
+        }
+        match result {
+            Ok(servers) => {
+                resolver.update_system(servers);
+                log::info!("runtime system DNS refreshed");
+            }
+            Err(error) => {
+                self.failed(now);
+                log::debug!("system DNS discovery failed: {error}");
+            }
+        }
     }
 }
 
@@ -231,11 +276,10 @@ pub(super) async fn refresh_loop(
             Some(Vec::new())
         }
     };
-    let mut links = tunnel_links();
-    if links.is_none() {
+    discovery.links = tunnel_links();
+    if discovery.links.is_none() {
         suspend(&resolver, route, options);
     }
-    let mut link_generation = 0;
     let mut next_scan: Option<Duration> = if (options.vpn || options.nat64) && dns_vnode.is_none() {
         Some(crate::ttl_now() + FALLBACK_SCOPED_REFRESH)
     } else {
@@ -374,31 +418,27 @@ pub(super) async fn refresh_loop(
         }
         let current_links = tunnel_links();
         let now = crate::ttl_now();
-        if moved || links != current_links {
-            links = current_links;
-            link_generation += 1;
+        if discovery.observe_links(current_links, moved) {
             suspend(&resolver, route, options);
             if options.vpn || options.nat64 {
                 next_scan = Some(Duration::ZERO);
             }
         }
-        if let Some(scan) = scan
-            && scoped_generation == link_generation
-        {
-            apply_scan(
+        if let Some(scan) = scan {
+            discovery.finish_scan(
                 &resolver,
-                route,
                 options,
+                scoped_generation,
                 scan.unwrap_or_else(|e| Err(e.to_string())),
             );
         }
         if let Some(active) = &resolver.manager.scoped
-            && links.is_some()
+            && discovery.links.is_some()
             && scoped.is_empty()
             && next_scan.is_some_and(|due| now >= due)
         {
             next_scan = dns_vnode.is_none().then_some(now + FALLBACK_SCOPED_REFRESH);
-            scoped_generation = link_generation;
+            scoped_generation = discovery.link_generation;
             let listeners = listeners.clone();
             let known: Vec<_> = active
                 .borrow()
@@ -408,19 +448,13 @@ pub(super) async fn refresh_loop(
                 .collect();
             scoped.spawn_blocking(move || discover(route, &listeners, options, &known));
         }
-        if let Some(result) = probe_result
-            && generation == discovery.generation
-        {
-            match result {
-                Ok(Ok(servers)) => {
-                    resolver.update_system(servers);
-                    log::info!("runtime system DNS refreshed");
-                }
-                failed => {
-                    discovery.failed(now);
-                    log::debug!("system DNS discovery failed: {failed:?}");
-                }
-            }
+        if let Some(result) = probe_result {
+            discovery.finish_probe(
+                &resolver,
+                generation,
+                result.unwrap_or_else(|e| Err(e.to_string())),
+                now,
+            );
         }
         if probes.is_empty()
             && discovery.due.is_some_and(|due| now >= due)
@@ -459,6 +493,108 @@ pub(super) async fn flush_loop(resolver: Arc<Resolver>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn obsolete_discovery_cannot_publish_suspend_or_delay_current_dns() {
+        use crate::proxy::{cache::Cache, tests::test_resolver};
+        use crate::upstream::Manager;
+        use tokio::sync::{Semaphore, watch};
+
+        let home = Route {
+            v4: Some("192.0.2.1".parse().unwrap()),
+            v6: None,
+        };
+        let options = Options {
+            vpn: true,
+            nat64: false,
+        };
+        let server = |n| SocketAddr::from(([192, 0, 2, n], 53));
+        let vpn = |servers| ScopedRoute {
+            suffix: "corp.test".into(),
+            interface: None,
+            servers,
+        };
+        // Launch a scan and a probe together, then enumerate two observations
+        // before either completes. A tunnel-only change invalidates just the scan.
+        let observations = [
+            (home, Some(vec![1])),
+            (home, Some(vec![2])),
+            (home, None),
+            (Route::default(), Some(vec![1])),
+        ];
+        for first in &observations {
+            for second in &observations {
+                for success in [false, true] {
+                    let mut state = Discovery {
+                        route: home,
+                        links: Some(vec![1]),
+                        ..Default::default()
+                    };
+                    let scan = state.link_generation;
+                    let probe = state.generation;
+                    let mut moved = false;
+                    let mut changed = false;
+                    for (route, links) in [first, second] {
+                        moved |= *route != home;
+                        changed |= links.as_deref() != Some(&[1][..]);
+                        let step = state.observe(*route);
+                        state.observe_links(links.clone(), step);
+                    }
+                    let mut manager = Manager::new(vec![], &[], vec![server(1)]).unwrap();
+                    let current = vec![vpn(vec![server(2)])];
+                    manager.scoped = Some(watch::Sender::new(current.clone()));
+                    let resolver = test_resolver(
+                        Arc::new(manager),
+                        Cache::new(true, 1),
+                        Arc::new(Semaphore::new(1)),
+                    );
+                    let old = vec![vpn(vec![server(3)])];
+                    let due = state.due;
+                    state.finish_scan(
+                        &resolver,
+                        options,
+                        scan,
+                        success.then_some(old.clone()).ok_or_else(|| "scan".into()),
+                    );
+                    state.finish_probe(
+                        &resolver,
+                        probe,
+                        success
+                            .then_some(vec![server(4)])
+                            .ok_or_else(|| "probe".into()),
+                        Duration::from_secs(10),
+                    );
+                    let expected = if moved || changed {
+                        current
+                    } else if success {
+                        old
+                    } else {
+                        vec![vpn(vec![])]
+                    };
+                    let trace = format!("{first:?}, {second:?}, success={success}");
+                    assert_eq!(
+                        *resolver.manager.scoped.as_ref().unwrap().borrow(),
+                        expected,
+                        "scan: {trace}"
+                    );
+                    assert_eq!(
+                        *resolver.manager.system_updates().borrow(),
+                        [server(if !moved && success { 4 } else { 1 })],
+                        "probe: {trace}"
+                    );
+                    assert_eq!(
+                        state.due,
+                        if moved || success {
+                            due
+                        } else {
+                            Some(Duration::from_secs(11))
+                        },
+                        "retry: {trace}"
+                    );
+                }
+            }
+        }
+    }
 
     #[test]
     fn nat64_requires_opt_in_and_an_ipv6_route_without_native_ipv4() {

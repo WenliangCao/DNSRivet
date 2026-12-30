@@ -56,11 +56,11 @@ HISTORY = [
     ('route-retires-system', 'network', 'e983be4', 'proxy/mod', '        self.manager.set_system_fallback(Vec::new());\n', ''),
     ('route-wakes-queries', 'network', 'ea324f1', 'proxy/mod', '        self.manager.notify_route_change();\n', ''),
     ('route-retires-cache', 'network', 'a13374e', 'proxy/mod', '        self.route_changed();\n', ''),
-    ('old-scan-dropped', 'network', '828f33d', 'proxy/network', '&& scoped_generation == link_generation', ''),
-    ('old-probe-dropped', 'network', 'e983be4', 'proxy/network', '&& generation == discovery.generation', ''),
+    ('old-scan-dropped', 'network', '828f33d', 'proxy/network', 'if started == self.link_generation {', 'if true {'),
+    ('old-probe-dropped', 'network', 'e983be4', 'proxy/network', 'if started != self.generation {', 'if false {'),
     ('watchdog-old-route', 'network', 'fa14e21', 'proxy/mod', 'if self.route.source().is_some()', 'if true || self.route.source().is_some()'),
     ('watchdog-round-trip', 'network', '224d088', 'proxy/mod', '&& matches!(self.routes.has_changed(), Ok(false))', ''),
-    ('sleep-clock', 'network', '3c01948', 'main', 'ClockId::CLOCK_MONOTONIC)', 'ClockId::from_raw(nix::libc::CLOCK_UPTIME_RAW))'),
+    ('sleep-clock', 'network', '3c01948', 'main', '= nix::time::ClockId::CLOCK_MONOTONIC;', '= nix::time::ClockId::from_raw(nix::libc::CLOCK_UPTIME_RAW);'),
     # Racing, budgets and overload.
     ('stagger-spin', 'budget', '285d9df', 'upstream/encrypted', 'stagger_at.filter(|_| set.len() < MAX_CONCURRENT_DIALS)', 'stagger_at'),
     ('overload-plaintext', 'budget', '2b5f49e', 'upstream/mod', 'ConfiguredOutcome::Incomplete => ForwardDecision::Failed,', 'ConfiguredOutcome::Incomplete => ForwardDecision::FallbackNeeded,'),
@@ -70,7 +70,7 @@ HISTORY = [
     ('partial-servfail', 'budget', '91f4397', 'upstream/mod', 'if self.reusable == configured {', 'if true {'),
     ('pioneer-detach', 'budget', '36c4435', 'upstream/mod', 'attempts.detach_all();', ''),
     ('watcher-spin', 'budget', '0f84c49', 'proxy/events', '.is_some_and(|first| now.saturating_duration_since(first) <= WATCHER_ERROR_WINDOW)', '.is_some_and(|_| false)'),
-    ('recv-error-spin', 'budget', '0f84c49', 'proxy/mod', 'log::warn!("udp recv error: {err}");\n            }\n            tokio::time::sleep(Duration::from_millis(50)).await;\n            continue;', 'log::warn!("udp recv error: {err}");\n            }\n            continue;'),
+    ('recv-error-spin', 'budget', '0f84c49', 'proxy/mod', '    tokio::time::sleep(Duration::from_millis(50)).await;\n}', '}'),
     # Ownership and restoration of the system DNS settings.
     ('loopback-snapshot', 'takeover', 'ad5bcc6', 'osdns/macos', 'parse_dns_socket(existing).is_ok_and(|addr| addr.ip().to_canonical() == server)', 'parse_dns_socket(existing).is_ok_and(|_| false)'),
     ('rollback-count', 'takeover', '617599c', 'osdns/macos', '            attempted += 1;\n            set(&service.service)\n', '            set(&service.service)?;\n            attempted += 1;\n            Ok(())\n'),
@@ -98,7 +98,7 @@ HISTORY = [
     ('takeover-after-probe', 'takeover', '0293cd7', 'service/mod', '    probe().map_err(|err| cleanup(format!("service started but failed its DNS probe: {err}")))?;\n', '    let _ = probe;\n'),
     ('probe-any-answer', 'takeover', '0293cd7', 'service/mod', 'crate::probe::check_response(reply).map_err(str::to_owned)', 'Ok::<(), String>(())'),
     ('foreground-watchdog', 'takeover', '86f1c3d', 'proxy/mod', '    if !managed {\n        return None;\n    }\n', '    let _ = managed;\n'),
-    ('watchdog-stamp', 'takeover', '0f84c49', 'osdns/macos', 'self.checked = self.seen;', 'self.checked = watchdog_stamp();'),
+    ('watchdog-stamp', 'takeover', '08bb1e7', 'osdns/macos', 'self.checked = self.seen;', 'self.checked = watchdog_stamp();'),
     # Private data in logs and errors.
     ('log-redaction', 'privacy', '09e13f6', 'logger', '        if let Cow::Owned(safe) = redact(&line) {\n            line = safe;\n        }\n', ''),
     ('log-escaping', 'privacy', '1303b4a', 'logger', 'let mut line = escape_control_characters(&format!(', 'let mut line = std::convert::identity(format!('),
@@ -120,7 +120,7 @@ HISTORY = [
     ('log-symlink', 'files', 'c05c1f0', 'logger', '                .custom_flags(nix::fcntl::OFlag::O_NOFOLLOW.bits())\n', ''),
     ('bind-lock-waits', 'files', '43d8349', 'control', 'crate::osdns::lock::FsLock::try_acquire(&bind_lock_path(path))?', 'crate::osdns::lock::FsLock::acquire(&bind_lock_path(path)).map(Some)?'),
     ('foreign-socket', 'files', 'e5d2c3d', 'control', '            && meta.ino() == self.ino\n', ''),
-    ('directory-sync', 'files', '8b6c700', 'atomic_file', '    if let Some(parent) = temporary.path.parent()\n        && let Err(err)', '    if let Some(parent) = temporary.path.parent()\n        && false\n        && let Err(err)'),
+    ('directory-sync', 'files', '8b6c700', 'atomic_file', '&& let Err(err) = sync(&parent)', '&& false && let Err(err) = sync(&parent)'),
     ('mapped-listener', 'files', 'dd4b72c', 'config', '        let ip = ip.to_canonical();\n        if !ip.is_loopback()', '        if !ip.is_loopback()'),
     ('mapped-self-dial', 'files', '694b806', 'upstream/mod', '(listener.ip().to_canonical() == ip ||', '(listener.ip() == addr.ip() ||'),
     ('config-field-list', 'files', '8fe095f', 'config', '                    | "serve_stale_ttl"\n', ''),
@@ -132,18 +132,9 @@ HISTORY = [
     ('candidate-quadratic', 'regression', '7ccc1f0', 'upstream/bootstrap', 'if unique == 16 && ips.len() > 32 {', 'if false {'),
 ]
 
-# Nothing in the test suite can observe these. Each needs what the note says.
-KNOWN_GAPS = {
-    'directory-sync': 'power loss after a rename',
-    'candidate-quadratic': 'a cost, not a result: benchmark_candidate_order',
-    'recv-error-spin': 'a listener socket that fails',
-    'sleep-clock': 'a Mac that has slept since boot',
-    'old-scan-dropped': 'refresh_loop without the OS',
-    'old-probe-dropped': 'refresh_loop without the OS',
-}
+KNOWN_GAPS = set()
 
-# These block forever when reverted. Any other timeout says only that the Mac was busy.
-HANGS = {'bind-lock-waits'}
+HANGS = set()
 
 
 def production(code):

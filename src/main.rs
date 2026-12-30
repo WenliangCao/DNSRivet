@@ -26,8 +26,10 @@ mod wire;
 /// Darwin CLOCK_MONOTONIC advances during sleep, unlike the uptime clock
 /// used by std::time::Instant. Wall-clock corrections cannot rewind it.
 /// Keep ordinary network deadlines on Instant.
+const TTL_CLOCK: nix::time::ClockId = nix::time::ClockId::CLOCK_MONOTONIC;
+
 fn ttl_now() -> std::time::Duration {
-    nix::time::clock_gettime(nix::time::ClockId::CLOCK_MONOTONIC)
+    nix::time::clock_gettime(TTL_CLOCK)
         .expect("CLOCK_MONOTONIC is available on supported macOS versions")
         .into()
 }
@@ -296,6 +298,18 @@ mod audit_tests {
     use super::{cli, config, config_init};
     use std::sync::{Arc, Barrier};
     use std::thread;
+
+    #[test]
+    fn ttl_time_uses_the_darwin_clock_that_includes_sleep() {
+        use nix::time::{ClockId, clock_gettime};
+        // Uptime and elapsed time can coincide on a machine that never slept.
+        // Check the OS binding as well as a real reading between two samples.
+        assert_eq!(super::TTL_CLOCK, ClockId::CLOCK_MONOTONIC);
+        let read = || std::time::Duration::from(clock_gettime(ClockId::CLOCK_MONOTONIC).unwrap());
+        let before = read();
+        let measured = super::ttl_now();
+        assert!((before..=read()).contains(&measured));
+    }
 
     #[test]
     fn config_init_without_force_never_replaces_a_concurrent_writer() {

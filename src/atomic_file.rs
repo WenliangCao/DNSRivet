@@ -14,19 +14,13 @@ pub fn write(
     mode: u32,
     contents: impl FnOnce(&mut File, &Path) -> io::Result<()>,
 ) -> io::Result<()> {
-    let mut temporary = TemporaryFile::new(destination)?;
-    contents(&mut temporary.file, &temporary.path)?;
-    temporary
-        .file
-        .set_permissions(std::fs::Permissions::from_mode(mode))?;
-    temporary.file.sync_all()?;
-    std::fs::rename(&temporary.path, destination)?;
-    if let Some(parent) = temporary.path.parent()
-        && let Err(err) = File::open(parent).and_then(|dir| dir.sync_all())
-    {
-        log::warn!("sync parent directory {}: {err}", parent.display());
-    }
-    Ok(())
+    publish(
+        destination,
+        mode,
+        contents,
+        |from, to| std::fs::rename(from, to),
+        sync_directory,
+    )
 }
 
 /// Write a new file and fail atomically if the destination already exists.
@@ -46,6 +40,31 @@ fn write_new_with(
     contents: impl FnOnce(&mut File, &Path) -> io::Result<()>,
     link: impl FnOnce(&Path, &Path) -> io::Result<()>,
 ) -> io::Result<()> {
+    publish(
+        destination,
+        mode,
+        contents,
+        |from, to| match link(from, to) {
+            Err(err) if err.raw_os_error() == Some(nix::libc::ENOTSUP) => copy_new(from, to, mode),
+            result => result,
+        },
+        sync_directory,
+    )
+}
+
+fn sync_directory(parent: &Path) -> io::Result<()> {
+    File::open(parent)?.sync_all()
+}
+
+/// A failed directory sync happens after publication. Reporting that as a
+/// failed installation would invite the caller to roll back a committed file.
+fn publish(
+    destination: &Path,
+    mode: u32,
+    contents: impl FnOnce(&mut File, &Path) -> io::Result<()>,
+    install: impl FnOnce(&Path, &Path) -> io::Result<()>,
+    sync: impl FnOnce(&Path) -> io::Result<()>,
+) -> io::Result<()> {
     let mut temporary = TemporaryFile::new(destination)?;
     contents(&mut temporary.file, &temporary.path)?;
     temporary
@@ -53,18 +72,11 @@ fn write_new_with(
         .set_permissions(std::fs::Permissions::from_mode(mode))?;
     temporary.file.sync_all()?;
 
-    // The temporary file is in the destination directory, so this publishes
-    // the complete inode atomically without replacing a concurrent winner.
     let parent = temporary.path.parent().map(Path::to_path_buf);
-    match link(&temporary.path, destination) {
-        Err(err) if err.raw_os_error() == Some(nix::libc::ENOTSUP) => {
-            copy_new(&temporary.path, destination, mode)?;
-        }
-        result => result?,
-    }
+    install(&temporary.path, destination)?;
     drop(temporary);
     if let Some(parent) = parent
-        && let Err(err) = File::open(&parent).and_then(|dir| dir.sync_all())
+        && let Err(err) = sync(&parent)
     {
         log::warn!("sync parent directory {}: {err}", parent.display());
     }
@@ -172,6 +184,47 @@ mod tests {
     impl Drop for TestDirectory {
         fn drop(&mut self) {
             let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn parent_sync_follows_publication_and_cannot_undo_it() {
+        for replace in [false, true] {
+            for exists in [false, true] {
+                let directory = TestDirectory::new();
+                let destination = directory.0.join("settings");
+                if exists {
+                    std::fs::write(&destination, b"old").unwrap();
+                }
+                let mut synced = false;
+                let result = publish(
+                    &destination,
+                    0o600,
+                    |file, _| file.write_all(b"new"),
+                    |from, to| {
+                        if replace {
+                            std::fs::rename(from, to)
+                        } else {
+                            std::fs::hard_link(from, to)
+                        }
+                    },
+                    |parent| {
+                        assert_eq!(parent, directory.0);
+                        directory.assert_no_temporary_files();
+                        assert_eq!(std::fs::read(&destination).unwrap(), b"new");
+                        synced = true;
+                        Err(io::Error::other("directory sync failed"))
+                    },
+                );
+                let committed = replace || !exists;
+                assert_eq!(result.is_ok(), committed);
+                assert_eq!(synced, committed);
+                assert_eq!(
+                    std::fs::read(&destination).unwrap(),
+                    if committed { b"new" } else { b"old" }
+                );
+                directory.assert_no_temporary_files();
+            }
         }
     }
 
