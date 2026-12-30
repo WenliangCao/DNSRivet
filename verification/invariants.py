@@ -1,5 +1,5 @@
 """Inductive and bounded arithmetic checks with Z3 4.15.4. See verification/README.md."""
-from z3 import And, BitVec, If, Implies, Ints, Not, Or, Solver, ULT, sat, unsat
+from z3 import And, BitVec, Bools, If, Implies, Ints, Not, Or, Solver, ULT, sat, unsat
 
 
 def check(name, premises, conclusion, broken):
@@ -161,14 +161,15 @@ def tcp_permit_conservation():
     # write_completed_misses, and reserved_permit release.
     max_inflight = 512
     max_per_conn = 32
-    avail, pending, batch, reserved = Ints("avail pending batch reserved")
+    avail, pending, batch, reserved, other = Ints("avail pending batch reserved other")
     inv = [
         0 <= avail,
         0 <= pending,
         pending <= max_per_conn,
         0 <= batch,
         Or(reserved == 0, reserved == 1),
-        avail + pending + batch + reserved == max_inflight,
+        0 <= other,  # Other connections and UDP retain their permits in this step.
+        avail + pending + batch + reserved + other == max_inflight,
     ]
     # Coalescing k completed misses (1 <= k <= pending) moves k permits from
     # `pending` into `write_permits` (`batch`) until write_all_timed completes,
@@ -183,17 +184,17 @@ def tcp_permit_conservation():
     after_write_batch = 0
 
     conclusion = And(
-        during_write_avail + during_write_pending + during_write_batch == max_inflight,
+        during_write_avail + during_write_pending + during_write_batch + other == max_inflight,
         during_write_avail == avail,  # permits stay held until write completes
-        after_write_avail + after_write_pending + after_write_batch == max_inflight,
+        after_write_avail + after_write_pending + after_write_batch + other == max_inflight,
         0 <= after_write_pending,
         after_write_pending < pending,
     )
     # Mutant: releasing permits before the write finishes breaks conservation
     # while `k` replies are still buffered in flight to a slow TCP client.
     broken = And(
-        (avail + k) + during_write_pending + during_write_batch == max_inflight,
-        after_write_avail + after_write_pending + after_write_batch == max_inflight,
+        (avail + k) + during_write_pending + during_write_batch + other == max_inflight,
+        after_write_avail + after_write_pending + after_write_batch + other == max_inflight,
     )
     check(
         "TCP miss batching conserves permits until write completion",
@@ -203,9 +204,72 @@ def tcp_permit_conservation():
     )
 
 
+def exhausted_upstreams():
+    # At the end of a race with no winner and no pending tasks, each
+    # configured server belongs to exactly one class. A failed join counts
+    # as launched, but cannot testify to the result of a DNS exchange.
+    total, skipped, lost, silent, reusable, partial = Ints(
+        'total skipped lost silent reusable partial')
+    terminal = [total > 0, skipped >= 0, lost >= 0, silent >= 0, reusable >= 0, partial >= 0,
+                Implies(lost > 0, total >= 2),  # Only hedged tasks can fail to join.
+                total == skipped + lost + silent + reusable + partial]
+    has_reply = reusable + partial > 0
+    exhausted = And(skipped == 0, lost == 0, Not(has_reply))
+    check('system fallback requires completed failure from every selected upstream',
+          terminal, (silent == total) == exhausted,
+          And(skipped == 0, Not(has_reply)) == exhausted)
+    safe_to_reuse = And(skipped == 0, lost == 0, silent == 0, partial == 0)
+    check('a final SERVFAIL needs unanimous reusable replies', terminal,
+          (reusable == total) == safe_to_reuse, (reusable > 0) == safe_to_reuse)
+
+
+def takeover():
+    # Stable identities, an initially independent system and a supervised
+    # service. A CLI interruption can leave either side of any single step.
+    # 'owned' counts services still pointed at the proxy, including a write
+    # which applied even though its command subsequently failed.
+    services, owned, action = Ints('services owned action')
+    backup, serving, marked = Bools('backup serving marked')
+
+    def safe(count, saved, live, active):
+        return And(count >= 0, count <= services, Implies(count > 0, saved),
+                   Implies(saved, live), Implies(active, And(saved, count == services)))
+
+    save, point, commit, unmark, restore, forget, stop = range(7)
+    # Guards describe successful observations. On an error the operation
+    # either stutters or has already applied its effect. A retry starts in
+    # that same state. Read-back precedes both marking and deleting evidence.
+    guards = [And(serving, Not(backup)), And(backup, owned < services),
+              And(backup, owned == services), marked,
+              And(Not(marked), owned > 0), And(backup, Not(marked)), Not(backup)]
+    transition = Or(*(And(action == i, enabled) for i, enabled in enumerate(guards)))
+    premises = [services >= 1, safe(owned, backup, serving, marked), transition]
+    next_count = owned + If(action == point, 1, If(action == restore, -1, 0))
+    next_mark = Or(action == commit, And(marked, action != unmark))
+    next_live = And(serving, action != stop)
+
+    def after(remove):
+        saved = Or(action == save, And(backup, Not(remove)))
+        return safe(next_count, saved, next_live, next_mark)
+
+    # The base case has zero owned services, no marker or backup, and a
+    # ready service. Verify each action is possible under the invariant.
+    solver = Solver()
+    if solver.check(services >= 1, Not(safe(0, False, True, False))) != unsat:
+        raise AssertionError('invalid initial takeover state')
+    solver.add(*premises)
+    for i in range(len(guards)):
+        if solver.check(action == i) != sat:
+            raise AssertionError(f'unreachable lifecycle operation {i}')
+    check('interrupted takeover and release preserve recovery evidence', premises,
+          after(And(action == forget, owned == 0)), after(action == forget))
+
+
 if __name__ == "__main__":
     aging()
     negative_cache()
     backward_shift_deletion()
     wire_suffix_label_boundary()
     tcp_permit_conservation()
+    exhausted_upstreams()
+    takeover()

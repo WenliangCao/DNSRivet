@@ -1,28 +1,87 @@
 # DNSRivet verification
 
-Run these checks on macOS with Python 3.11 or later and the locked Rust
-dependencies. The runner requires huacnlee/cargo, except on GitHub Actions.
-The Python dependency is only needed for the arithmetic proof. Install it
-in a virtual environment. The recorded solver version is Z3 4.15.4.
+Run on macOS with huacnlee/cargo, Python 3.11+ and the Swift command line tools. The
+full CI run adds the existing Z3 dependency. Install it in a Python environment.
 
-    scripts/verify-proxy-fill.sh
-    scripts/verify-proxy-fill.sh --negative
-    python3 -m pip install 'z3-solver~=4.15.4'
-    python3 verification/invariants.py
+    scripts/check.sh
+    scripts/check.sh --negative --history
+    python3 -m pip install 'z3-solver==4.15.4'
+    python3 -IB verification/invariants.py
+    python3 -IB verification/preserve.py origin/main
 
-The fast command runs the named Rust properties. The second also applies each
-mutation to an isolated source copy under the Git directory. A compiler error,
-a missing name or a mutant that passes fails the run. A final pass checks
-the restored sources. The runner removes its source copy and retains Cargo's
-output. No privileged networking or system DNS changes are required.
+The first command checks the verifier, offline Swift snapshot comparisons, formatting,
+Clippy, all locked Rust targets and the foreground executable. It checks the executed
+names against the regression ledger and property controls. The second command also
+reverses production decisions in a private copy inside the Git directory. Run a single
+history edit with `python3 -B verification/history.py bad-a-length`. Run the properties
+alone with `scripts/verify-proxy-fill.sh` or append `wire --negative` for one area.
+
+## Observable contract
+
+The [regression ledger](regressions.tsv) records a stable ID, area, issue numbers,
+expected behavior and current executable witnesses. Each row describes one obligation.
+An implementation can replace a witness when its architecture changes. Keep the input,
+observable outcome and failure behavior. The [packet corpus](corpus.jsonl) stores
+hexadecimal client queries, upstream replies, an optional expected first delivery,
+whether a second query hits, and byte offsets of ordinary TTLs that may age together.
+
+| Area | Decisions and failure semantics |
+| --- | --- |
+| CONFIG, FILES | Validate the whole candidate before publication. Concurrent exclusive creation has one winner. Keep previous bytes on failure before replacement. A failed parent sync after publication warns. Keep private files private. |
+| SERVICE, RESTORE | Hold lifecycle ownership through validation, launch, probe, backup, per-service writes, read-back and marker creation. Roll back every attempted write, including applied errors. Restore in the saved location by stable identity and verify ordered DNS including scope. Retain the backup and serving process on uncertainty. Restart verifies the replacement and any rollback. |
+| NETWORK, ROUTE | Fence asynchronous results across route, link and resolver changes. Retry current discovery after 1, 2, 5 and then 30 seconds. Manual longest whole-label suffix wins over discovered routes. An unavailable private destination fails locally. |
+| WIRE, ANSWER | Match transaction, opcode, question fields and case-folded labels. Keep literal dots inside labels. Require complete, relevant records, valid address widths and unambiguous ownership for cache admission. Preserve transaction-specific data. |
+| CACHE | Match query flags and EDNS semantics. Age ordinary TTLs in whole seconds including sleep. Expire on the shortest record and apply SOA limits to negatives. Only a default positive can go stale within grace. A flush fences earlier fills and allows current-route delivery. |
+| DISPATCH, BOOT | Automatic system fallback requires an enabled policy, a completed failure at every selected upstream and no eligible cached reply. A DNS reply blocks that path. Explicit system rules work independently. Reuse a final SERVFAIL for one second only with unanimous reusable failures. Deduplicate addresses in family order. Equivalent aliases take the shortest normalized TTL. |
+| PROXY, TRANSPORT, HTTP | Bound frames, bodies and in-flight work. Hold permits through writes. Associate out-of-order replies with the right caller. Retry truncated upstream UDP for TCP clients. Preserve healthy shared connections through individual stream errors. Apply HTTP Age before caching. |
+| CONTROL, BUILD | Count each delivered response once. Keep endpoints and peer text out of diagnostics. Respect control socket ownership, response bounds and shutdown cleanup. Check artifact identity, version, slices, stripping and package failure paths. |
+
+Run the portable part against a replacement executable with the same CLI and control
+protocol. It starts an unprivileged foreground process and three local UDP/TCP peers.
+It observes the chosen peer, exact wire bytes, cache behavior, counters, file modes and
+shutdown. The suffix and LRU oracles use label tuples and insertion order. On failure
+replay the reported seed and step count with the same Python version.
+
+    python3 -IB verification/foreground.py /path/to/dnsrivet --seed 20261230 --steps 8192
+
+## Audit and enforcement
+
+At `b957cb6` the audit reviewed 363 non-merge commits and 37 closed issues. The
+ledger maps the behavioral cases, including all 33 behavioral issues. Seven former
+exceptions survived the original suite. Tests now observe parent sync, candidate
+comparison work, UDP retry yielding, the Darwin sleep clock, stale scans and probes,
+and watchdog publication. A contended lock is released by a helper so a blocking
+implementation produces an observable incorrect result. The paired A and AAAA examples
+became a declared-length × payload-width property retaining the original mismatch.
+The question comparison oracle decodes labels independently. Real loopback handshakes,
+private SystemConfiguration preferences and deterministic service failures remain
+separate evidence for behavior that the public executable cannot induce reliably.
+
+Only a completed failure from a designated witness counts. Compilation errors, missing
+or ambiguous tests, abnormal exits, timeouts and surviving mutations fail the gate.
+CI compares the candidate against the base branch's retention checker when available.
+Keep historical mutation and property IDs, packet cases and regression obligations.
+Review changes to adapters and oracles with the verification code owner. Source edits
+in `history.py` and `check.py` are specific to this implementation. Update their
+anchors and rerun the corresponding negative controls when moving code.
+
+Z3 checks satisfiable premises, the negated claim and a deliberately wrong alternative.
+It models TTL arithmetic, ring deletion, label boundaries, permit conservation,
+terminal upstream outcomes and recovery under command interruption. The recovery model
+assumes stable service identity, durable completed writes and a supervised process.
+Rust traces and fault injection exercise the matching implementation decisions.
+For live LaunchDaemon, sleep, and system DNS checks see the separate
+[disposable Mac procedure](../scripts/macos-lifecycle.md).
+
+## Rust adapters and bounds
 
 | Subsystem guide | Argument for an individual run | Main bounds |
 | --- | --- | --- |
 | [Cache](../.agents/skills/verify-dnsrivet-cache/SKILL.md) | proxy/cache | 720 ownership traces, 576 transitions, 7,986 timing traces, 1,200 reply comparisons, 2,187 ArenaLru sequences + wrap-around collisions |
 | [Proxy](../.agents/skills/verify-dnsrivet-proxy/SKILL.md) | proxy/mod | 65,536 length fields, every short-read/write cut, batched miss-write permit retention |
-| [DNS](../.agents/skills/verify-dnsrivet-wire/SKILL.md) | wire | 11,264 question comparisons, 4,665 route cases, 6,220 SuffixTable cases, 84 TTL offset aging cases, 1,197 encrypted query validation cases |
+| [DNS](../.agents/skills/verify-dnsrivet-wire/SKILL.md) | wire | 35,328 question comparisons, 4,665 route cases, 6,220 SuffixTable cases, 84 TTL offset aging cases, 1,197 encrypted query validation cases |
 | [Probe](../.agents/skills/verify-dnsrivet-probe/SKILL.md) | probe | 41,371 ordered A/CNAME replies, 27,931 replies read by the probe, bootstrap and cache |
-| [Admission](../.agents/skills/verify-dnsrivet-upstream/SKILL.md) | upstream/mod | 768 saturated dispatches and 16 storage traces |
+| [Admission](../.agents/skills/verify-dnsrivet-upstream/SKILL.md) | upstream/mod | 768 saturated dispatches, 16 storage traces and 5,440 terminal histories |
 | [UDP](../.agents/skills/verify-dnsrivet-upstream/SKILL.md) | upstream/legacy | Two questions, two address families, two binding modes, shared immutable query storage and vectored payload bytes |
 | [Bootstrap](../.agents/skills/verify-dnsrivet-upstream/SKILL.md) | upstream/bootstrap | 21,846 candidate lists and four reset schedules |
 | [Connections](../.agents/skills/verify-dnsrivet-upstream/SKILL.md) | upstream/encrypted | 46,656 slot traces and 46,656 probe traces |
@@ -30,16 +89,3 @@ output. No privileged networking or system DNS changes are required.
 | [DoT](../.agents/skills/verify-dnsrivet-upstream/SKILL.md) | upstream/encrypted/dot | 46,656 ID multiplexer traces + u16 wrap-around collision check |
 | [DoQ](../.agents/skills/verify-dnsrivet-upstream/SKILL.md) | upstream/encrypted/doq | Loopback short-response `STOP_SENDING(0x2)` check and single-connection reuse |
 | [Restore](../.agents/skills/verify-dnsrivet-restore/SKILL.md) | osdns/macos | 500 inventory and fault combinations |
-
-The primary correctness evidence comes from the 36 production Rust verification
-properties (with 36 negative-control mutations in `verification/check.py`) that
-run directly against production functions. Socket, Tokio and file tests cover
-selected schedules. The seven standalone Z3 checks in `verification/invariants.py`
-check mathematical integer and 16-bit bitvector equations with satisfiable
-premises and witnesses against broken equations; they are not mechanically bound
-to the Rust implementation and must be kept aligned by manual review.
-
-Follow [Lauren Tan's workflow](https://github.com/cursor/plugins/blob/main/pstack/skills/create-formal-verification-skill/SKILL.md)
-when changing these checks. Each guide records the last code revision it was
-checked against. Use the pstack `/maintain-formal-verification-skill` workflow
-if code and verification have diverged.

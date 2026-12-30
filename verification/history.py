@@ -1,21 +1,12 @@
 #!/usr/bin/env python3
-"""Undo past fixes one at a time and record which tests notice.
-
-Each entry reverts the deciding expression of a fix in a scratch copy, then runs
-the whole test suite. A survivor is a past defect that could return unnoticed.
-Survivors in KNOWN_GAPS are reported. Any other survivor fails the run.
-A new entry may say `pending` until its fix has a commit.
-"""
+"""Replay individual past defects against their registered behavioral witnesses."""
 import argparse
+import csv
 import json
-import os
 from pathlib import Path
 import re
-import shutil
-import signal
-import subprocess
 
-ROOT = Path(__file__).resolve().parents[1]
+from runner import Mutation, ROOT, mutate, resolve, tests
 
 # (id, defect class, fix, file, current expression, reverted expression)
 HISTORY = [
@@ -133,104 +124,67 @@ HISTORY = [
     ('candidate-quadratic', 'regression', '7ccc1f0', 'upstream/bootstrap', 'if unique == 16 && ips.len() > 32 {', 'if false {'),
 ]
 
-KNOWN_GAPS = set()
 
-HANGS = set()
-
-
-def production(code):
-    return code.partition('mod tests {')[0]
-
-
-def broken(entry):
-    name, _, _, module, old, new = entry
-    code = (ROOT / f'src/{module}.rs').read_text()
-    count = production(code).count(old)
-    if count != 1:
-        raise SystemExit(f'Review {name}: its expression occurs {count} times in src/{module}.rs')
-    return code.replace(old, new, 1)
+def regressions():
+    cases = {}
+    with (ROOT / 'verification/regressions.tsv').open() as source:
+        for row in csv.DictReader(source, delimiter='\t'):
+            key = row['id']
+            if (key in cases or not re.fullmatch('[a-z0-9-]+', key) or not row['guarantee'].strip()
+                    or not row['area'] or not row['checks'].split() or None in row):
+                raise SystemExit(f'Invalid or duplicate regression: {row}')
+            cases[key] = row['checks'].split()
+    if not cases:
+        raise SystemExit('No historical regressions')
+    return cases
 
 
-def run_tests(root):
-    # A hung test outlives cargo and keeps the pipe open. Stop the whole group.
-    child = subprocess.Popen(
-        ['cargo', 'test', '--locked', '--no-fail-fast',
-         '--bin', 'dnsrivet', '--test', 'config_init'],
-        cwd=root, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
-        start_new_session=True)
-    try:
-        out = child.communicate(timeout=90)[0]
-    except subprocess.TimeoutExpired:
-        os.killpg(child.pid, signal.SIGKILL)
-        child.communicate()
-        return 'hang', []
-    if 'could not compile' in out:
-        return 'compile', [line for line in out.splitlines() if line.startswith('error')][:3]
-    failed = sorted(set(re.findall(r'^test (\S+) \.\.\. FAILED', out, re.M))
-                    | set(re.findall(r'^    (\S+::\S+)$', out, re.M)))
-    return ('caught' if child.returncode else 'survived'), failed
+def variants(cases, names=()):
+    edits = []
+    seen = set()
+    for name, _, key, module, old, new in HISTORY:
+        if name in seen or key not in cases:
+            raise SystemExit(f'Duplicate or unregistered historical mutation {name}: {key}')
+        seen.add(name)
+        if not names or name in names:
+            path = Path(module) if module.startswith('scripts/') else Path(f'src/{module}.rs')
+            edit = Mutation(name, path, old, new, tuple(cases[key]))
+            edit.source()
+            edits.append(edit)
+    if not edits or (names and len(names) != len(edits)):
+        raise SystemExit(f'Empty, unknown or repeated mutation selection: {names}')
+    return edits
+
+
+def check_regressions(cases, ran):
+    for names in cases.values():
+        resolve(names, ran)
+    print(f'{len(cases)} regressions have executed witnesses')
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('names', nargs='*')
-    parser.add_argument('--check', action='store_true', help='only check that every expression still exists')
+    parser.add_argument('--check', action='store_true', help='only check registry and edit anchors')
     parser.add_argument('--json', type=Path)
     args = parser.parse_args()
-    version = subprocess.check_output(['cargo', '-V'], text=True)
-    if 'huacnlee/cargo' not in version and 'GITHUB_ACTIONS' not in os.environ:
-        raise SystemExit(f'expected huacnlee/cargo, got {version}')
-    entries = [e for e in HISTORY if not args.names or e[0] in args.names]
-    variants = [broken(entry) for entry in entries]
+    cases = regressions()
+    edits = variants(cases, args.names)
     if args.check:
-        print(f'{len(entries)} past fixes are still in the source')
+        print(f'{len(edits)} past defects still have a distinct production mutation')
         return
-    gitdir = subprocess.check_output(['git', 'rev-parse', '--absolute-git-dir'], cwd=ROOT, text=True)
-    scratch = Path(gitdir.strip()) / 'dnsrivet-checks'
-    scratch.mkdir(exist_ok=True)
-    source = scratch / 'src'
-    source.mkdir()  # Fails while another run owns the directory.
-    copies = ['tests', 'Cargo.toml', 'Cargo.lock', 'example.config.toml']
-    results = []
-    try:
-        shutil.copytree(ROOT / 'src', source, dirs_exist_ok=True)
-        for item in copies:
-            origin = ROOT / item
-            if origin.is_dir():
-                shutil.copytree(origin, scratch / item, dirs_exist_ok=True)
-            elif origin.exists():
-                shutil.copyfile(origin, scratch / item)
-        state, failed = run_tests(scratch)
-        if state != 'survived':
-            raise SystemExit(f'The unmodified copy does not pass: {state} {failed}')
-        for entry, variant in zip(entries, variants):
-            name, kind, fix, module, _, _ = entry
-            path = scratch / f'src/{module}.rs'
-            code = path.read_text()
-            path.write_text(variant)
-            state, failed = run_tests(scratch)
-            path.write_text(code)
-            results.append(dict(name=name, kind=kind, fix=fix, state=state, tests=failed))
-            print(f'{state:9} {kind:10} {name:24} {" ".join(failed[:2])}', flush=True)
-    finally:
-        for item in ['src', *copies]:
-            target = scratch / item
-            if target.is_dir():
-                shutil.rmtree(target)
-            else:
-                target.unlink(missing_ok=True)
+    ran = tests(ROOT)
+    check_regressions(cases, ran)
+    failures = mutate(edits, ran)
     if args.json:
-        args.json.write_text(json.dumps(results, indent=1))
-    slow = [r['name'] for r in results if r['state'] == 'hang' and r['name'] not in HANGS]
-    if slow:
-        raise SystemExit(f'Timed out, run again: {", ".join(slow)}')
-    gaps = [r['name'] for r in results if r['state'] == 'survived' and r['name'] not in KNOWN_GAPS]
-    if gaps:
-        raise SystemExit(f'Nothing detects the return of: {", ".join(gaps)}')
-    closed = [r['name'] for r in results if r['state'] != 'survived' and r['name'] in KNOWN_GAPS]
-    if closed:
-        raise SystemExit(f'No longer a gap: {", ".join(closed)}')
-    print(f'{len(entries)} past fixes checked')
+        results = [dict(name=name, kind=kind, fix=key, tests=failures[name],
+                        state='caught' if failures[name] else 'survived')
+                   for name, kind, key, *_ in HISTORY if name in failures]
+        args.json.write_text(json.dumps(results, indent=1) + '\n')
+    survivors = [name for name, failed in failures.items() if not failed]
+    if survivors:
+        raise SystemExit(f'Undetected historical regressions: {survivors}')
+    print(f'{len(edits)} historical mutations detected')
 
 
 if __name__ == '__main__':
