@@ -317,6 +317,12 @@ impl Manager {
 
     pub async fn forward_system_fallback(&self, query: &Bytes, client_tcp: bool) -> Option<Answer> {
         if !self.system_fallback_enabled {
+            if !self.fallback_failed.swap(true, Ordering::Relaxed) {
+                log::warn!(
+                    "all configured upstreams failed ({}); system DNS fallback disabled; returning SERVFAIL",
+                    self.failure_summary()
+                );
+            }
             return None;
         }
         Box::pin(self.query_system_servers(query, client_tcp, true))
