@@ -900,34 +900,34 @@ mod tests {
     }
 
     #[test]
-    fn malformed_a_rdata_length_answers_are_not_cached() {
-        let cache = Cache::new(true, 2);
-        let q = query(1);
-        let meta = wire::parse_query_meta(&q).unwrap();
-        let mut malformed = response(1, 300);
-        let rdlength = q.len() + 10;
-        malformed[rdlength..rdlength + 2].copy_from_slice(&3u16.to_be_bytes());
-        malformed.pop();
-
-        cache.insert(&meta, &malformed);
-        assert!(cache.get(&meta, [0, 2]).is_none());
-    }
-
-    #[test]
-    fn malformed_aaaa_rdata_length_answers_are_not_cached() {
-        let cache = Cache::new(true, 2);
-        let mut q = query(1);
-        q[15..17].copy_from_slice(&28u16.to_be_bytes());
-        let meta = wire::parse_query_meta(&q).unwrap();
-        let mut malformed = response(1, 300);
-        let record_type = q.len() + 2;
-        malformed[record_type..record_type + 2].copy_from_slice(&28u16.to_be_bytes());
-        let rdlength = q.len() + 10;
-        malformed[rdlength..rdlength + 2].copy_from_slice(&15u16.to_be_bytes());
-        malformed.extend_from_slice(&[0; 11]);
-
-        cache.insert(&meta, &malformed);
-        assert!(cache.get(&meta, [0, 2]).is_none());
+    fn addresses_require_both_the_declared_and_actual_width() {
+        for (kind, width) in [(1u16, 4), (28, 16)] {
+            let mut q = query(1);
+            q[15..17].copy_from_slice(&kind.to_be_bytes());
+            let meta = wire::parse_query_meta(&q).unwrap();
+            for declared in (0u16..=17).chain([255, 4096, u16::MAX]) {
+                for actual in 0..=17 {
+                    let mut answer = response(1, 300);
+                    answer[15..17].copy_from_slice(&kind.to_be_bytes());
+                    answer[q.len() + 2..q.len() + 4].copy_from_slice(&kind.to_be_bytes());
+                    answer[q.len() + 10..q.len() + 12].copy_from_slice(&declared.to_be_bytes());
+                    answer.resize(q.len() + 12 + actual, 0);
+                    let cache = Cache::new(true, 2);
+                    cache.insert(&meta, &answer);
+                    assert_eq!(
+                        cache.get(&meta, [0, 2]).is_some(),
+                        actual == width && usize::from(declared) == width,
+                        "kind={kind}, declared={declared}, actual={actual}"
+                    );
+                    if kind == 28 && actual == 15 && declared == 15 {
+                        // Original #49 also echoed an A question for the AAAA key.
+                        answer[15..17].copy_from_slice(&1u16.to_be_bytes());
+                        cache.insert(&meta, &answer);
+                        assert!(cache.get(&meta, [0, 2]).is_none());
+                    }
+                }
+            }
+        }
     }
 
     #[test]

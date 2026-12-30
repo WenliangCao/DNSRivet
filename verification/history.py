@@ -26,6 +26,7 @@ HISTORY = [
     ('stray-owner', 'answer', 'acc71d4', 'wire', 'if !owners.is_empty() || !dnames.is_empty() {', 'if false {'),
     ('nxdomain-answer', 'answer', '1ee4462', 'wire', 'if rcode == 3 && has_requested_answer {', 'if false {'),
     ('bad-a-length', 'answer', 'f3d6c1a', 'wire', 'TYPE_A if rr.rdlen != 4 => return None,', ''),
+    ('bad-aaaa-length', 'answer', 'f3d6c1a', 'wire', 'TYPE_AAAA if rr.rdlen != 16 => return None,', ''),
     ('duplicate-alias-ttl', 'answer', '90517d5', 'wire', '*lifetime = (*lifetime).min(ttl);', 'let _ = lifetime;'),
     ('bootstrap-owner', 'answer', '13ff7ae', 'wire', 'if reachable.contains(&owner) {', 'if true {'),
     ('bootstrap-trailing', 'answer', '68d3c59', 'wire', 'if offset != response.len() {', 'if false {'),

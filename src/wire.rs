@@ -2140,17 +2140,50 @@ mod tests {
         message
     }
 
+    // A deliberately separate decoder for the reference relation. Compare lists
+    // of label contents and a four-byte trailer, with no production wire helpers.
+    fn reference_question(packet: &[u8]) -> Option<(Vec<Vec<u8>>, [u8; 4])> {
+        let mut labels = Vec::new();
+        let mut remaining = 254usize; // The root occupies the last byte.
+        let mut pointers = 128usize;
+        let mut offset = 12;
+        let mut trailer = None;
+        loop {
+            match *packet.get(offset)? {
+                0 => {
+                    let start = trailer.unwrap_or(offset + 1);
+                    let fields = packet.get(start..start + 4)?.try_into().ok()?;
+                    return Some((labels, fields));
+                }
+                length @ 1..=63 => {
+                    let end = offset + 1 + usize::from(length);
+                    remaining = remaining.checked_sub(end - offset)?;
+                    labels.push(packet.get(offset + 1..end)?.to_ascii_lowercase());
+                    offset = end;
+                }
+                192..=255 => {
+                    let pair = packet.get(offset..offset + 2)?.try_into().ok()?;
+                    let target = usize::from(u16::from_be_bytes(pair) - 0xc000);
+                    if target >= offset {
+                        return None;
+                    }
+                    pointers = pointers.checked_sub(1)?;
+                    trailer.get_or_insert(offset + 2);
+                    offset = target;
+                }
+                _ => return None,
+            }
+        }
+    }
+
     #[test]
     fn verify_question_comparison() {
-        // The reference expands both names, folds ASCII, then compares binary
-        // fields. It never uses plain_name or the verbatim echo shortcut.
-        fn canonical(packet: &[u8]) -> Option<Vec<u8>> {
-            let (mut name, end) = read_name(packet, HEADER_LEN)?;
-            name.extend_from_slice(packet.get(end..end + 4)?);
-            Some(name)
-        }
         let name = b"\x03A.\xff\x01Z\0";
-        let encodings = [named_question(name)];
+        // The high byte of QDCOUNT at offset 4 is a prior root label.
+        let encodings = [
+            named_question(name),
+            named_question(b"\x03A.\xff\x01Z\xc0\x04"),
+        ];
         let mut checked = 0;
         let mut accepted = 0;
         for mut input in encodings.clone() {
@@ -2160,9 +2193,9 @@ mod tests {
                 let original = input[at];
                 for byte in 0..=u8::MAX {
                     input[at] = byte;
-                    let decoded = canonical(&input);
+                    let decoded = reference_question(&input);
                     for other in encodings.iter().chain([&input]) {
-                        let expected = decoded.is_some() && decoded == canonical(other);
+                        let expected = decoded.is_some() && decoded == reference_question(other);
                         for (a, b) in [(&input, other), (other, &input)] {
                             assert_eq!(
                                 questions_match(a, b) == Some(true),
@@ -2181,7 +2214,7 @@ mod tests {
                 assert_ne!(questions_match(cut, cut), Some(true));
             }
         }
-        assert_eq!(checked, 11 * 256 * 4);
+        assert_eq!(checked, (11 + 12) * 256 * 6);
         assert!(accepted > 0 && accepted < checked);
     }
 
