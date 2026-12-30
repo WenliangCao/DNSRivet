@@ -938,7 +938,7 @@ pub fn parse_bootstrap_ips(response: &[u8]) -> Result<(Vec<std::net::IpAddr>, u3
     }
     let mut offset = question_fields + 4;
     let mut records = Vec::new();
-    let mut aliases = HashMap::new();
+    let mut aliases: HashMap<Vec<u8>, (Vec<u8>, u32)> = HashMap::new();
     for _ in 0..answers {
         let (owner, _) =
             read_name(response, offset).ok_or_else(|| "malformed DNS answer".to_string())?;
@@ -977,9 +977,17 @@ pub fn parse_bootstrap_ips(response: &[u8]) -> Result<(Vec<std::net::IpAddr>, u3
                     if end != rr.end {
                         return Err("malformed DNS CNAME".into());
                     }
+                    // Equivalent aliases can have different TTLs. Keep the
+                    // first target for conflicting data, as before.
+                    let ttl = rfc2181_ttl(rr.ttl);
                     aliases
                         .entry(owner)
-                        .or_insert((target, rfc2181_ttl(rr.ttl)));
+                        .and_modify(|(selected, lifetime)| {
+                            if *selected == target {
+                                *lifetime = (*lifetime).min(ttl);
+                            }
+                        })
+                        .or_insert((target, ttl));
                 }
                 _ => {}
             }
@@ -2818,6 +2826,42 @@ mod tests {
         }
         let looped = bootstrap_reply(a, &[(a, 5, 300, b), (b, 5, 300, a), (c, 1, 300, &ip)]);
         assert!(parse_bootstrap_ips(&looped).unwrap().0.is_empty());
+    }
+
+    #[test]
+    fn bootstrap_duplicate_aliases_expire_at_their_shortest_ttl_in_any_order() {
+        let (name, target) = (b"\x01a\0", b"\x01b\0");
+        let limits = [300u32, 1, 0, i32::MAX as u32, 1 << 31, u32::MAX];
+        let v4 = [192, 0, 2, 53];
+        let v6 = [0x20; 16];
+        for (kind, data, expected) in [
+            (1, &v4[..], std::net::IpAddr::from(v4)),
+            (28, &v6[..], std::net::IpAddr::from(v6)),
+        ] {
+            for first in limits {
+                for second in limits {
+                    let shortest = if first.max(second) >= 1 << 31 {
+                        0
+                    } else {
+                        first.min(second).min(600)
+                    };
+                    for at in 0..=2 {
+                        let mut records: Vec<(&[u8], u16, u32, &[u8])> = vec![
+                            (name, 5, first, target),
+                            (b"\x01A\0", 5, second, b"\x01B\0"),
+                        ];
+                        records.insert(at, (target, kind, 600, data));
+                        let mut packet = bootstrap_reply(name, &records);
+                        packet[HEADER_LEN + name.len() + 1] = kind as u8;
+                        assert_eq!(
+                            parse_bootstrap_ips(&packet),
+                            Ok((vec![expected], shortest)),
+                            "type={kind} first={first} second={second} address={at}"
+                        );
+                    }
+                }
+            }
+        }
     }
 
     #[test]

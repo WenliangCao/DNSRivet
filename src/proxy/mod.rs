@@ -227,8 +227,7 @@ async fn watchdog_loop(server: IpAddr, resolver: Arc<Resolver>) {
         }
         // networksetup/scutil are blocking subprocess calls; keep them off
         // the single-threaded reactor.
-        let before = Route::current();
-        let updates = resolver.manager.system_updates();
+        let snapshot = WatchdogSnapshot::capture(&resolver.manager, Route::current());
         let outcome =
             match tokio::task::spawn_blocking(move || crate::osdns::watchdog_tick(server)).await {
                 Ok(outcome) => outcome,
@@ -240,10 +239,7 @@ async fn watchdog_loop(server: IpAddr, resolver: Arc<Resolver>) {
         if outcome.is_ok() {
             gate.passed();
         }
-        // A slow takeover check must not republish a previous network's DNS.
-        let current = before.source().is_some()
-            && before == Route::current()
-            && matches!(updates.has_changed(), Ok(false));
+        let after = Route::current();
         match outcome {
             Ok(crate::osdns::TickOutcome::NotActive) => {
                 log::debug!("takeover watchdog idle: takeover not active");
@@ -252,11 +248,8 @@ async fn watchdog_loop(server: IpAddr, resolver: Arc<Resolver>) {
                 captured,
                 capture_error,
             }) => {
-                if let Some(captured) = captured
-                    && current
-                {
-                    log::info!("runtime system DNS servers refreshed: {captured:?}");
-                    resolver.update_system(captured);
+                if let Some(captured) = captured {
+                    snapshot.publish(&resolver, after, captured);
                 } else if let Some(reason) = capture_error {
                     log::debug!("runtime system DNS servers not refreshed: {reason}");
                 }
@@ -280,9 +273,8 @@ async fn watchdog_loop(server: IpAddr, resolver: Arc<Resolver>) {
                             .as_deref()
                             .unwrap_or("no usable DNS server was reported")
                     );
-                } else if current {
-                    log::info!("runtime system DNS servers refreshed: {captured:?}");
-                    resolver.update_system(captured);
+                } else {
+                    snapshot.publish(&resolver, after, captured);
                 }
                 if flap.record_reassert(Instant::now()) {
                     set_watchdog_interval(&mut interval, WATCHDOG_SLOW_INTERVAL);
@@ -293,6 +285,36 @@ async fn watchdog_loop(server: IpAddr, resolver: Arc<Resolver>) {
                 }
             }
             Err(err) => log::warn!("takeover watchdog: {err}"),
+        }
+    }
+}
+
+/// Take the evidence before the blocking OS call. A check can publish at most once.
+struct WatchdogSnapshot {
+    route: Route,
+    routes: tokio::sync::watch::Receiver<u64>,
+    system: tokio::sync::watch::Receiver<Vec<SocketAddr>>,
+}
+
+impl WatchdogSnapshot {
+    fn capture(manager: &Manager, route: Route) -> Self {
+        Self {
+            route,
+            routes: manager.route_updates(),
+            system: manager.system_updates(),
+        }
+    }
+
+    fn publish(self, resolver: &Resolver, after: Route, captured: Vec<SocketAddr>) {
+        // Leaving and returning can preserve both the source IP and an empty
+        // resolver list. Only the route notification records that transition.
+        if self.route.source().is_some()
+            && self.route == after
+            && matches!(self.routes.has_changed(), Ok(false))
+            && matches!(self.system.has_changed(), Ok(false))
+        {
+            log::info!("runtime system DNS servers refreshed: {captured:?}");
+            resolver.update_system(captured);
         }
     }
 }
@@ -1372,6 +1394,54 @@ mod tests {
             managed: false,
             cache_enabled: true,
         })
+    }
+
+    #[test]
+    fn watchdog_publication_requires_uninterrupted_route_and_resolver_state() {
+        let home = Route {
+            v4: Some("192.0.2.1".parse().unwrap()),
+            v6: None,
+        };
+        let lost = Route::default();
+        let captured = vec!["192.0.2.10:53".parse().unwrap()];
+        let newer = vec!["192.0.2.20:53".parse().unwrap()];
+        for initial in [vec![], newer.clone()] {
+            for (before, after) in [(home, home), (home, lost), (lost, lost), (lost, home)] {
+                for retired in 0..=2 {
+                    for updated in [false, true] {
+                        let manager = Manager::new(vec![], &[], initial.clone()).unwrap();
+                        let resolver = test_resolver(
+                            Arc::new(manager),
+                            Cache::new(true, 1),
+                            Arc::new(Semaphore::new(1)),
+                        );
+                        let snapshot = WatchdogSnapshot::capture(&resolver.manager, before);
+                        let mut expected = initial.clone();
+                        for _ in 0..retired {
+                            resolver.leave_network();
+                            expected.clear();
+                        }
+                        if updated {
+                            expected = if expected.is_empty() {
+                                newer.clone()
+                            } else {
+                                vec![]
+                            };
+                            resolver.update_system(expected.clone());
+                        }
+                        if before == home && after == home && retired == 0 && !updated {
+                            expected = captured.clone();
+                        }
+                        snapshot.publish(&resolver, after, captured.clone());
+                        assert_eq!(
+                            *resolver.manager.system_updates().borrow(),
+                            expected,
+                            "{initial:?} {before:?} -> {after:?}, retired={retired}, updated={updated}"
+                        );
+                    }
+                }
+            }
+        }
     }
 
     fn multi_question_query() -> Vec<u8> {

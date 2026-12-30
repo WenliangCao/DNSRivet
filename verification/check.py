@@ -58,6 +58,7 @@ CONTROLS = {
                                  'Answer::Alias(_) => return Err("alias"),'),
     },
     'upstream/mod': {
+        'fallback_evidence': ('self.unanswered += 1;', 'self.unanswered += 0;'),
         'request_storage': ('query.clone()', 'Bytes::copy_from_slice(query)'),
         'saturated_dispatch': ('has_encrypted: needs_tls,', 'has_encrypted: false,'),
     },
