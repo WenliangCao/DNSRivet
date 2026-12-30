@@ -49,6 +49,9 @@ Available as a [preview build](#preview-builds). Changes since 0.4.3:
   on warm upstreams.
 - When no configured upstream responds, answer from cache entries for up to
   300 seconds after they expire (`serve_stale_ttl`, `0` disables this).
+- Set `system_fallback = false` under `[service]` to return `SERVFAIL` when no
+  upstream answers and no cached reply is usable. The default is `true`.
+  Explicit `system` split rules still apply.
 - Add opt-in `vpn_split_dns`, `nat64_discovery` and `split_negative_ttl`.
 - Cache only replies that answer their question.
 - Restore the previous configuration after a failed `restart --config` even if
@@ -683,6 +686,8 @@ DNSRivet 是一个以 Rust 编写的小型单进程 DNS 守护程序。它接收
 - 通过 macOS 内核事件感知网络变化，路由变化时重试在途的加密查询。
 - 错开时间依次连接 IPv4 和 IPv6 地址，并对热上游自适应调整对冲延迟。
 - 所有配置上游都无响应时，缓存应答过期后最多还能使用 300 秒（`serve_stale_ttl`，设为 `0` 可关闭）。
+- 新增 `[service]` 下的 `system_fallback`（默认 `true`）。设为 `false` 后，所有上游均未应答且没有可用缓存时，
+  直接返回 `SERVFAIL`。显式配置的 `system` 分流仍然生效。
 - 新增可选配置 `vpn_split_dns`、`nat64_discovery` 和 `split_negative_ttl`。
 - 只缓存确实回答了查询的应答。
 - `restart --config` 失败时，即使 launchd 拒绝注册新任务，也会恢复原配置。配置无效时
