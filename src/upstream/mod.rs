@@ -254,7 +254,6 @@ impl Manager {
         })
     }
 
-    #[cfg(test)]
     pub fn route_updates(&self) -> watch::Receiver<u64> {
         self.route_epoch.subscribe()
     }

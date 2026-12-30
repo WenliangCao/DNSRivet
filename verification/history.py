@@ -57,7 +57,7 @@ HISTORY = [
     ('route-retires-cache', 'network', 'a13374e', 'proxy/mod', '        self.route_changed();\n', ''),
     ('old-scan-dropped', 'network', '828f33d', 'proxy/network', '&& scoped_generation == link_generation', ''),
     ('old-probe-dropped', 'network', 'e983be4', 'proxy/network', '&& generation == discovery.generation', ''),
-    ('watchdog-old-route', 'network', 'fa14e21', 'proxy/mod', 'let current = before.source().is_some()', 'let current = true || before.source().is_some()'),
+    ('watchdog-old-route', 'network', 'fa14e21', 'proxy/mod', 'if self.route.source().is_some()', 'if true || self.route.source().is_some()'),
     ('sleep-clock', 'network', '3c01948', 'main', 'ClockId::CLOCK_MONOTONIC)', 'ClockId::from_raw(nix::libc::CLOCK_UPTIME_RAW))'),
     # Racing, budgets and overload.
     ('stagger-spin', 'budget', '285d9df', 'upstream/encrypted', 'stagger_at.filter(|_| set.len() < MAX_CONCURRENT_DIALS)', 'stagger_at'),
@@ -137,7 +137,6 @@ KNOWN_GAPS = {
     'sleep-clock': 'a Mac that has slept since boot',
     'old-scan-dropped': 'refresh_loop without the OS',
     'old-probe-dropped': 'refresh_loop without the OS',
-    'watchdog-old-route': 'watchdog_loop without the OS',
 }
 
 # These block forever when reverted. Any other timeout says only that the Mac was busy.
