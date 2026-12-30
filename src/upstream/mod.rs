@@ -121,7 +121,7 @@ pub enum ForwardDecision {
     /// Every configured upstream failed to return a DNS reply; caller may serve
     /// a short-TTL (5s) stale cache entry before falling back to system DNS.
     FallbackNeeded,
-    /// Admission budget exhausted or malformed query; fail closed with SERVFAIL.
+    /// Incomplete attempt evidence or malformed query; fail closed with SERVFAIL.
     Failed,
 }
 
@@ -131,7 +131,47 @@ enum ConfiguredOutcome {
     // timed out, ran out of budget, or returned transaction-specific data.
     PartialServfail(Vec<u8>),
     AllFailed,
-    BudgetExhausted,
+    // Local admission failure or a task that ended without an upstream result.
+    Incomplete,
+}
+
+#[derive(Default)]
+struct FailedAttempts {
+    unanswered: usize,
+    servfail: Option<Vec<u8>>,
+    reusable: usize,
+}
+
+impl FailedAttempts {
+    /// Return a winner immediately, retaining the last SERVFAIL for failover.
+    fn completed(&mut self, reply: Option<Vec<u8>>) -> Option<Vec<u8>> {
+        let Some(response) = reply else {
+            self.unanswered += 1;
+            return None;
+        };
+        if response[3] & 0x0f != 2 {
+            return Some(response);
+        }
+        if crate::wire::servfail_policy(&response).is_some() {
+            self.reusable += 1;
+        }
+        self.servfail = Some(response);
+        None
+    }
+
+    fn finish(self, configured: usize) -> ConfiguredOutcome {
+        if let Some(response) = self.servfail {
+            if self.reusable == configured {
+                ConfiguredOutcome::Answered(response)
+            } else {
+                ConfiguredOutcome::PartialServfail(response)
+            }
+        } else if self.unanswered == configured {
+            ConfiguredOutcome::AllFailed
+        } else {
+            ConfiguredOutcome::Incomplete
+        }
+    }
 }
 
 impl Manager {
@@ -294,7 +334,7 @@ impl Manager {
                     None => ConfiguredOutcome::AllFailed,
                 }
             } else {
-                ConfiguredOutcome::BudgetExhausted
+                ConfiguredOutcome::Incomplete
             }
         } else {
             Box::pin(self.forward_hedged(share_query(query), client_tcp)).await
@@ -308,8 +348,7 @@ impl Manager {
                 bytes,
                 cacheable: false,
             }),
-            // Overload on configured upstreams must fail closed, never via plaintext DNS.
-            ConfiguredOutcome::BudgetExhausted => ForwardDecision::Failed,
+            ConfiguredOutcome::Incomplete => ForwardDecision::Failed,
             ConfiguredOutcome::AllFailed => ForwardDecision::FallbackNeeded,
         }
     }
@@ -395,14 +434,7 @@ impl Manager {
         let mut attempts = JoinSet::new();
         let mut hedged = Vec::new();
         let mut next = 0;
-        let mut servfail = None;
-        let mut reusable_failures = 0;
-        let mut record_failure = |response: Vec<u8>| {
-            if crate::wire::servfail_policy(&response).is_some() {
-                reusable_failures += 1;
-            }
-            servfail = Some(response);
-        };
+        let mut failures = FailedAttempts::default();
         // When to start the next upstream while earlier ones are pending.
         let mut hedge_at = None;
 
@@ -462,16 +494,14 @@ impl Manager {
                         () = wait_for_hedge(hedge_at) => None,
                     };
                     if let Some((_, result)) = completed {
-                        if let Some(response) = self.configured_answer(
+                        let reply = self.configured_answer(
                             &self.entries[index],
                             shared.as_ref(),
                             result,
                             true,
-                        ) {
-                            if response[3] & 0x0f != 2 {
-                                return ConfiguredOutcome::Answered(response);
-                            }
-                            record_failure(response);
+                        );
+                        if let Some(response) = failures.completed(reply) {
+                            return ConfiguredOutcome::Answered(response);
                         }
                         continue;
                     }
@@ -494,14 +524,10 @@ impl Manager {
                     continue;
                 }
             };
-            let Some(response) = self.configured_answer(&self.entries[index], query, result, true)
-            else {
+            let reply = self.configured_answer(&self.entries[index], query, result, true);
+            let Some(response) = failures.completed(reply) else {
                 continue;
             };
-            if response[3] & 0x0f == 2 {
-                record_failure(response);
-                continue;
-            }
             if index > 0 {
                 self.entries[index].stats.record_hedge_win();
             }
@@ -513,17 +539,8 @@ impl Manager {
             attempts.detach_all();
             return ConfiguredOutcome::Answered(response);
         }
-        if let Some(response) = servfail {
-            if reusable_failures == self.entries.len() {
-                ConfiguredOutcome::Answered(response)
-            } else {
-                ConfiguredOutcome::PartialServfail(response)
-            }
-        } else if next == self.entries.len() {
-            ConfiguredOutcome::AllFailed
-        } else {
-            ConfiguredOutcome::BudgetExhausted
-        }
+        // A failed join consumed a launch slot but never completed an attempt.
+        failures.finish(self.entries.len())
     }
 
     fn configured_answer(
@@ -794,6 +811,74 @@ pub(crate) fn is_self_address(addr: SocketAddr, listeners: &[SocketAddr]) -> boo
 mod tests {
     use super::*;
     use tokio::net::UdpSocket;
+
+    #[test]
+    fn verify_fallback_evidence() {
+        #[derive(Clone, Copy, Debug, PartialEq)]
+        enum Event {
+            TimedOut,
+            JoinedWithoutResult,
+            Servfail,
+            Truncated,
+        }
+        use Event::*;
+
+        // A task that disappeared supplied no DNS evidence. Enumerate every
+        // completion order, with and without an unstarted backup.
+        for n in 2..=5 {
+            for code in 0..4usize.pow(n) {
+                let events: Vec<_> = (0..n)
+                    .map(|i| {
+                        [TimedOut, JoinedWithoutResult, Servfail, Truncated][(code >> (i * 2)) & 3]
+                    })
+                    .collect();
+                for (terminal, skipped) in [(None, 0), (None, 1), (Some(0), 0), (Some(3), 0)] {
+                    let mut failures = FailedAttempts::default();
+                    let mut replies = Vec::new();
+                    for (i, event) in events.iter().enumerate() {
+                        let result = match event {
+                            TimedOut => None,
+                            JoinedWithoutResult => continue,
+                            Servfail | Truncated => {
+                                let mut reply =
+                                    crate::wire::servfail_response(&labeled_query(i as u16));
+                                if *event == Truncated {
+                                    reply[2] |= 2;
+                                }
+                                replies.push(reply.clone());
+                                Some(reply)
+                            }
+                        };
+                        assert!(failures.completed(result).is_none());
+                    }
+                    // A positive or negative answer from a remaining backup
+                    // supersedes every earlier partial result.
+                    if let Some(rcode) = terminal {
+                        let mut answer = labeled_query(42).to_vec();
+                        answer[2] |= 0x80;
+                        answer[3] = rcode;
+                        assert_eq!(failures.completed(Some(answer.clone())), Some(answer));
+                        continue;
+                    }
+                    let all = |kind| skipped == 0 && events.iter().all(|&e| e == kind);
+                    let result = failures.finish(events.len() + skipped);
+                    match (replies.last(), result) {
+                        (Some(last), ConfiguredOutcome::Answered(bytes)) if all(Servfail) => {
+                            assert_eq!(last, &bytes)
+                        }
+                        (Some(last), ConfiguredOutcome::PartialServfail(bytes))
+                            if !all(Servfail) =>
+                        {
+                            assert_eq!(last, &bytes)
+                        }
+                        (None, ConfiguredOutcome::AllFailed) if all(TimedOut) => {}
+                        (None, ConfiguredOutcome::Incomplete) if !all(TimedOut) => {}
+                        _ => panic!("incorrect fallback decision for {events:?} skipped={skipped}"),
+                    }
+                }
+            }
+        }
+    }
 
     #[test]
     fn verify_request_storage() {
@@ -2025,6 +2110,51 @@ mod tests {
             "cold encrypted primary must keep full 300ms handshake margin; hedged in {cold_hedge:?}"
         );
         backup2_task.await.unwrap();
+    }
+
+    #[test]
+    fn a_cancelled_racer_and_a_timeout_cannot_authorize_system_fallback() {
+        let runtime = || {
+            tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap()
+        };
+        let silent = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        let addr = silent.local_addr().unwrap();
+        let manager = Manager::new(
+            vec![
+                test_upstream("primary", addr, 30_000),
+                test_upstream("backup", addr, 10),
+            ],
+            &[],
+            Vec::new(),
+        )
+        .unwrap();
+        let query = labeled_query(1);
+        let mut request = std::pin::pin!(manager.forward_configured(&query, false));
+
+        // Keep the caller alive while shutting down the runtime that owns
+        // the still-pending primary. The backup has already timed out.
+        let first = runtime();
+        first.block_on(async {
+            let backup_finished = std::future::poll_fn(|cx| {
+                assert!(request.as_mut().poll(cx).is_pending());
+                if manager.entries[1].last_failure.lock().unwrap().is_empty() {
+                    std::task::Poll::Pending
+                } else {
+                    std::task::Poll::Ready(())
+                }
+            });
+            tokio::time::timeout(Duration::from_secs(5), backup_finished)
+                .await
+                .unwrap();
+        });
+        assert_eq!(manager.attempts.available_permits(), MAX_ATTEMPTS - 1);
+        drop(first);
+        let decision = runtime().block_on(request);
+        assert!(matches!(decision, ForwardDecision::Failed));
+        assert_eq!(manager.attempts.available_permits(), MAX_ATTEMPTS);
     }
 
     #[tokio::test]

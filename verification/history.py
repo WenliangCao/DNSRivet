@@ -61,10 +61,10 @@ HISTORY = [
     ('sleep-clock', 'network', '3c01948', 'main', 'ClockId::CLOCK_MONOTONIC)', 'ClockId::from_raw(nix::libc::CLOCK_UPTIME_RAW))'),
     # Racing, budgets and overload.
     ('stagger-spin', 'budget', '285d9df', 'upstream/encrypted', 'stagger_at.filter(|_| set.len() < MAX_CONCURRENT_DIALS)', 'stagger_at'),
-    ('overload-plaintext', 'budget', '2b5f49e', 'upstream/mod', 'ConfiguredOutcome::BudgetExhausted => ForwardDecision::Failed,', 'ConfiguredOutcome::BudgetExhausted => ForwardDecision::FallbackNeeded,'),
-    ('exhausted-vs-failed', 'budget', '2b5f49e', 'upstream/mod', '} else if next == self.entries.len() {', '} else if true {'),
+    ('overload-plaintext', 'budget', '2b5f49e', 'upstream/mod', 'ConfiguredOutcome::Incomplete => ForwardDecision::Failed,', 'ConfiguredOutcome::Incomplete => ForwardDecision::FallbackNeeded,'),
+    ('exhausted-vs-failed', 'budget', '2b5f49e', 'upstream/mod', '} else if self.unanswered == configured {', '} else if true {'),
     ('unbounded-race', 'budget', 'e970c50', 'upstream/mod', 'if entry.timeout_ms > 0 && racer.is_some_and(|racer| racer.timeout_ms > 0) {', 'if racer.is_some() {'),
-    ('partial-servfail', 'budget', '91f4397', 'upstream/mod', 'if reusable_failures == self.entries.len() {', 'if true {'),
+    ('partial-servfail', 'budget', '91f4397', 'upstream/mod', 'if self.reusable == configured {', 'if true {'),
     ('pioneer-detach', 'budget', '36c4435', 'upstream/mod', 'attempts.detach_all();', ''),
     ('watcher-spin', 'budget', '0f84c49', 'proxy/events', '.is_some_and(|first| now.saturating_duration_since(first) <= WATCHER_ERROR_WINDOW)', '.is_some_and(|_| false)'),
     ('recv-error-spin', 'budget', '0f84c49', 'proxy/mod', 'log::warn!("udp recv error: {err}");\n            }\n            tokio::time::sleep(Duration::from_millis(50)).await;\n            continue;', 'log::warn!("udp recv error: {err}");\n            }\n            continue;'),
