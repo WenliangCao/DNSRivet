@@ -24,6 +24,7 @@ struct RawService {
     cache_enable: bool,
     cache_size: usize,
     serve_stale_ttl: u32,
+    system_fallback: bool,
     #[serde(skip_serializing_if = "String::is_empty")]
     control_socket: String,
     split_negative_ttl: Option<u32>,
@@ -39,6 +40,7 @@ impl Default for RawService {
             cache_enable: true,
             cache_size: 4096,
             serve_stale_ttl: 300,
+            system_fallback: true,
             control_socket: String::new(),
             split_negative_ttl: None,
             nat64_discovery: false,
@@ -156,6 +158,7 @@ pub struct Service {
     pub cache_enable: bool,
     pub cache_size: usize,
     pub serve_stale_ttl: u32,
+    pub system_fallback: bool,
     pub control_socket: Option<String>,
     pub split_negative_ttl: Option<u32>,
     pub nat64_discovery: bool,
@@ -281,7 +284,7 @@ impl Config {
         } else {
             "bypass"
         };
-        let fallback = if split {
+        let fallback = if split || !self.service.system_fallback {
             "disabled"
         } else {
             "system if all upstreams fail to answer"
@@ -532,6 +535,7 @@ fn scan_unknown(root: &toml::Table, warnings: &mut Vec<String>) {
                     | "cache_enable"
                     | "cache_size"
                     | "serve_stale_ttl"
+                    | "system_fallback"
                     | "control_socket"
                     | "split_negative_ttl"
                     | "nat64_discovery"
@@ -618,6 +622,7 @@ fn parse_service(raw: RawService, warnings: &mut Vec<String>) -> Result<Service,
         cache_enable,
         cache_size: raw.cache_size.max(1),
         serve_stale_ttl: raw.serve_stale_ttl,
+        system_fallback: raw.system_fallback,
         control_socket: (!raw.control_socket.is_empty()).then_some(raw.control_socket),
         split_negative_ttl: raw.split_negative_ttl,
         nat64_discovery: raw.nat64_discovery,
@@ -925,6 +930,19 @@ mod tests {
             let upstream = parse_upstream("0", raw, &mut Vec::new()).unwrap();
             assert_eq!(upstream.proto, expected, "{scheme}");
         }
+    }
+
+    #[test]
+    fn system_fallback_defaults_to_enabled_and_requires_a_boolean() {
+        let upstream = "[upstream.0]\nendpoint = 'tls://resolver.test'\n";
+        for settings in ["", "[service]\n", "[service]\nsystem_fallback = true\n"] {
+            let loaded = load_text(&format!("{settings}{upstream}")).unwrap();
+            assert!(loaded.warnings.is_empty());
+            assert!(loaded.config.service.system_fallback);
+            let route = loaded.config.explain("a.test").unwrap();
+            assert!(route.contains("Fallback     system if all upstreams fail to answer"));
+        }
+        assert!(load_text(&format!("[service]\nsystem_fallback = 'false'\n{upstream}")).is_err());
     }
 
     #[test]

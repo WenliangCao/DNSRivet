@@ -43,11 +43,16 @@ pub fn run(path: Option<PathBuf>) -> Result<String, String> {
         config.upstreams.len()
     ));
     lines.extend(loaded_config.warnings);
+    let system_label = if config.service.system_fallback {
+        "system fallback"
+    } else {
+        "system fallback: disabled, explicit system rules"
+    };
     match osdns::fallback_servers(&config.listeners, managed, route.source()) {
         Ok(fallback) => {
             let origin = if fallback.saved { "saved" } else { "live" };
             lines.push(format!(
-                "system fallback: {} eligible server(s) ({origin})",
+                "{system_label}: {} eligible server(s) ({origin})",
                 fallback.servers.len()
             ));
             if fallback.servers.is_empty()
@@ -59,7 +64,7 @@ pub fn run(path: Option<PathBuf>) -> Result<String, String> {
                 lines.push("warning: system split rules have no usable resolver".into());
             }
         }
-        Err(err) => lines.push(format!("system fallback: unavailable ({err})")),
+        Err(err) => lines.push(format!("{system_label}: unavailable ({err})")),
     }
     match osdns::current_loopback_dns() {
         Ok(addrs) => {

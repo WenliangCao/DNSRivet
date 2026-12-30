@@ -32,6 +32,7 @@ pub struct StatusSnapshot {
     pub cache_entries: usize,
     pub cache_capacity: usize,
     pub serve_stale_ttl: u32,
+    pub system_fallback_enabled: bool,
     pub fallback_active: bool,
     pub system_fallback_queries: u64,
     pub split_rules: usize,
@@ -295,13 +296,19 @@ fn format_stats_text(s: &StatusSnapshot) -> String {
     } else {
         out.push_str("Cache        disabled\n");
     }
+    let fallback = if !s.system_fallback_enabled {
+        "disabled"
+    } else if s.fallback_active {
+        "active"
+    } else {
+        "standby"
+    };
     out.push_str(&format!(
-        "Routing      {} manual split rule(s) ({} hits), {} scoped route(s) ({} hits), fallback {} ({} queries)\n",
+        "Routing      {} manual split rule(s) ({} hits), {} scoped route(s) ({} hits), fallback {fallback} ({} queries)\n",
         s.split_rules,
         m.split_manual,
         s.scoped_routes,
         m.split_scoped,
-        if s.fallback_active { "active" } else { "standby" },
         s.system_fallback_queries,
     ));
     out.push_str(&format!(
@@ -434,6 +441,7 @@ mod tests {
                 cache_entries: 12,
                 cache_capacity: 4096,
                 serve_stale_ttl: 300,
+                system_fallback_enabled: true,
                 fallback_active: false,
                 system_fallback_queries: 0,
                 split_rules: 1,
