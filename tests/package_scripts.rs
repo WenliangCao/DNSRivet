@@ -369,6 +369,59 @@ esac
 }
 
 #[test]
+fn release_requires_a_successful_symbol_inspection_and_a_stripped_slice() {
+    let dir = TempRoot::new("symbols");
+    let nm = dir.0.join("nm");
+    std::fs::write(
+        &nm,
+        r#"#!/bin/sh
+[ "$1" = -U ] || exit 2
+cat "$2"
+exit "$NM_STATUS"
+"#,
+    )
+    .unwrap();
+    std::fs::set_permissions(&nm, std::fs::Permissions::from_mode(0o755)).unwrap();
+    for (symbols, status, expected) in [(0, 0, 0), (64, 0, 0), (65, 0, 1), (0, 19, 19)] {
+        let slice = dir.0.join("staged slice");
+        std::fs::write(&slice, "  \n00000000 T symbol\n".repeat(symbols)).unwrap();
+        let output = release_helper("verify_stripped_slice")
+            .arg(&nm)
+            .arg(&slice)
+            .arg(dir.0.join("report"))
+            .env("NM_STATUS", status.to_string())
+            .output()
+            .unwrap();
+        assert_eq!(output.status.code(), Some(expected), "{output:?}");
+    }
+}
+
+#[test]
+fn benchmark_rejects_tcp_loads_above_the_connection_budget_before_launch() {
+    let script = Path::new(env!("CARGO_MANIFEST_DIR")).join("scripts/benchmark-local.py");
+    for mode in ["tcp-cached", "pipeline"] {
+        let output = Command::new("python3")
+            .arg(&script)
+            .args([
+                "--binary",
+                "unused=/missing",
+                "--mode",
+                "cached",
+                mode,
+                "--concurrency",
+                "1",
+                "65",
+            ])
+            .output()
+            .unwrap();
+        assert_eq!(output.status.code(), Some(2), "{output:?}");
+        assert!(
+            String::from_utf8_lossy(&output.stderr).contains("TCP concurrency cannot exceed 64")
+        );
+    }
+}
+
+#[test]
 fn release_selects_one_cargo_binary_and_propagates_build_failures() {
     let dir = TempRoot::new("cargo");
     let cargo = dir.0.join("fake cargo");

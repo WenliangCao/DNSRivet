@@ -12,6 +12,16 @@ verify_universal_architectures() {
     "$1" "$2" -verify_arch arm64 && "$1" "$2" -verify_arch x86_64
 }
 
+# Inspect the staged copy. Propagate nm failure before counting its output.
+verify_stripped_slice() {
+    "$1" -U "$2" > "$3" || return "$?"
+    symbols=$(/usr/bin/awk 'NF { n++ } END { print n+0 }' "$3") || return "$?"
+    if [ "$symbols" -gt 64 ]; then
+        echo "unstripped release slice: $2 ($symbols defined symbols)" >&2
+        return 1
+    fi
+}
+
 # Use the exact artifact Cargo reported, even on a fresh (cached) build.
 # Do not pipe Cargo into the parser: POSIX sh would hide a failed build.
 release_executable() {

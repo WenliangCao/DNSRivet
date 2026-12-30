@@ -82,12 +82,7 @@ for target in aarch64-apple-darwin x86_64-apple-darwin; do
         verify_native_version "$slice" "$version"
     fi
     /usr/bin/strip "$slice"
-    /usr/bin/nm -U "$slice" > "$work_dir/symbols"
-    symbols=$(/usr/bin/awk 'NF { n++ } END { print n+0 }' "$work_dir/symbols")
-    if [ "$symbols" -gt 64 ]; then
-        echo "unstripped release slice: $target ($symbols defined symbols)" >&2
-        exit 1
-    fi
+    verify_stripped_slice /usr/bin/nm "$slice" "$work_dir/symbols"
 done
 
 universal="$work_dir/dnsrivet"
