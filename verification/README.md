@@ -73,6 +73,34 @@ It models TTL arithmetic, ring deletion, label boundaries, permit conservation,
 terminal upstream outcomes and recovery under command interruption. The recovery model
 assumes stable service identity, durable completed writes and a supervised process.
 Rust traces and fault injection exercise the matching implementation decisions.
+
+[Kani](https://github.com/model-checking/kani) checks the shipped parser in `src/wire.rs`
+instead of a model of it. For every input within the bound, `walk_name`, `parse_rr`
+and `parse_query_meta` neither panic nor index out of range, and the reported end
+stays inside the message. The release build aborts on a panic, so one such packet
+would stop DNS for the whole Mac.
+
+| Proof | Bound | Time | Peak memory |
+| --- | --- | --- | --- |
+| `walk_name_safe` | 0 to 512 bytes, any start | 21 s | 0.8 GB |
+| `parse_rr_safe` | 0 to 512 bytes, any offset | 29 s | 1.0 GB |
+| `parse_query_meta_safe` | 0 to 80 bytes, names past the 64-byte inline key | 2 min | 3.3 GB |
+
+Measured with Kani 0.69.0 on a 4-core arm64 Linux server. Loop invariants cover any
+number of iterations, but do not prove termination. Longer packets, other parsers,
+correct answers and async code are outside these proofs. They run by hand, not in CI.
+`walk_name` runs with an empty visitor, so `read_name` is not covered. Run them on a
+server under a memory limit: larger bounds and `--concrete-playback` passed 5 GB. Work
+on a copy, since Kani writes its output next to the source. `kani setup` installs its
+own toolchain and also updates rustup itself.
+
+    RUSTFLAGS='--edition=2024 --check-cfg=cfg(test)' \
+    kani src/wire.rs -Z unstable-options -Z loop-contracts --harness-timeout 600s \
+        --harness walk_name_safe --cbmc-args --object-bits 10
+
+A failure counts only when it names a failed check. `CBMC failed` or a timeout says
+nothing about the code.
+
 For live LaunchDaemon, sleep, and system DNS checks see the separate
 [disposable Mac procedure](../scripts/macos-lifecycle.md).
 

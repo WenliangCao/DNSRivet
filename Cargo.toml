@@ -9,6 +9,9 @@ readme = "README.md"
 keywords = ["dns", "doh", "doh3", "dot", "doq"]
 categories = ["network-programming", "command-line-utilities"]
 
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(kani)'] }
+
 [dependencies]
 # Direct encrypted transports (DoH/DoH3/DoT/DoQ) on aws-lc-rs (X25519MLKEM768)
 # without full DNS message tree parsing or re-encoding on the forwarding hot path.

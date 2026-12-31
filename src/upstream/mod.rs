@@ -1964,6 +1964,37 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn verify_scoped_servfail_failover() {
+        let first = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let second = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let route = crate::osdns::ScopedRoute {
+            suffix: "a".into(),
+            interface: std::num::NonZeroU32::new(nix::net::if_::if_nametoindex("lo0").unwrap()),
+            servers: vec![first.local_addr().unwrap(), second.local_addr().unwrap()],
+        };
+        let manager = Manager::new(vec![], &[], vec![]).unwrap();
+        let query = labeled_query(7);
+        let request = manager.forward_scoped(&query, false, &route);
+        tokio::pin!(request);
+
+        for (server, rcode) in [(first, 2), (second, 0)] {
+            let mut buf = [0; 512];
+            let (n, peer) = tokio::select! {
+                answer = &mut request => panic!("scoped forwarding ended early: {answer:?}"),
+                received = server.recv_from(&mut buf) => received.unwrap(),
+            };
+            // The upstream transaction ID is randomized for each attempt.
+            assert_eq!(&buf[2..n], &query[2..]);
+            buf[2] |= 0x80;
+            buf[3] = 0x80 | rcode;
+            server.send_to(&buf[..n], peer).await.unwrap();
+        }
+        let mut expected = query.to_vec();
+        expected[2..4].copy_from_slice(&[0x81, 0x80]);
+        assert_eq!(request.await.unwrap().bytes, expected);
+    }
+
+    #[tokio::test]
     async fn forward_split_routes_system_upstream_and_direct_without_fallback_state() {
         let primary = UdpSocket::bind("127.0.0.1:0").await.unwrap();
         let (secondary_addr, secondary_task) = udp_responder(false).await;
