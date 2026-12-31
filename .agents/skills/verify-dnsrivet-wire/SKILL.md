@@ -41,6 +41,9 @@ Run `python3 verification/invariants.py` for the label-boundary SMT proof too.
   proper truncation prefix. Rules must already be sorted by `suffix_order`.
   Arbitrary malformed packets and all possible rule tables remain outside
   these bounds.
+* `verification/wire_kani.rs` proves with Kani that `walk_name`, `parse_rr` and
+  `parse_query_meta` never panic within its byte bounds. Rerun it on a server
+  after changing them or their loops. See `verification/README.md`.
 
 ## Maintenance
 
